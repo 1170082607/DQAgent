@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import tomllib
+from pathlib import Path
 
 import anyio
 from mcp.client import Client, ClientSession
@@ -14,6 +16,17 @@ from mcp_types import (
 )
 from mcp_types import methods as mcp_methods
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+
+
+def test_t1_sdk_dependencies_are_exactly_pinned() -> None:
+    with (Path(__file__).parents[1] / "pyproject.toml").open("rb") as handle:
+        project = tomllib.load(handle)
+
+    dependencies = project["project"]["dependencies"]
+    assert "mcp==2.0.0" in dependencies
+    assert "mcp-types==2.0.0" in dependencies
+    assert importlib.metadata.version("mcp") == "2.0.0"
+    assert importlib.metadata.version("mcp-types") == "2.0.0"
 
 
 class _EmptyTransport:
@@ -34,7 +47,7 @@ class _EmptyTransport:
 
 def test_t1_pinned_sdk_exposes_modern_tools_and_custom_transport() -> None:
     version = importlib.metadata.version("mcp")
-    assert version.startswith("2.")
+    assert version == "2.0.0"
     assert MODERN_PROTOCOL_VERSIONS == ("2026-07-28",)
     assert ("server/discover", "2026-07-28") in mcp_methods.CLIENT_REQUESTS
     assert ("tools/list", "2026-07-28") in mcp_methods.CLIENT_REQUESTS
