@@ -1,20 +1,37 @@
 import json
+from itertools import repeat
 from pathlib import Path
+from time import sleep
 
 import pytest
 
+from dqagent.errors import RunCancelledError, RunDeadlineExceededError
+from dqagent.execution import RunContext
 from dqagent.mcp import (
     DEFAULT_MCP_LIMITS,
     MCP_DRAFT_2020_12_DIALECT,
+    MCPCallRequest,
+    MCPCallResult,
+    MCPClient,
+    MCPClientCloseResult,
+    MCPClientState,
     MCPConfigurationError,
+    MCPDiscoveryResult,
+    MCPLifecycleError,
     MCPLimits,
+    MCPProtocolError,
     MCPServerConfig,
     MCPToolCatalog,
     MCPToolCatalogEvidence,
     MCPToolDescriptor,
     MCPToolEffect,
     MCPToolGrant,
+    MCPToolPage,
     MCPToolPolicy,
+    MCPTransmissionState,
+    MCPTransportError,
+    MCPUnknownEffectError,
+    ScriptedMCPClient,
     admit_mcp_schema,
     build_mcp_tool_descriptor,
     canonical_json,
@@ -586,3 +603,526 @@ def test_catalog_evidence_rejects_mismatched_override_and_uses_catalog_limits() 
             catalog,
             page_count=2,
         )
+
+
+def _call_request(*, limits: MCPLimits | None = None) -> MCPCallRequest:
+    return MCPCallRequest(
+        remote_name="lookup",
+        catalog_generation=canonical_sha256({"generation": 1}),
+        schema_digest=canonical_sha256({"schema": 1}),
+        canonical_arguments={"query": "value"},
+        effective_limits=limits or DEFAULT_MCP_LIMITS,
+    )
+
+
+def _ready_client(
+    *,
+    calls=(),
+    limits: MCPLimits | None = None,
+) -> ScriptedMCPClient:
+    client = ScriptedMCPClient(
+        discovery=MCPDiscoveryResult("2026-07-28"),
+        pages=(MCPToolPage(tools=(), next_cursor=None),),
+        calls=calls,
+        limits=limits,
+    )
+    context = RunContext(run_id="mcp-t3-ready")
+    client.start(context)
+    client.list_tools(None, context)
+    return client
+
+
+def test_t3_values_are_bounded_immutable_and_request_identity_is_canonical() -> None:
+    limits = MCPLimits(
+        max_raw_argument_bytes=128,
+        max_canonical_argument_characters=128,
+        max_result_rendered_characters=128,
+    )
+    request = MCPCallRequest(
+        remote_tool_name="lookup",
+        catalog_generation=canonical_sha256({"generation": 1}),
+        input_schema_digest=canonical_sha256({"schema": 1}),
+        arguments={"z": 1, "a": "value"},
+        limits=limits,
+    )
+
+    assert request.canonical_arguments_json == '{"a":"value","z":1}'
+    assert request.arguments_digest == canonical_sha256({"a": "value", "z": 1})
+    assert request.remote_name == "lookup"
+    assert request.remote_tool_name == "lookup"
+    assert request.input_schema_digest == request.schema_digest
+    with pytest.raises(TypeError):
+        request.arguments["a"] = "changed"  # type: ignore[index]
+
+    result = MCPCallResult(
+        text=("bounded text",),
+        structured_content={"answer": ["bounded"]},
+        is_error=False,
+        omissions=("unsupported_optional_block",),
+        completion_id="completion-1",
+        limits=limits,
+    )
+    assert result.transmission_state is MCPTransmissionState.RESPONSE_RECEIVED
+    assert result.text_blocks == ("bounded text",)
+    assert result.completion_id == "completion-1"
+    with pytest.raises(TypeError):
+        result.structured_content["answer"] = ()  # type: ignore[index]
+
+
+def test_t3_scripted_client_follows_complete_sequential_lifecycle() -> None:
+    client = ScriptedMCPClient(
+        identity="fixture-client",
+        discovery=MCPDiscoveryResult("2026-07-28"),
+        pages=(
+            MCPToolPage(tools=({"name": "lookup"},), next_cursor="cursor-1"),
+            MCPToolPage(tools=(), next_cursor=None),
+        ),
+        calls=(
+            MCPCallResult(
+                text=("ok",),
+                structured_content={"value": 1},
+                completion_identity="completion-1",
+            ),
+        ),
+    )
+    context = RunContext(run_id="mcp-t3-lifecycle")
+
+    assert isinstance(client, MCPClient)
+    assert client.identity == "fixture-client"
+    assert client.sequential_only is True
+    assert client.state is MCPClientState.NEW
+    assert client.lifecycle_state is MCPClientState.NEW
+    assert client.phase is MCPClientState.NEW
+    assert client.page_count == 0
+    assert client.call_count == 0
+    assert client.start(context).protocol_revision == "2026-07-28"
+    assert client.state is MCPClientState.DISCOVERING
+    assert client.list_tools(None, context).next_cursor == "cursor-1"
+    assert client.state is MCPClientState.DISCOVERING
+    assert client.list_tools("cursor-1", context).next_cursor is None
+    assert client.state is MCPClientState.READY
+    assert client.call_tool(_call_request(), context).text == ("ok",)
+    assert client.state is MCPClientState.READY
+    closed = client.close()
+    assert closed.started is True
+    assert closed.streams_closed is True
+    assert closed.reaped is True
+    assert client.state is MCPClientState.CLOSED
+    with pytest.raises(MCPLifecycleError):
+        client.close()
+    assert client.state is MCPClientState.CLOSED
+
+
+def test_t3_invalid_transitions_fail_closed() -> None:
+    request = _call_request()
+
+    before_ready = ScriptedMCPClient(
+        discovery=MCPDiscoveryResult("2026-07-28"),
+        pages=(MCPToolPage(),),
+    )
+    with pytest.raises(MCPLifecycleError):
+        before_ready.call_tool(request, RunContext(run_id="mcp-t3-before-ready"))
+    assert before_ready.state is MCPClientState.FAILED
+    with pytest.raises(MCPLifecycleError):
+        before_ready.call_tool(request, RunContext(run_id="mcp-t3-after-failed"))
+    before_ready.close()
+    assert before_ready.state is MCPClientState.CLOSED
+
+    double_start = ScriptedMCPClient(discovery=MCPDiscoveryResult("2026-07-28"))
+    double_start.start(RunContext(run_id="mcp-t3-double-start"))
+    with pytest.raises(MCPLifecycleError):
+        double_start.start(RunContext(run_id="mcp-t3-double-start-2"))
+    assert double_start.state is MCPClientState.FAILED
+
+    closed = ScriptedMCPClient()
+    closed.close()
+    with pytest.raises(MCPLifecycleError):
+        closed.start(RunContext(run_id="mcp-t3-restart"))
+    assert closed.state is MCPClientState.CLOSED
+
+
+@pytest.mark.parametrize(
+    "fixture,expected_state",
+    [
+        (
+            MCPTransportError(
+                "server_not_reached",
+                transmission_state=MCPTransmissionState.NOT_SENT,
+            ),
+            MCPTransmissionState.NOT_SENT,
+        ),
+        (
+            MCPTransportError(
+                "connection_lost",
+                transmission_state=MCPTransmissionState.MAYBE_SENT,
+            ),
+            MCPTransmissionState.MAYBE_SENT,
+        ),
+    ],
+)
+def test_t3_transport_failure_preserves_transmission_state(
+    fixture: MCPTransportError,
+    expected_state: MCPTransmissionState,
+) -> None:
+    client = _ready_client(calls=(fixture,))
+    with pytest.raises(MCPTransportError) as raised:
+        client.call_tool(_call_request(), RunContext(run_id="mcp-t3-transmission"))
+
+    assert raised.value.transmission_state is expected_state
+    assert client.last_transmission_state is expected_state
+    assert client.state is MCPClientState.FAILED
+
+    response_client = _ready_client(
+        calls=(
+            MCPCallResult(
+                text=("response",),
+                completion_identity="response-1",
+            ),
+        )
+    )
+    response_client.call_tool(
+        _call_request(),
+        RunContext(run_id="mcp-t3-response-received"),
+    )
+    assert response_client.last_transmission_state is MCPTransmissionState.RESPONSE_RECEIVED
+
+
+@pytest.mark.parametrize("context_kind", ("cancelled", "deadline"))
+def test_t3_pre_send_context_failure_resets_transmission_state(
+    context_kind: str,
+) -> None:
+    client = _ready_client(
+        calls=(
+            MCPCallResult(text=("first",), completion_identity="first-response"),
+            MCPCallResult(text=("unused",), completion_identity="second-response"),
+        )
+    )
+    client.call_tool(
+        _call_request(),
+        RunContext(run_id=f"mcp-t3-pre-send-{context_kind}-first"),
+    )
+    assert client.last_transmission_state is MCPTransmissionState.RESPONSE_RECEIVED
+
+    context = (
+        RunContext(run_id=f"mcp-t3-pre-send-{context_kind}")
+        if context_kind == "cancelled"
+        else RunContext(
+            run_id=f"mcp-t3-pre-send-{context_kind}",
+            timeout_seconds=0.001,
+        )
+    )
+    expected_error = RunCancelledError
+    if context_kind == "cancelled":
+        context.cancel("caller cancellation")
+    else:
+        sleep(0.01)
+        expected_error = RunDeadlineExceededError
+
+    with pytest.raises(expected_error):
+        client.call_tool(_call_request(), context)
+
+    assert client.last_transmission_state is MCPTransmissionState.NOT_SENT
+    assert client.call_count == 1
+    with pytest.raises(MCPLifecycleError):
+        client.call_tool(
+            _call_request(),
+            RunContext(run_id=f"mcp-t3-pre-send-{context_kind}-retry"),
+        )
+
+
+def test_t3_maybe_sent_fixture_state_is_not_cleared() -> None:
+    client = _ready_client(
+        calls=(
+            MCPTransportError(
+                "connection_lost",
+                transmission_state=MCPTransmissionState.MAYBE_SENT,
+            ),
+        )
+    )
+
+    with pytest.raises(MCPTransportError):
+        client.call_tool(
+            _call_request(),
+            RunContext(run_id="mcp-t3-maybe-sent-preserved"),
+        )
+
+    assert client.last_transmission_state is MCPTransmissionState.MAYBE_SENT
+
+
+def test_t3_script_exhaustion_is_not_sent_and_prevents_retry() -> None:
+    client = _ready_client()
+    context = RunContext(run_id="mcp-t3-exhaustion")
+
+    with pytest.raises(MCPTransportError) as raised:
+        client.call_tool(_call_request(), context)
+    assert raised.value.transmission_state is MCPTransmissionState.NOT_SENT
+    assert client.last_transmission_state is MCPTransmissionState.NOT_SENT
+    assert client.state is MCPClientState.FAILED
+    with pytest.raises(MCPLifecycleError):
+        client.call_tool(_call_request(), context)
+
+
+def test_t3_run_context_cancellation_and_deadline_fail_client_closed() -> None:
+    cancelled_context = RunContext(run_id="mcp-t3-cancel")
+    cancelled_context.cancel("caller cancellation")
+    cancelled = ScriptedMCPClient(discovery=MCPDiscoveryResult("2026-07-28"))
+    with pytest.raises(RunCancelledError):
+        cancelled.start(cancelled_context)
+    assert cancelled.state is MCPClientState.FAILED
+
+    deadline_context = RunContext(
+        run_id="mcp-t3-deadline",
+        timeout_seconds=0.001,
+    )
+    sleep(0.01)
+    deadline = ScriptedMCPClient(discovery=MCPDiscoveryResult("2026-07-28"))
+    with pytest.raises(RunDeadlineExceededError):
+        deadline.start(deadline_context)
+    assert deadline.state is MCPClientState.FAILED
+
+
+def test_t3_call_result_uses_omission_limit_independently_from_diagnostics() -> None:
+    limits = MCPLimits(max_omissions=1, max_diagnostics=64)
+
+    with pytest.raises(MCPConfigurationError):
+        MCPCallResult(
+            omissions=("omission_a", "omission_b"),
+            completion_identity="completion-1",
+            limits=limits,
+        )
+
+    close_result = MCPClientCloseResult(
+        diagnostics=("diagnostic_a", "diagnostic_b"),
+        limits=limits,
+    )
+    assert close_result.diagnostics == ("diagnostic_a", "diagnostic_b")
+
+
+def test_t3_fixture_collections_are_bounded_before_materialization() -> None:
+    consumed = 0
+
+    def oversized_tools():
+        nonlocal consumed
+        while True:
+            consumed += 1
+            yield {"name": "tool"}
+
+    with pytest.raises(MCPConfigurationError):
+        MCPToolPage(
+            tools=oversized_tools(),
+            limits=MCPLimits(max_total_tools=2),
+        )
+    assert consumed == 3
+
+    with pytest.raises(MCPConfigurationError):
+        ScriptedMCPClient(
+            pages=repeat(MCPToolPage()),
+            limits=MCPLimits(max_discovery_pages=2),
+        )
+
+    with pytest.raises(MCPConfigurationError):
+        MCPCallResult(
+            text=("1234",),
+            completion_identity="oversized",
+            limits=MCPLimits(max_result_rendered_characters=3),
+        )
+
+
+def test_t3_close_evidence_and_outward_surfaces_are_content_free() -> None:
+    secret = "fixture-secret-value"
+    close_result = MCPClientCloseResult(
+        started=True,
+        streams_closed=True,
+        reaped=False,
+        diagnostics=("cleanup_incomplete",),
+        elapsed_seconds=0.25,
+    )
+    result = MCPCallResult(
+        text=(secret,),
+        structured_content={"secret": secret},
+        completion_identity="completion-safe",
+    )
+    request = MCPCallRequest(
+        remote_name="lookup",
+        catalog_generation=canonical_sha256({"generation": 1}),
+        schema_digest=canonical_sha256({"schema": 1}),
+        canonical_arguments={"secret": secret},
+    )
+    evidence_client = ScriptedMCPClient(
+        discovery=MCPDiscoveryResult("2026-07-28"),
+        pages=(MCPToolPage(),),
+        close_result=close_result,
+    )
+    evidence_context = RunContext(run_id="mcp-t3-close-evidence")
+    evidence_client.start(evidence_context)
+    evidence_client.list_tools(None, evidence_context)
+    assert evidence_client.close() == close_result
+
+    client = _ready_client(calls=(RuntimeError(secret),))
+
+    assert secret not in repr(request)
+    assert secret not in repr(result)
+    assert secret not in repr(client)
+    assert close_result.reason_codes == ("cleanup_incomplete",)
+    assert close_result.reaped is False
+    assert secret not in repr(close_result)
+
+    with pytest.raises(MCPTransportError) as raised:
+        client.call_tool(request, RunContext(run_id="mcp-t3-no-payload"))
+    assert secret not in str(raised.value)
+    assert secret not in repr(raised.value)
+
+
+def test_t3_completion_identity_is_not_visible_in_result_repr() -> None:
+    secret = "synthetic-secret"
+    result = MCPCallResult(completion_identity=secret)
+
+    assert secret not in repr(result)
+    assert result.completion_id == secret
+
+
+def test_t3_failure_fixtures_are_sanitized_and_terminal() -> None:
+    secret = "fixture-secret-value"
+
+    start_failure = ScriptedMCPClient(
+        discovery=RuntimeError(secret),
+    )
+    with pytest.raises(MCPTransportError) as start_error:
+        start_failure.start(RunContext(run_id="mcp-t3-start-fixture-error"))
+    assert str(start_error.value) == "script_fixture_failure"
+    assert secret not in repr(start_error.value)
+    assert start_failure.state is MCPClientState.FAILED
+
+    list_failure = ScriptedMCPClient(
+        discovery=MCPDiscoveryResult("2026-07-28"),
+        pages=(MCPProtocolError("malformed_page"),),
+    )
+    list_context = RunContext(run_id="mcp-t3-list-fixture-error")
+    list_failure.start(list_context)
+    with pytest.raises(MCPProtocolError) as list_error:
+        list_failure.list_tools(None, list_context)
+    assert str(list_error.value) == "script_fixture_protocol_failure"
+    assert list_failure.state is MCPClientState.FAILED
+
+    call_failure = _ready_client(calls=(MCPUnknownEffectError(),))
+    with pytest.raises(MCPUnknownEffectError) as call_error:
+        call_failure.call_tool(
+            _call_request(),
+            RunContext(run_id="mcp-t3-call-fixture-error"),
+        )
+    assert call_error.value.transmission_state is MCPTransmissionState.MAYBE_SENT
+    assert call_failure.state is MCPClientState.FAILED
+
+    close_failure = ScriptedMCPClient(close_result=RuntimeError(secret))
+    with pytest.raises(MCPTransportError) as close_error:
+        close_failure.close()
+    assert str(close_error.value) == "script_fixture_failure"
+    assert secret not in str(close_error.value)
+    assert close_failure.state is MCPClientState.FAILED
+
+
+def test_t3_scripted_aliases_and_client_limit_binding() -> None:
+    limits = MCPLimits(max_action_records=2)
+    client = ScriptedMCPClient(
+        identity="alias-client",
+        discovery_steps=(MCPDiscoveryResult("2026-07-28"),),
+        page_steps=(MCPToolPage(),),
+        call_steps=(
+            MCPCallResult(
+                text=("ok",),
+                completion_identity="alias-completion",
+            ),
+        ),
+        close_steps=(MCPClientCloseResult(started=True, streams_closed=True, reaped=True),),
+        limits=limits,
+    )
+    context = RunContext(run_id="mcp-t3-aliases")
+    client.start(context)
+    client.list_tools(None, context)
+    assert client.call_tool(_call_request(limits=limits), context).completion_id == (
+        "alias-completion"
+    )
+    assert client.close().succeeded is True
+
+    limited = _ready_client(
+        limits=MCPLimits(max_raw_argument_bytes=8),
+    )
+    with pytest.raises(MCPConfigurationError) as limit_error:
+        limited.call_tool(_call_request(), RunContext(run_id="mcp-t3-limit-binding"))
+    assert str(limit_error.value) == "MCP call request exceeds client limits"
+    assert limited.state is MCPClientState.FAILED
+
+
+def test_t3_close_before_start_does_not_claim_owned_cleanup() -> None:
+    client = ScriptedMCPClient()
+
+    closed = client.close()
+
+    assert closed.started is False
+    assert closed.streams_closed is False
+    assert closed.reaped is False
+    assert closed.succeeded is False
+
+
+@pytest.mark.parametrize("context_kind", ("cancelled", "deadline"))
+def test_t3_failed_start_does_not_claim_owned_cleanup(context_kind: str) -> None:
+    context = (
+        RunContext(run_id=f"mcp-t3-failed-start-{context_kind}")
+        if context_kind == "cancelled"
+        else RunContext(
+            run_id=f"mcp-t3-failed-start-{context_kind}",
+            timeout_seconds=0.001,
+        )
+    )
+    if context_kind == "cancelled":
+        context.cancel("caller cancellation")
+    else:
+        sleep(0.01)
+
+    client = ScriptedMCPClient(discovery=MCPDiscoveryResult("2026-07-28"))
+    with pytest.raises((RunCancelledError, RunDeadlineExceededError)):
+        client.start(context)
+
+    closed = client.close()
+
+    assert closed.started is False
+    assert closed.streams_closed is False
+    assert closed.reaped is False
+    assert closed.succeeded is False
+
+
+def test_t3_start_fixture_failure_does_not_claim_owned_cleanup() -> None:
+    client = ScriptedMCPClient(discovery=RuntimeError("fixture failure"))
+
+    with pytest.raises(MCPTransportError):
+        client.start(RunContext(run_id="mcp-t3-start-failure-cleanup"))
+
+    closed = client.close()
+
+    assert closed.started is False
+    assert closed.streams_closed is False
+    assert closed.reaped is False
+    assert closed.succeeded is False
+
+
+def test_t3_value_errors_remain_content_free() -> None:
+    secret = "fixture-secret-value"
+    with pytest.raises(MCPConfigurationError):
+        MCPTransportError(secret)
+    with pytest.raises(MCPConfigurationError):
+        MCPTransportError(
+            "transport_failure",
+            transmission_state="maybe_sent",  # type: ignore[arg-type]
+        )
+    with pytest.raises(MCPConfigurationError):
+        MCPProtocolError(secret)
+    with pytest.raises(MCPConfigurationError):
+        MCPLifecycleError(secret)
+    with pytest.raises(MCPConfigurationError):
+        MCPCallResult(
+            text=("ok",),
+            omissions=(secret,),
+            completion_identity="invalid-omission",
+        )
+    with pytest.raises(MCPConfigurationError):
+        MCPToolPage(tools=({"name": "x"},), next_cursor="c" * 257)

@@ -12,17 +12,24 @@ import json
 import math
 import re
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import InitVar, dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from threading import RLock
 from types import MappingProxyType
-from typing import Final, TypeVar, cast
+from typing import Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-from dqagent.errors import ConfigurationError
+from dqagent.errors import (
+    ConfigurationError,
+    ErrorCategory,
+    RunCancelledError,
+    RunDeadlineExceededError,
+)
+from dqagent.execution import RunContext
 
 MCP_CONFIG_SCHEMA_VERSION: Final = 1
 MCP_PROTOCOL_REVISION: Final = "2026-07-28"
@@ -139,6 +146,64 @@ class MCPConfigurationError(MCPError):
 
 
 MCPConfigError = MCPConfigurationError
+
+
+def _normalize_reason_code(label: str, value: object) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is None:
+        raise _error(f"{label} must be a stable reason code")
+    return value
+
+
+class MCPProtocolError(MCPError):
+    """Raised when a protocol-neutral discovery, page, or result value is invalid."""
+
+    category = ErrorCategory.UNAVAILABLE
+
+    def __init__(self, reason_code: str = "protocol_failure") -> None:
+        super().__init__(_normalize_reason_code("MCP protocol reason", reason_code))
+
+
+class MCPTransportError(MCPError):
+    """Raised when the client cannot complete a scripted or real transport operation."""
+
+    category = ErrorCategory.UNAVAILABLE
+
+    def __init__(
+        self,
+        reason_code: str = "transport_failure",
+        *,
+        transmission_state: MCPTransmissionState | None = None,
+    ) -> None:
+        normalized_reason = _normalize_reason_code("MCP transport reason", reason_code)
+        if (
+            transmission_state is not None
+            and not isinstance(transmission_state, MCPTransmissionState)
+        ):
+            raise _error("MCP transport transmission state is invalid")
+        super().__init__(normalized_reason)
+        self.reason_code = normalized_reason
+        self.transmission_state = (
+            MCPTransmissionState.MAYBE_SENT
+            if transmission_state is None
+            else transmission_state
+        )
+
+
+class MCPUnknownEffectError(MCPTransportError):
+    """Raised when a call may have been sent without terminal effect evidence."""
+
+    def __init__(self, reason_code: str = "unknown_effect") -> None:
+        super().__init__(
+            reason_code,
+            transmission_state=MCPTransmissionState.MAYBE_SENT,
+        )
+
+
+class MCPLifecycleError(MCPError):
+    """Raised when a synchronous client operation violates its lifecycle."""
+
+    def __init__(self, reason_code: str = "invalid_transition") -> None:
+        super().__init__(_normalize_reason_code("MCP lifecycle reason", reason_code))
 
 
 class MCPToolEffect(StrEnum):
@@ -1695,11 +1760,1193 @@ class MCPToolCatalogEvidence:
         )
 
 
+def _bounded_canonical_json(
+    value: object,
+    *,
+    label: str,
+    limits: MCPLimits,
+    max_bytes: int,
+    max_characters: int,
+    max_depth: int,
+    max_nodes: int,
+    max_object_entries: int,
+    max_array_items: int,
+    max_string_characters: int,
+) -> tuple[_FrozenJson, str, bytes]:
+    frozen = _freeze_json_bounded(
+        value,
+        label=label,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        max_object_entries=max_object_entries,
+        max_array_items=max_array_items,
+        max_string_characters=max_string_characters,
+        max_number_characters=_canonical_integer_digit_limit(),
+    )
+    try:
+        rendered = json.dumps(
+            _thaw_json(frozen),
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    except (OverflowError, RecursionError, TypeError, ValueError) as error:
+        raise _error(f"{label} could not be serialized") from error
+    encoded = rendered.encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise _error(f"{label} exceeds its byte bound")
+    if len(rendered) > max_characters:
+        raise _error(f"{label} exceeds its character bound")
+    return frozen, rendered, encoded
+
+
+def _bounded_text_blocks(
+    values: Iterable[str] | str,
+    *,
+    label: str,
+    limits: MCPLimits,
+) -> tuple[str, ...]:
+    items = (values,) if isinstance(values, str) else _bounded_iterable(
+        values,
+        label,
+        limits.max_result_content_blocks,
+    )
+    normalized: list[str] = []
+    source_bytes = 0
+    characters = 0
+    for item in items:
+        if not isinstance(item, str) or "\x00" in item:
+            raise _error(f"{label} must contain NUL-free strings")
+        try:
+            source_bytes += len(item.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise _error(f"{label} contains invalid text") from error
+        characters += len(item)
+        if source_bytes > limits.max_result_source_bytes:
+            raise _error(f"{label} exceeds its source byte bound")
+        if characters > limits.max_result_rendered_characters:
+            raise _error(f"{label} exceeds its character bound")
+        normalized.append(item)
+    return tuple(normalized)
+
+
+def _bounded_reason_codes(
+    values: Iterable[str],
+    *,
+    label: str,
+    maximum: int,
+) -> tuple[str, ...]:
+    codes = _bounded_iterable(values, label, maximum)
+    return tuple(
+        _normalize_reason_code(f"{label} item", value)
+        for value in codes
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MCPDiscoveryResult:
+    """Bounded, protocol-neutral result of one modern discovery request."""
+
+    protocol_revision: str
+    tools_capability: bool = True
+    server_info: Mapping[str, str] = field(default_factory=dict, repr=False)
+    limits: InitVar[MCPLimits | None] = None
+
+    def __post_init__(self, limits: MCPLimits | None) -> None:
+        selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP discovery limits must be MCPLimits")
+        revision = _validate_text(
+            "MCP discovery protocol revision",
+            self.protocol_revision,
+            64,
+        )
+        if not isinstance(self.tools_capability, bool):
+            raise _error("MCP discovery tools capability must be a boolean")
+        pairs = _bounded_mapping_items(
+            self.server_info,
+            "MCP discovery server info",
+            16,
+        )
+        info: dict[str, str] = {}
+        for key, value in pairs:
+            if (
+                not isinstance(key, str)
+                or not isinstance(value, str)
+                or key in info
+            ):
+                raise _error("MCP discovery server info is malformed")
+            _validate_text("MCP discovery server info key", key, 64)
+            _validate_text("MCP discovery server info value", value, 256, allow_empty=True)
+            info[key] = value
+        if len(canonical_json_bytes(info)) > selected_limits.max_aggregate_catalog_bytes:
+            raise _error("MCP discovery server info exceeds its byte bound")
+        object.__setattr__(self, "protocol_revision", revision)
+        object.__setattr__(self, "server_info", MappingProxyType(info))
+
+    @property
+    def tools_supported(self) -> bool:
+        """Compatibility alias for callers that use capability terminology."""
+
+        return self.tools_capability
+
+    @property
+    def tools_capable(self) -> bool:
+        return self.tools_capability
+
+
+@dataclass(frozen=True, slots=True)
+class MCPToolPage:
+    """Bounded, protocol-neutral response page for ``tools/list``."""
+
+    tools: Iterable[Mapping[str, object]] = field(default_factory=tuple, repr=False)
+    next_cursor: str | None = None
+    limits: InitVar[MCPLimits | None] = None
+
+    def __post_init__(self, limits: MCPLimits | None) -> None:
+        selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP tool page limits must be MCPLimits")
+        raw_tools = _bounded_iterable(
+            self.tools,
+            "MCP tool page tools",
+            selected_limits.max_total_tools,
+        )
+        bounded_tools: list[Mapping[str, object]] = []
+        aggregate_bytes = 0
+        for item in raw_tools:
+            if not isinstance(item, Mapping):
+                raise _error("MCP tool page tools must contain objects")
+            frozen, _, encoded = _bounded_canonical_json(
+                item,
+                label="MCP tool page tool",
+                limits=selected_limits,
+                max_bytes=selected_limits.max_aggregate_catalog_bytes,
+                max_characters=selected_limits.max_tool_description_characters
+                + selected_limits.max_schema_bytes,
+                max_depth=selected_limits.max_schema_depth,
+                max_nodes=selected_limits.max_schema_nodes,
+                max_object_entries=selected_limits.max_schema_object_entries,
+                max_array_items=selected_limits.max_schema_array_items,
+                max_string_characters=selected_limits.max_schema_string_characters,
+            )
+            if not isinstance(frozen, Mapping):
+                raise _error("MCP tool page tool must be an object")
+            aggregate_bytes += len(encoded)
+            if aggregate_bytes > selected_limits.max_aggregate_catalog_bytes:
+                raise _error("MCP tool page exceeds its aggregate byte bound")
+            bounded_tools.append(cast(Mapping[str, object], frozen))
+        cursor = self.next_cursor
+        if cursor is not None:
+            cursor = _validate_text(
+                "MCP tool page cursor",
+                cursor,
+                selected_limits.max_cursor_characters,
+                allow_empty=True,
+            )
+        object.__setattr__(self, "tools", tuple(bounded_tools))
+        object.__setattr__(self, "next_cursor", cursor)
+
+    @property
+    def items(self) -> tuple[Mapping[str, object], ...]:
+        """Compatibility alias for page consumers that use item terminology."""
+
+        return cast(tuple[Mapping[str, object], ...], self.tools)
+
+
+class MCPTransmissionState(StrEnum):
+    """Content-free evidence about how far one remote request progressed."""
+
+    NOT_SENT = "not_sent"
+    MAYBE_SENT = "maybe_sent"
+    RESPONSE_RECEIVED = "response_received"
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class MCPCallRequest:
+    """Immutable identity and bounded arguments for one remote call."""
+
+    remote_name: str
+    catalog_generation: str
+    schema_digest: str
+    canonical_arguments: Mapping[str, object] = field(repr=False)
+    effective_limits: MCPLimits = field(repr=False)
+    _canonical_arguments_json: str = field(init=False, repr=False)
+    _arguments_digest: str = field(init=False, repr=False)
+
+    def __init__(
+        self,
+        remote_name: str | None = None,
+        catalog_generation: str | None = None,
+        schema_digest: str | None = None,
+        canonical_arguments: Mapping[str, object] | str | None = None,
+        effective_limits: MCPLimits | None = None,
+        *,
+        arguments: Mapping[str, object] | str | None = None,
+        limits: MCPLimits | None = None,
+        remote_tool_name: str | None = None,
+        input_schema_digest: str | None = None,
+    ) -> None:
+        selected_remote_name = remote_tool_name if remote_tool_name is not None else remote_name
+        selected_schema_digest = (
+            input_schema_digest if input_schema_digest is not None else schema_digest
+        )
+        selected_arguments = (
+            arguments if arguments is not None else canonical_arguments
+        )
+        selected_limits = (
+            effective_limits
+            if effective_limits is not None
+            else (limits if limits is not None else DEFAULT_MCP_LIMITS)
+        )
+        if selected_remote_name is None:
+            raise _error("MCP call request remote name is required")
+        if catalog_generation is None:
+            raise _error("MCP call request catalog generation is required")
+        if selected_schema_digest is None:
+            raise _error("MCP call request schema digest is required")
+        if selected_arguments is None:
+            raise _error("MCP call request arguments are required")
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP call request limits must be MCPLimits")
+
+        normalized_remote_name = _validate_remote_name(selected_remote_name)
+        normalized_generation = _validate_sha256(
+            "MCP call request catalog generation",
+            catalog_generation,
+        )
+        normalized_schema_digest = _validate_sha256(
+            "MCP call request schema digest",
+            selected_schema_digest,
+        )
+        argument_value: object = selected_arguments
+        if isinstance(selected_arguments, str):
+            _validate_text(
+                "MCP call request canonical arguments",
+                selected_arguments,
+                selected_limits.max_canonical_argument_characters,
+            )
+            try:
+                argument_value = json.loads(
+                    selected_arguments,
+                    parse_constant=lambda value: (_ for _ in ()).throw(
+                        ValueError(value)
+                    ),
+                )
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                raise _error("MCP call request canonical arguments are invalid") from None
+        frozen, rendered, _ = _bounded_canonical_json(
+            argument_value,
+            label="MCP call request arguments",
+            limits=selected_limits,
+            max_bytes=selected_limits.max_raw_argument_bytes,
+            max_characters=selected_limits.max_canonical_argument_characters,
+            max_depth=selected_limits.max_schema_depth,
+            max_nodes=selected_limits.max_schema_nodes,
+            max_object_entries=selected_limits.max_schema_object_entries,
+            max_array_items=selected_limits.max_schema_array_items,
+            max_string_characters=selected_limits.max_schema_string_characters,
+        )
+        if not isinstance(frozen, Mapping):
+            raise _error("MCP call request arguments must be an object")
+        if isinstance(selected_arguments, str) and selected_arguments != rendered:
+            raise _error("MCP call request arguments must be canonical JSON")
+
+        object.__setattr__(self, "remote_name", normalized_remote_name)
+        object.__setattr__(self, "catalog_generation", normalized_generation)
+        object.__setattr__(self, "schema_digest", normalized_schema_digest)
+        object.__setattr__(self, "canonical_arguments", cast(Mapping[str, object], frozen))
+        object.__setattr__(self, "effective_limits", selected_limits)
+        object.__setattr__(self, "_canonical_arguments_json", rendered)
+        object.__setattr__(
+            self,
+            "_arguments_digest",
+            hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
+        )
+
+    @property
+    def arguments(self) -> Mapping[str, object]:
+        return self.canonical_arguments
+
+    @property
+    def canonical_arguments_json(self) -> str:
+        return self._canonical_arguments_json
+
+    @property
+    def arguments_digest(self) -> str:
+        return self._arguments_digest
+
+    @property
+    def limits(self) -> MCPLimits:
+        return self.effective_limits
+
+    @property
+    def remote_tool_name(self) -> str:
+        return self.remote_name
+
+    @property
+    def input_schema_digest(self) -> str:
+        return self.schema_digest
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class MCPCallResult:
+    """Bounded protocol-neutral terminal result for one remote call."""
+
+    text: tuple[str, ...] = field(repr=False)
+    structured_content: _FrozenJson | None = field(repr=False)
+    is_error: bool
+    omissions: tuple[str, ...]
+    completion_identity: str = field(repr=False)
+
+    def __init__(
+        self,
+        text: Iterable[str] | str = (),
+        structured_content: object | None = None,
+        is_error: bool = False,
+        omissions: Iterable[str] = (),
+        completion_identity: str | None = None,
+        *,
+        text_blocks: Iterable[str] | str | None = None,
+        completion_id: str | None = None,
+        limits: MCPLimits | None = None,
+    ) -> None:
+        selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP call result limits must be MCPLimits")
+        if text_blocks is not None:
+            if text != ():
+                raise _error("MCP call result text aliases disagree")
+            text = text_blocks
+        selected_completion = (
+            completion_id if completion_id is not None else completion_identity
+        )
+        if selected_completion is None:
+            raise _error("MCP call result completion identity is required")
+        normalized_text = _bounded_text_blocks(
+            text,
+            label="MCP call result text",
+            limits=selected_limits,
+        )
+        text_source_bytes = sum(len(item.encode("utf-8")) for item in normalized_text)
+        text_characters = sum(len(item) for item in normalized_text)
+        normalized_structured: _FrozenJson | None = None
+        structured_source_bytes = 0
+        structured_characters = 0
+        if structured_content is not None:
+            normalized_structured, rendered_structured, encoded_structured = (
+                _bounded_canonical_json(
+                    structured_content,
+                    label="MCP call result structured content",
+                    limits=selected_limits,
+                    max_bytes=selected_limits.max_result_source_bytes,
+                    max_characters=selected_limits.max_result_rendered_characters,
+                    max_depth=selected_limits.max_result_structured_depth,
+                    max_nodes=selected_limits.max_result_structured_nodes,
+                    max_object_entries=selected_limits.max_schema_object_entries,
+                    max_array_items=selected_limits.max_schema_array_items,
+                    max_string_characters=selected_limits.max_result_rendered_characters,
+                )
+            )
+            structured_source_bytes = len(encoded_structured)
+            structured_characters = len(rendered_structured)
+        if (
+            text_source_bytes + structured_source_bytes
+            > selected_limits.max_result_source_bytes
+        ):
+            raise _error("MCP call result exceeds its source byte bound")
+        if (
+            text_characters + structured_characters
+            > selected_limits.max_result_rendered_characters
+        ):
+            raise _error("MCP call result exceeds its character bound")
+        normalized_omissions = _bounded_reason_codes(
+            omissions,
+            label="MCP call result omissions",
+            maximum=selected_limits.max_omissions,
+        )
+        normalized_completion = _validate_text(
+            "MCP call result completion identity",
+            selected_completion,
+            128,
+        )
+        if not isinstance(is_error, bool):
+            raise _error("MCP call result is_error must be a boolean")
+        object.__setattr__(self, "text", normalized_text)
+        object.__setattr__(self, "structured_content", normalized_structured)
+        object.__setattr__(self, "is_error", is_error)
+        object.__setattr__(self, "omissions", normalized_omissions)
+        object.__setattr__(self, "completion_identity", normalized_completion)
+
+    @property
+    def text_blocks(self) -> tuple[str, ...]:
+        return self.text
+
+    @property
+    def completion_id(self) -> str:
+        return self.completion_identity
+
+    @property
+    def transmission_state(self) -> MCPTransmissionState:
+        return MCPTransmissionState.RESPONSE_RECEIVED
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class MCPClientCloseResult:
+    """Content-free evidence returned after one client close attempt."""
+
+    startup_occurred: bool
+    protocol_streams_closed: bool
+    direct_child_reaped: bool
+    termination_attempted: bool
+    force_kill_attempted: bool
+    stderr_truncated: bool
+    reason_codes: tuple[str, ...]
+    elapsed_seconds: float
+
+    def __init__(
+        self,
+        startup_occurred: bool = False,
+        protocol_streams_closed: bool = False,
+        direct_child_reaped: bool = False,
+        termination_attempted: bool = False,
+        force_kill_attempted: bool = False,
+        stderr_truncated: bool = False,
+        reason_codes: Iterable[str] = (),
+        elapsed_seconds: float = 0.0,
+        *,
+        started: bool | None = None,
+        streams_closed: bool | None = None,
+        reaped: bool | None = None,
+        termination_requested: bool | None = None,
+        force_kill_requested: bool | None = None,
+        diagnostics: Iterable[str] | None = None,
+        limits: MCPLimits | None = None,
+    ) -> None:
+        selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP close result limits must be MCPLimits")
+        values = {
+            "startup_occurred": startup_occurred if started is None else started,
+            "protocol_streams_closed": (
+                protocol_streams_closed
+                if streams_closed is None
+                else streams_closed
+            ),
+            "direct_child_reaped": direct_child_reaped if reaped is None else reaped,
+            "termination_attempted": (
+                termination_attempted
+                if termination_requested is None
+                else termination_requested
+            ),
+            "force_kill_attempted": (
+                force_kill_attempted
+                if force_kill_requested is None
+                else force_kill_requested
+            ),
+            "stderr_truncated": stderr_truncated,
+        }
+        if diagnostics is not None:
+            if reason_codes != ():
+                raise _error("MCP close result diagnostic aliases disagree")
+            reason_codes = diagnostics
+        for label, value in values.items():
+            if not isinstance(value, bool):
+                raise _error(f"MCP close result {label} must be a boolean")
+        if (
+            isinstance(elapsed_seconds, bool)
+            or not isinstance(elapsed_seconds, (int, float))
+            or not math.isfinite(float(elapsed_seconds))
+            or float(elapsed_seconds) < 0
+        ):
+            raise _error("MCP close result elapsed time is invalid")
+        normalized_reasons = _bounded_reason_codes(
+            reason_codes,
+            label="MCP close result reason codes",
+            maximum=selected_limits.max_diagnostics,
+        )
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "reason_codes", normalized_reasons)
+        object.__setattr__(self, "elapsed_seconds", float(elapsed_seconds))
+
+    @property
+    def started(self) -> bool:
+        return self.startup_occurred
+
+    @property
+    def streams_closed(self) -> bool:
+        return self.protocol_streams_closed
+
+    @property
+    def reaped(self) -> bool:
+        return self.direct_child_reaped
+
+    @property
+    def termination_requested(self) -> bool:
+        return self.termination_attempted
+
+    @property
+    def force_kill_requested(self) -> bool:
+        return self.force_kill_attempted
+
+    @property
+    def diagnostics(self) -> tuple[str, ...]:
+        return self.reason_codes
+
+    @property
+    def succeeded(self) -> bool:
+        return self.protocol_streams_closed and self.direct_child_reaped
+
+    @property
+    def cleanup_succeeded(self) -> bool:
+        return self.succeeded
+
+
+@runtime_checkable
+class MCPClient(Protocol):
+    """Synchronous application port implemented by transport adapters."""
+
+    @property
+    def identity(self) -> str: ...
+
+    def start(self, context: RunContext) -> MCPDiscoveryResult: ...
+
+    def list_tools(
+        self,
+        cursor: str | None,
+        context: RunContext,
+    ) -> MCPToolPage: ...
+
+    def call_tool(
+        self,
+        request: MCPCallRequest,
+        context: RunContext,
+    ) -> MCPCallResult: ...
+
+    def close(self) -> MCPClientCloseResult: ...
+
+
+class MCPClientState(StrEnum):
+    """Lifecycle state of one synchronous MCP client instance."""
+
+    NEW = "new"
+    STARTING = "starting"
+    DISCOVERING = "discovering"
+    READY = "ready"
+    CALLING = "calling"
+    CLOSING = "closing"
+    CLOSED = "closed"
+    FAILED = "failed"
+
+
+MCPClientLifecycleState = MCPClientState
+MCPClientLifecycle = MCPClientState
+MCPCallLimits = MCPLimits
+
+_NO_SCRIPT_FIXTURE = object()
+_ScriptFixture = (
+    MCPDiscoveryResult
+    | MCPToolPage
+    | MCPCallResult
+    | MCPClientCloseResult
+    | Exception
+)
+
+
+def _normalize_fixture_collection(
+    values: Iterable[object],
+    *,
+    label: str,
+    maximum: int,
+    expected_type: type[_T],
+    normalizer: Callable[[_T], _T],
+) -> tuple[_T | Exception, ...]:
+    raw_values = _bounded_iterable(values, label, maximum)
+    normalized: list[_T | Exception] = []
+    for value in raw_values:
+        if isinstance(value, Exception):
+            normalized.append(value)
+        elif isinstance(value, expected_type):
+            normalized.append(normalizer(value))
+        else:
+            raise _error(f"{label} contains an invalid fixture")
+    return tuple(normalized)
+
+
+class ScriptedMCPClient:
+    """Finite synchronous MCP client for deterministic protocol-boundary tests."""
+
+    def __init__(
+        self,
+        identity: str = "scripted-mcp",
+        *,
+        discovery: MCPDiscoveryResult | Exception | None = None,
+        pages: Iterable[MCPToolPage | Exception] = (),
+        calls: Iterable[MCPCallResult | Exception] = (),
+        close_result: MCPClientCloseResult | Exception | None = None,
+        limits: MCPLimits | None = None,
+        **fixture_aliases: object,
+    ) -> None:
+        selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
+        if not isinstance(selected_limits, MCPLimits):
+            raise _error("MCP scripted client limits must be MCPLimits")
+        normalized_identity = _validate_text(
+            "MCP scripted client identity",
+            identity,
+            128,
+        )
+        if "start_fixture" in fixture_aliases:
+            if discovery is not None:
+                raise _error("MCP scripted discovery fixtures are duplicated")
+            discovery = cast(MCPDiscoveryResult | Exception, fixture_aliases.pop("start_fixture"))
+        if "start_result" in fixture_aliases:
+            if discovery is not None:
+                raise _error("MCP scripted discovery fixtures are duplicated")
+            discovery = cast(MCPDiscoveryResult | Exception, fixture_aliases.pop("start_result"))
+        if "start" in fixture_aliases:
+            if discovery is not None:
+                raise _error("MCP scripted discovery fixtures are duplicated")
+            discovery = cast(MCPDiscoveryResult | Exception, fixture_aliases.pop("start"))
+        if "discovery_fixture" in fixture_aliases:
+            if discovery is not None:
+                raise _error("MCP scripted discovery fixtures are duplicated")
+            discovery = cast(
+                MCPDiscoveryResult | Exception,
+                fixture_aliases.pop("discovery_fixture"),
+            )
+        if "discovery_steps" in fixture_aliases:
+            if discovery is not None:
+                raise _error("MCP scripted discovery fixtures are duplicated")
+            discovery_steps = _bounded_iterable(
+                cast(Iterable[object], fixture_aliases.pop("discovery_steps")),
+                "MCP scripted discovery fixtures",
+                1,
+            )
+            discovery = (
+                cast(MCPDiscoveryResult | Exception, discovery_steps[0])
+                if discovery_steps
+                else None
+            )
+        if "page_fixtures" in fixture_aliases:
+            if pages != ():
+                raise _error("MCP scripted page fixtures are duplicated")
+            pages = cast(Iterable[MCPToolPage | Exception], fixture_aliases.pop("page_fixtures"))
+        if "page_steps" in fixture_aliases:
+            if pages != ():
+                raise _error("MCP scripted page fixtures are duplicated")
+            pages = cast(Iterable[MCPToolPage | Exception], fixture_aliases.pop("page_steps"))
+        if "list_fixtures" in fixture_aliases:
+            if pages != ():
+                raise _error("MCP scripted page fixtures are duplicated")
+            pages = cast(Iterable[MCPToolPage | Exception], fixture_aliases.pop("list_fixtures"))
+        if "list_steps" in fixture_aliases:
+            if pages != ():
+                raise _error("MCP scripted page fixtures are duplicated")
+            pages = cast(Iterable[MCPToolPage | Exception], fixture_aliases.pop("list_steps"))
+        if "list_tools" in fixture_aliases:
+            if pages != ():
+                raise _error("MCP scripted page fixtures are duplicated")
+            pages = cast(Iterable[MCPToolPage | Exception], fixture_aliases.pop("list_tools"))
+        if "call_fixtures" in fixture_aliases:
+            if calls != ():
+                raise _error("MCP scripted call fixtures are duplicated")
+            calls = cast(Iterable[MCPCallResult | Exception], fixture_aliases.pop("call_fixtures"))
+        if "call_results" in fixture_aliases:
+            if calls != ():
+                raise _error("MCP scripted call fixtures are duplicated")
+            calls = cast(Iterable[MCPCallResult | Exception], fixture_aliases.pop("call_results"))
+        if "call_steps" in fixture_aliases:
+            if calls != ():
+                raise _error("MCP scripted call fixtures are duplicated")
+            calls = cast(Iterable[MCPCallResult | Exception], fixture_aliases.pop("call_steps"))
+        if "call_tool" in fixture_aliases:
+            if calls != ():
+                raise _error("MCP scripted call fixtures are duplicated")
+            calls = cast(Iterable[MCPCallResult | Exception], fixture_aliases.pop("call_tool"))
+        if "close_fixture" in fixture_aliases:
+            if close_result is not None:
+                raise _error("MCP scripted close fixtures are duplicated")
+            close_result = cast(
+                MCPClientCloseResult | Exception,
+                fixture_aliases.pop("close_fixture"),
+            )
+        if "close" in fixture_aliases:
+            if close_result is not None:
+                raise _error("MCP scripted close fixtures are duplicated")
+            close_result = cast(
+                MCPClientCloseResult | Exception,
+                fixture_aliases.pop("close"),
+            )
+        if "close_fixtures" in fixture_aliases:
+            if close_result is not None:
+                raise _error("MCP scripted close fixtures are duplicated")
+            close_fixtures = cast(
+                Iterable[MCPClientCloseResult | Exception],
+                fixture_aliases.pop("close_fixtures"),
+            )
+        elif "close_steps" in fixture_aliases:
+            if close_result is not None:
+                raise _error("MCP scripted close fixtures are duplicated")
+            close_fixtures = cast(
+                Iterable[MCPClientCloseResult | Exception],
+                fixture_aliases.pop("close_steps"),
+            )
+        else:
+            close_fixtures = ()
+        if fixture_aliases:
+            raise _error("MCP scripted client fixture option is unsupported")
+
+        if discovery is None:
+            normalized_discovery: MCPDiscoveryResult | Exception | object = _NO_SCRIPT_FIXTURE
+        elif isinstance(discovery, Exception):
+            normalized_discovery = discovery
+        elif isinstance(discovery, MCPDiscoveryResult):
+            normalized_discovery = MCPDiscoveryResult(
+                protocol_revision=discovery.protocol_revision,
+                tools_capability=discovery.tools_capability,
+                server_info=discovery.server_info,
+                limits=selected_limits,
+            )
+        else:
+            raise _error("MCP scripted discovery fixture is invalid")
+
+        normalized_pages = _normalize_fixture_collection(
+            pages,
+            label="MCP scripted page fixtures",
+            maximum=selected_limits.max_discovery_pages,
+            expected_type=MCPToolPage,
+            normalizer=lambda value: MCPToolPage(
+                tools=value.tools,
+                next_cursor=value.next_cursor,
+                limits=selected_limits,
+            ),
+        )
+        normalized_calls = _normalize_fixture_collection(
+            calls,
+            label="MCP scripted call fixtures",
+            maximum=selected_limits.max_action_records,
+            expected_type=MCPCallResult,
+            normalizer=lambda value: MCPCallResult(
+                text=value.text,
+                structured_content=value.structured_content,
+                is_error=value.is_error,
+                omissions=value.omissions,
+                completion_identity=value.completion_identity,
+                limits=selected_limits,
+            ),
+        )
+        normalized_close_fixtures = _normalize_fixture_collection(
+            close_fixtures,
+            label="MCP scripted close fixtures",
+            maximum=selected_limits.max_action_records,
+            expected_type=MCPClientCloseResult,
+            normalizer=lambda value: MCPClientCloseResult(
+                startup_occurred=value.startup_occurred,
+                protocol_streams_closed=value.protocol_streams_closed,
+                direct_child_reaped=value.direct_child_reaped,
+                termination_attempted=value.termination_attempted,
+                force_kill_attempted=value.force_kill_attempted,
+                stderr_truncated=value.stderr_truncated,
+                reason_codes=value.reason_codes,
+                elapsed_seconds=value.elapsed_seconds,
+                limits=selected_limits,
+            ),
+        )
+        if close_result is not None:
+            if isinstance(close_result, Exception):
+                normalized_close_fixtures = (*normalized_close_fixtures, close_result)
+            elif isinstance(close_result, MCPClientCloseResult):
+                normalized_close_fixtures = (
+                    *normalized_close_fixtures,
+                    MCPClientCloseResult(
+                        startup_occurred=close_result.startup_occurred,
+                        protocol_streams_closed=close_result.protocol_streams_closed,
+                        direct_child_reaped=close_result.direct_child_reaped,
+                        termination_attempted=close_result.termination_attempted,
+                        force_kill_attempted=close_result.force_kill_attempted,
+                        stderr_truncated=close_result.stderr_truncated,
+                        reason_codes=close_result.reason_codes,
+                        elapsed_seconds=close_result.elapsed_seconds,
+                        limits=selected_limits,
+                    ),
+                )
+            else:
+                raise _error("MCP scripted close fixture is invalid")
+        if len(normalized_close_fixtures) > selected_limits.max_action_records:
+            raise _error("MCP scripted close fixtures exceed their item bound")
+
+        self._identity = normalized_identity
+        self._limits = selected_limits
+        self._discovery_fixture = normalized_discovery
+        self._pages = normalized_pages
+        self._calls = normalized_calls
+        self._close_fixtures = normalized_close_fixtures
+        self._page_index = 0
+        self._call_index = 0
+        self._close_index = 0
+        self._discovery_consumed = False
+        self._started = False
+        self._active_operation: str | None = None
+        self._state = MCPClientState.NEW
+        self._last_transmission_state: MCPTransmissionState | None = None
+        self._lock = RLock()
+
+    @property
+    def identity(self) -> str:
+        return self._identity
+
+    @property
+    def state(self) -> MCPClientState:
+        with self._lock:
+            return self._state
+
+    @property
+    def lifecycle(self) -> MCPClientState:
+        return self.state
+
+    @property
+    def lifecycle_state(self) -> MCPClientState:
+        return self.state
+
+    @property
+    def phase(self) -> MCPClientState:
+        return self.state
+
+    @property
+    def sequential_only(self) -> bool:
+        return True
+
+    @property
+    def last_transmission_state(self) -> MCPTransmissionState | None:
+        with self._lock:
+            return self._last_transmission_state
+
+    @property
+    def consumed_pages(self) -> int:
+        return self._page_index
+
+    @property
+    def page_count(self) -> int:
+        return self._page_index
+
+    @property
+    def consumed_calls(self) -> int:
+        return self._call_index
+
+    @property
+    def call_count(self) -> int:
+        return self._call_index
+
+    def __repr__(self) -> str:
+        return (
+            "ScriptedMCPClient("
+            f"state={self.state.value!r}, "
+            f"pages_remaining={len(self._pages) - self._page_index}, "
+            f"calls_remaining={len(self._calls) - self._call_index})"
+        )
+
+    def start(self, context: RunContext) -> MCPDiscoveryResult:
+        self._begin_operation(
+            operation="start",
+            expected=(MCPClientState.NEW,),
+            working=MCPClientState.STARTING,
+        )
+        try:
+            self._check_context(context)
+            fixture = self._discovery_fixture
+            if fixture is _NO_SCRIPT_FIXTURE:
+                raise MCPTransportError(
+                    "script_exhausted",
+                    transmission_state=MCPTransmissionState.NOT_SENT,
+                )
+            if isinstance(fixture, Exception):
+                _raise_script_fixture_error(fixture, default_state=MCPTransmissionState.NOT_SENT)
+            if not isinstance(fixture, MCPDiscoveryResult):
+                raise MCPProtocolError("script_fixture_invalid")
+            result = MCPDiscoveryResult(
+                protocol_revision=fixture.protocol_revision,
+                tools_capability=fixture.tools_capability,
+                server_info=fixture.server_info,
+                limits=self._limits,
+            )
+            self._check_context(context)
+        except (RunCancelledError, RunDeadlineExceededError):
+            self._fail_operation()
+            raise
+        except MCPError:
+            self._fail_operation()
+            raise
+        except Exception:
+            self._fail_operation()
+            raise MCPTransportError(
+                "script_fixture_failure",
+                transmission_state=MCPTransmissionState.NOT_SENT,
+            ) from None
+        self._finish_operation(MCPClientState.DISCOVERING)
+        self._started = True
+        self._discovery_consumed = True
+        return result
+
+    def list_tools(
+        self,
+        cursor: str | None,
+        context: RunContext,
+    ) -> MCPToolPage:
+        self._begin_operation(
+            operation="list_tools",
+            expected=(MCPClientState.DISCOVERING,),
+            working=MCPClientState.DISCOVERING,
+        )
+        try:
+            self._check_context(context)
+            if cursor is not None:
+                _validate_text(
+                    "MCP scripted list cursor",
+                    cursor,
+                    self._limits.max_cursor_characters,
+                    allow_empty=True,
+                )
+            if self._page_index >= len(self._pages):
+                raise MCPTransportError(
+                    "script_exhausted",
+                    transmission_state=MCPTransmissionState.NOT_SENT,
+                )
+            fixture = self._pages[self._page_index]
+            self._page_index += 1
+            if isinstance(fixture, Exception):
+                _raise_script_fixture_error(fixture, default_state=MCPTransmissionState.NOT_SENT)
+            if not isinstance(fixture, MCPToolPage):
+                raise MCPProtocolError("script_fixture_invalid")
+            page = MCPToolPage(
+                tools=fixture.tools,
+                next_cursor=fixture.next_cursor,
+                limits=self._limits,
+            )
+            self._check_context(context)
+        except (RunCancelledError, RunDeadlineExceededError):
+            self._fail_operation()
+            raise
+        except MCPError:
+            self._fail_operation()
+            raise
+        except Exception:
+            self._fail_operation()
+            raise MCPTransportError(
+                "script_fixture_failure",
+                transmission_state=MCPTransmissionState.NOT_SENT,
+            ) from None
+        self._finish_operation(
+            MCPClientState.DISCOVERING
+            if page.next_cursor is not None
+            else MCPClientState.READY
+        )
+        return page
+
+    def call_tool(
+        self,
+        request: MCPCallRequest,
+        context: RunContext,
+    ) -> MCPCallResult:
+        self._begin_operation(
+            operation="call_tool",
+            expected=(MCPClientState.READY,),
+            working=MCPClientState.CALLING,
+        )
+        with self._lock:
+            self._last_transmission_state = MCPTransmissionState.NOT_SENT
+        try:
+            self._check_context(context)
+            if not isinstance(request, MCPCallRequest):
+                raise MCPProtocolError("call_request_invalid")
+            _ensure_limits_within(request.effective_limits, self._limits)
+            if self._call_index >= len(self._calls):
+                raise MCPTransportError(
+                    "script_exhausted",
+                    transmission_state=MCPTransmissionState.NOT_SENT,
+                )
+            fixture = self._calls[self._call_index]
+            self._call_index += 1
+            if isinstance(fixture, Exception):
+                _raise_script_fixture_error(fixture, default_state=MCPTransmissionState.NOT_SENT)
+            if not isinstance(fixture, MCPCallResult):
+                raise MCPProtocolError("script_fixture_invalid")
+            result = MCPCallResult(
+                text=fixture.text,
+                structured_content=fixture.structured_content,
+                is_error=fixture.is_error,
+                omissions=fixture.omissions,
+                completion_identity=fixture.completion_identity,
+                limits=self._limits,
+            )
+            self._check_context(context)
+        except (RunCancelledError, RunDeadlineExceededError):
+            self._fail_operation()
+            raise
+        except MCPError as error:
+            self._last_transmission_state = (
+                error.transmission_state
+                if isinstance(error, MCPTransportError)
+                else MCPTransmissionState.NOT_SENT
+            )
+            self._fail_operation()
+            raise
+        except Exception:
+            self._last_transmission_state = MCPTransmissionState.NOT_SENT
+            self._fail_operation()
+            raise MCPTransportError(
+                "script_fixture_failure",
+                transmission_state=MCPTransmissionState.NOT_SENT,
+            ) from None
+        self._last_transmission_state = MCPTransmissionState.RESPONSE_RECEIVED
+        self._finish_operation(MCPClientState.READY)
+        return result
+
+    def close(self) -> MCPClientCloseResult:
+        with self._lock:
+            if self._state is MCPClientState.CLOSED:
+                raise MCPLifecycleError("close_after_closed")
+            if self._active_operation is not None:
+                self._state = MCPClientState.FAILED
+                self._active_operation = None
+                raise MCPLifecycleError("close_during_operation")
+            self._state = MCPClientState.CLOSING
+            self._active_operation = "close"
+        try:
+            if self._close_index < len(self._close_fixtures):
+                fixture = self._close_fixtures[self._close_index]
+                self._close_index += 1
+            else:
+                fixture = MCPClientCloseResult(
+                    startup_occurred=self._started,
+                    protocol_streams_closed=self._started,
+                    direct_child_reaped=self._started,
+                    reason_codes=(),
+                )
+            if isinstance(fixture, Exception):
+                _raise_script_fixture_error(
+                    fixture,
+                    default_state=MCPTransmissionState.NOT_SENT,
+                )
+            if not isinstance(fixture, MCPClientCloseResult):
+                raise MCPProtocolError("close_fixture_invalid")
+            result = MCPClientCloseResult(
+                startup_occurred=fixture.startup_occurred,
+                protocol_streams_closed=fixture.protocol_streams_closed,
+                direct_child_reaped=fixture.direct_child_reaped,
+                termination_attempted=fixture.termination_attempted,
+                force_kill_attempted=fixture.force_kill_attempted,
+                stderr_truncated=fixture.stderr_truncated,
+                reason_codes=fixture.reason_codes,
+                elapsed_seconds=fixture.elapsed_seconds,
+                limits=self._limits,
+            )
+        except MCPError:
+            self._fail_operation()
+            raise
+        except Exception:
+            self._fail_operation()
+            raise MCPTransportError("close_fixture_failure") from None
+        with self._lock:
+            self._state = MCPClientState.CLOSED
+            self._active_operation = None
+        return result
+
+    def _check_context(self, context: RunContext) -> None:
+        if not isinstance(context, RunContext):
+            raise TypeError("MCP client requires a RunContext")
+        context.check_active()
+
+    def _begin_operation(
+        self,
+        *,
+        operation: str,
+        expected: tuple[MCPClientState, ...],
+        working: MCPClientState,
+    ) -> None:
+        with self._lock:
+            if self._active_operation is not None:
+                self._state = MCPClientState.FAILED
+                self._active_operation = None
+                raise MCPLifecycleError("concurrent_operation")
+            if self._state not in expected:
+                if self._state is not MCPClientState.CLOSED:
+                    self._state = MCPClientState.FAILED
+                raise MCPLifecycleError("invalid_transition")
+            self._active_operation = operation
+            self._state = working
+
+    def _finish_operation(self, state: MCPClientState) -> None:
+        with self._lock:
+            if self._state is MCPClientState.FAILED:
+                self._active_operation = None
+                raise MCPLifecycleError("operation_after_failure")
+            self._state = state
+            self._active_operation = None
+
+    def _fail_operation(self) -> None:
+        with self._lock:
+            if self._state is not MCPClientState.CLOSED:
+                self._state = MCPClientState.FAILED
+            self._active_operation = None
+
+
+def _ensure_limits_within(effective: MCPLimits, configured: MCPLimits) -> None:
+    for name in _ALL_LIMIT_FIELDS:
+        if getattr(effective, name) > getattr(configured, name):
+            raise MCPConfigurationError("MCP call request exceeds client limits")
+
+
+def _raise_script_fixture_error(
+    error: Exception,
+    *,
+    default_state: MCPTransmissionState,
+) -> NoReturn:
+    if isinstance(error, RunCancelledError):
+        raise RunCancelledError("script_fixture_cancelled") from None
+    if isinstance(error, RunDeadlineExceededError):
+        raise RunDeadlineExceededError("script_fixture_deadline") from None
+    if isinstance(error, MCPUnknownEffectError):
+        raise MCPUnknownEffectError("script_fixture_unknown_effect") from None
+    if isinstance(error, MCPTransportError):
+        raise MCPTransportError(
+            "script_fixture_failure",
+            transmission_state=error.transmission_state,
+        ) from None
+    if isinstance(error, MCPProtocolError):
+        raise MCPProtocolError("script_fixture_protocol_failure") from None
+    if isinstance(error, MCPLifecycleError):
+        raise MCPLifecycleError("script_fixture_lifecycle_failure") from None
+    if isinstance(error, MCPConfigurationError):
+        raise MCPConfigurationError("script_fixture_configuration_failure") from None
+    raise MCPTransportError(
+        "script_fixture_failure",
+        transmission_state=default_state,
+    ) from None
+
+
 __all__ = [
     "DEFAULT_MCP_LIMITS",
     "MCPConfigError",
     "MCPConfigurationError",
     "MCPError",
+    "MCPProtocolError",
+    "MCPTransportError",
+    "MCPUnknownEffectError",
+    "MCPLifecycleError",
+    "MCPDiscoveryResult",
+    "MCPToolPage",
+    "MCPCallRequest",
+    "MCPCallResult",
+    "MCPTransmissionState",
+    "MCPClientCloseResult",
+    "MCPClient",
+    "MCPClientState",
+    "MCPClientLifecycleState",
+    "MCPClientLifecycle",
+    "MCPCallLimits",
+    "ScriptedMCPClient",
     "MCPToolCatalog",
     "MCPToolCatalogEvidence",
     "MCPToolDescriptor",
