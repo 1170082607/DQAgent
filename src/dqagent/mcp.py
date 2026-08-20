@@ -30,6 +30,7 @@ from dqagent.errors import (
     RunDeadlineExceededError,
 )
 from dqagent.execution import RunContext
+from dqagent.models import ToolDefinition
 
 MCP_CONFIG_SCHEMA_VERSION: Final = 1
 MCP_PROTOCOL_REVISION: Final = "2026-07-28"
@@ -1488,9 +1489,16 @@ class MCPToolCatalog:
     server_info: Mapping[str, str] = field(default_factory=dict)
     generation_digest: str = ""
     limits: InitVar[MCPLimits | None] = None
+    local_tool_names: InitVar[Iterable[str] | None] = None
+    reserved_tool_names: InitVar[Iterable[str] | None] = None
     _limits: MCPLimits = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self, limits: MCPLimits | None) -> None:
+    def __post_init__(
+        self,
+        limits: MCPLimits | None,
+        local_tool_names: Iterable[str] | None,
+        reserved_tool_names: Iterable[str] | None,
+    ) -> None:
         server_id = _validate_text("MCP catalog server_id", self.server_id, 32)
         if _SERVER_ID_RE.fullmatch(server_id) is None:
             raise _error("MCP catalog server_id does not match the provider-safe pattern")
@@ -1504,6 +1512,10 @@ class MCPToolCatalog:
         selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
         if not isinstance(selected_limits, MCPLimits):
             raise _error("MCP limits must be MCPLimits")
+        if local_tool_names is None or reserved_tool_names is None:
+            raise _error(
+                "MCP catalog construction requires local and reserved name context"
+            )
         descriptors = _bounded_iterable(
             self.descriptors,
             "MCP catalog descriptors",
@@ -1531,14 +1543,28 @@ class MCPToolCatalog:
                 raise _error("MCP catalog remote names must be unique")
             remote_names.add(descriptor.remote_name)
             local_names.append(descriptor.local_name)
+        local_context = _bounded_name_set(
+            local_tool_names,
+            label="local tool names",
+            maximum=selected_limits.max_total_tools,
+            character_limit=selected_limits.max_tool_name_characters,
+        )
+        reserved_context = _bounded_name_set(
+            reserved_tool_names,
+            label="reserved tool names",
+            maximum=selected_limits.max_total_tools,
+            character_limit=selected_limits.max_tool_name_characters,
+        )
         validate_mcp_name_collisions(
+            local_names=local_context,
+            reserved_names=reserved_context,
             mcp_names=local_names,
             limits=selected_limits,
         )
         omitted = _bounded_name_set(
             self.omitted_remote_names,
             label="MCP catalog omitted names",
-            maximum=selected_limits.max_grants,
+            maximum=selected_limits.max_omissions,
             character_limit=128,
         )
         if any(_REMOTE_NAME_RE.fullmatch(value) is None for value in omitted):
@@ -1647,12 +1673,14 @@ class MCPToolCatalog:
                 _bounded_name_set(
                     omitted_remote_names,
                     label="MCP catalog omitted names",
-                    maximum=selected_limits.max_grants,
+                    maximum=selected_limits.max_omissions,
                     character_limit=128,
                 )
             ),
             server_info={} if server_info is None else server_info,
             limits=selected_limits,
+            local_tool_names=local,
+            reserved_tool_names=reserved,
         )
 
 
@@ -1758,6 +1786,83 @@ class MCPToolCatalogEvidence:
             failed=failed,
             limits=catalog._limits,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class MCPToolCatalogComposition:
+    """Atomic frozen catalog plus the model-facing definitions derived from it."""
+
+    catalog: MCPToolCatalog
+    tool_definitions: tuple[ToolDefinition, ...]
+    evidence: MCPToolCatalogEvidence
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.catalog, MCPToolCatalog):
+            raise _error("MCP catalog composition requires an MCPToolCatalog")
+        if not isinstance(self.evidence, MCPToolCatalogEvidence):
+            raise _error("MCP catalog composition requires catalog evidence")
+        definitions = _bounded_iterable(
+            self.tool_definitions,
+            "MCP catalog tool definitions",
+            self.catalog._limits.max_total_tools,
+        )
+        if any(not isinstance(item, ToolDefinition) for item in definitions):
+            raise _error("MCP catalog tool definitions are invalid")
+        if len(definitions) != len(self.catalog.descriptors):
+            raise _error("MCP catalog definitions do not cover the frozen catalog")
+        for descriptor, definition in zip(
+            self.catalog.descriptors,
+            definitions,
+            strict=True,
+        ):
+            if (
+                definition.name != descriptor.local_name
+                or definition.description != descriptor.description
+                or definition.input_schema != descriptor.input_schema
+            ):
+                raise _error("MCP catalog definition does not match its descriptor")
+        expected_evidence = MCPToolCatalogEvidence.from_catalog(
+            self.catalog,
+            page_count=self.evidence.page_count,
+        )
+        if (
+            self.evidence.generation_digest != expected_evidence.generation_digest
+            or self.evidence.admitted_count != expected_evidence.admitted_count
+            or self.evidence.omitted_count != expected_evidence.omitted_count
+            or self.evidence.local_names != expected_evidence.local_names
+            or self.evidence.schema_digests != expected_evidence.schema_digests
+            or self.evidence.failed
+            or self.evidence.truncated
+        ):
+            raise _error("MCP catalog evidence does not match the frozen catalog")
+        frozen_definitions = tuple(
+            ToolDefinition(
+                name=descriptor.local_name,
+                description=descriptor.description,
+                input_schema=descriptor.input_schema,
+            )
+            for descriptor in self.catalog.descriptors
+        )
+        object.__setattr__(self, "tool_definitions", frozen_definitions)
+        object.__setattr__(self, "evidence", expected_evidence)
+
+    @property
+    def definitions(self) -> tuple[ToolDefinition, ...]:
+        """Compatibility alias for the provider-neutral definition tuple."""
+
+        return self.tool_definitions
+
+    @property
+    def generation_digest(self) -> str:
+        return self.catalog.generation_digest
+
+    @property
+    def generation(self) -> str:
+        return self.catalog.generation_digest
+
+    @property
+    def catalog_generation(self) -> str:
+        return self.catalog.generation_digest
 
 
 def _bounded_canonical_json(
@@ -2311,6 +2416,9 @@ class MCPClient(Protocol):
     @property
     def identity(self) -> str: ...
 
+    @property
+    def limits(self) -> MCPLimits: ...
+
     def start(self, context: RunContext) -> MCPDiscoveryResult: ...
 
     def list_tools(
@@ -2596,6 +2704,10 @@ class ScriptedMCPClient:
     @property
     def identity(self) -> str:
         return self._identity
+
+    @property
+    def limits(self) -> MCPLimits:
+        return self._limits
 
     @property
     def state(self) -> MCPClientState:
@@ -2892,6 +3004,243 @@ class ScriptedMCPClient:
             self._active_operation = None
 
 
+def _validate_remote_tool_page_item(
+    item: Mapping[str, object],
+    *,
+    limits: MCPLimits,
+) -> str:
+    """Validate one bounded tools/list item before it can affect admission."""
+
+    if not isinstance(item, Mapping):
+        raise MCPProtocolError("malformed_page")
+    try:
+        remote_name = _validate_remote_name(item.get("name"))
+    except MCPConfigurationError:
+        raise MCPProtocolError("malformed_tool") from None
+
+    raw_input_schema = item.get("inputSchema")
+    if not isinstance(raw_input_schema, Mapping):
+        raise MCPProtocolError("input_schema_missing")
+    admit_mcp_schema(cast(Mapping[str, object], raw_input_schema), limits=limits)
+
+    if "outputSchema" in item:
+        raw_output_schema = item["outputSchema"]
+        if not isinstance(raw_output_schema, Mapping):
+            raise MCPProtocolError("output_schema_malformed")
+        admit_mcp_schema(cast(Mapping[str, object], raw_output_schema), limits=limits)
+
+    description = item.get("description")
+    if description is not None and not isinstance(description, str):
+        raise MCPProtocolError("description_malformed")
+    _model_description(description, limits=limits)
+
+    title = item.get("title")
+    if title is not None:
+        _validate_text(
+            "MCP tool title",
+            title,
+            limits.max_tool_title_characters,
+            allow_empty=True,
+        )
+    _discard_bounded_annotations(item.get("annotations"), limits=limits)
+    return remote_name
+
+
+def _descriptor_from_remote_item(
+    item: Mapping[str, object],
+    *,
+    config: MCPServerConfig,
+    grant: MCPToolGrant,
+) -> MCPToolDescriptor:
+    raw_input_schema = item.get("inputSchema")
+    raw_output_schema = item.get("outputSchema")
+    if not isinstance(raw_input_schema, Mapping):
+        raise MCPProtocolError("input_schema_missing")
+    if not isinstance(raw_output_schema, Mapping) and raw_output_schema is not None:
+        raise MCPProtocolError("output_schema_malformed")
+    return MCPToolDescriptor.from_remote(
+        server_id=config.server_id,
+        protocol_revision=config.protocol_revision,
+        grant=grant,
+        input_schema=cast(Mapping[str, object], raw_input_schema),
+        output_schema=(
+            None
+            if raw_output_schema is None
+            else cast(Mapping[str, object], raw_output_schema)
+        ),
+        description=cast(str | None, item.get("description")),
+        title=cast(str | None, item.get("title")),
+        annotations=item.get("annotations"),
+        limits=config.limits,
+    )
+
+
+def _tools_list_page_bytes(page: MCPToolPage) -> int:
+    try:
+        return len(
+            canonical_json_bytes(
+                {
+                    "nextCursor": page.next_cursor,
+                    "tools": page.items,
+                }
+            )
+        )
+    except MCPConfigurationError:
+        raise MCPProtocolError("malformed_page") from None
+
+
+def discover_mcp_tool_catalog(
+    client: MCPClient,
+    config: MCPServerConfig,
+    context: RunContext,
+    *,
+    local_tool_names: Iterable[str] = (),
+    reserved_tool_names: Iterable[str] = (),
+) -> MCPToolCatalogComposition:
+    """Discover, admit, and freeze one complete scripted-client catalog.
+
+    The returned definitions are created only after discovery, pagination,
+    schema admission, grant matching, collision checks, catalog generation,
+    and content-free evidence have all succeeded.
+    """
+
+    if not isinstance(client, MCPClient):
+        raise _error("MCP catalog discovery requires an MCPClient")
+    if not isinstance(config, MCPServerConfig):
+        raise _error("MCP catalog discovery requires an MCPServerConfig")
+    if not isinstance(context, RunContext):
+        raise _error("MCP catalog discovery requires a RunContext")
+
+    limits = config.limits
+    if client.limits is not limits:
+        raise MCPConfigurationError("MCP client limits are not bound to server config")
+    discovery = client.start(context)
+    if not isinstance(discovery, MCPDiscoveryResult):
+        raise MCPProtocolError("malformed_discovery")
+    if discovery.protocol_revision != MCP_PROTOCOL_REVISION:
+        raise MCPProtocolError("unsupported_revision")
+    if discovery.protocol_revision != config.protocol_revision:
+        raise MCPProtocolError("revision_mismatch")
+    if not discovery.tools_capable:
+        raise MCPProtocolError("tools_capability_missing")
+
+    cursor: str | None = None
+    page_count = 0
+    aggregate_page_bytes = 0
+    aggregate_tool_count = 0
+    seen_cursors: set[str] = set()
+    discovered: dict[str, Mapping[str, object]] = {}
+
+    while True:
+        if page_count >= limits.max_discovery_pages:
+            raise MCPProtocolError("discovery_page_limit")
+        page = client.list_tools(cursor, context)
+        if not isinstance(page, MCPToolPage):
+            raise MCPProtocolError("malformed_page")
+        page_count += 1
+
+        page_bytes = _tools_list_page_bytes(page)
+        aggregate_page_bytes += page_bytes
+        if aggregate_page_bytes > limits.max_aggregate_catalog_bytes:
+            raise MCPProtocolError("catalog_byte_limit")
+
+        page_items = page.items
+        if len(page_items) > limits.max_total_tools:
+            raise MCPProtocolError("page_tool_limit")
+        aggregate_tool_count += len(page_items)
+        if aggregate_tool_count > limits.max_total_tools:
+            raise MCPProtocolError("tool_count_limit")
+
+        for item in page_items:
+            remote_name = _validate_remote_tool_page_item(item, limits=limits)
+            if remote_name in discovered:
+                raise MCPProtocolError("duplicate_tool_name")
+            discovered[remote_name] = item
+
+        next_cursor = page.next_cursor
+        if next_cursor is None:
+            break
+        if not next_cursor:
+            raise MCPProtocolError("missing_cursor")
+        if next_cursor in seen_cursors:
+            raise MCPProtocolError("repeated_cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    grants = {grant.remote_name: grant for grant in config.grants}
+    discovered_names = set(discovered)
+    missing_grants = set(grants) - discovered_names
+    if missing_grants:
+        raise MCPConfigurationError("MCP allowlisted tool is missing from discovery")
+
+    omitted_remote_names = tuple(sorted(discovered_names - set(grants)))
+    descriptors = tuple(
+        _descriptor_from_remote_item(
+            discovered[remote_name],
+            config=config,
+            grant=grants[remote_name],
+        )
+        for remote_name in sorted(grants)
+    )
+
+    retained_server_info = {
+        key: value
+        for key, value in discovery.server_info.items()
+        if key in _ALLOWED_CATALOG_SERVER_INFO_KEYS
+    }
+    catalog = MCPToolCatalog.from_descriptors(
+        server_id=config.server_id,
+        protocol_revision=config.protocol_revision,
+        descriptors=descriptors,
+        local_tool_names=local_tool_names,
+        reserved_tool_names=reserved_tool_names,
+        omitted_remote_names=omitted_remote_names,
+        server_info=retained_server_info,
+        limits=limits,
+    )
+    evidence = MCPToolCatalogEvidence.from_catalog(
+        catalog,
+        page_count=page_count,
+    )
+    definitions = tuple(
+        ToolDefinition(
+            name=descriptor.local_name,
+            description=descriptor.description,
+            input_schema=descriptor.input_schema,
+        )
+        for descriptor in catalog.descriptors
+    )
+    return MCPToolCatalogComposition(
+        catalog=catalog,
+        tool_definitions=definitions,
+        evidence=evidence,
+    )
+
+
+compose_mcp_tool_catalog = discover_mcp_tool_catalog
+discover_mcp_catalog = discover_mcp_tool_catalog
+build_mcp_catalog = discover_mcp_tool_catalog
+
+
+def discover_mcp_tool_definitions(
+    client: MCPClient,
+    config: MCPServerConfig,
+    context: RunContext,
+    *,
+    local_tool_names: Iterable[str] = (),
+    reserved_tool_names: Iterable[str] = (),
+) -> tuple[ToolDefinition, ...]:
+    """Return definitions only after the complete catalog has been frozen."""
+
+    return discover_mcp_tool_catalog(
+        client,
+        config,
+        context,
+        local_tool_names=local_tool_names,
+        reserved_tool_names=reserved_tool_names,
+    ).tool_definitions
+
+
 def _ensure_limits_within(effective: MCPLimits, configured: MCPLimits) -> None:
     for name in _ALL_LIMIT_FIELDS:
         if getattr(effective, name) > getattr(configured, name):
@@ -2949,6 +3298,7 @@ __all__ = [
     "ScriptedMCPClient",
     "MCPToolCatalog",
     "MCPToolCatalogEvidence",
+    "MCPToolCatalogComposition",
     "MCPToolDescriptor",
     "MCPToolEffect",
     "MCPToolGrant",
@@ -2965,6 +3315,11 @@ __all__ = [
     "admit_mcp_schema",
     "admit_schema",
     "build_mcp_tool_catalog",
+    "build_mcp_catalog",
+    "compose_mcp_tool_catalog",
+    "discover_mcp_catalog",
+    "discover_mcp_tool_catalog",
+    "discover_mcp_tool_definitions",
     "build_mcp_tool_descriptor",
     "canonical_digest",
     "canonical_json",
