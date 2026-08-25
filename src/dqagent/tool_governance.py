@@ -1847,10 +1847,10 @@ class ApprovalProvider(Protocol):
 
     def request_approval(
         self,
-        request: ApprovalRequest,
+        request: ApprovalRequestView,
         context: RunContext,
     ) -> ApprovalDecision:
-        """Return one bounded decision for this exact foreground request."""
+        """Return one bounded decision for this exact foreground request view."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1868,11 +1868,11 @@ class NonInteractiveApprovalProvider:
 
     def request_approval(
         self,
-        request: ApprovalRequest,
+        request: ApprovalRequestView,
         context: RunContext,
     ) -> ApprovalDecision:
-        if not isinstance(request, ApprovalRequest):
-            raise TypeError("approval provider requires an ApprovalRequest")
+        if not isinstance(request, ApprovalRequestView):
+            raise TypeError("approval provider requires an ApprovalRequestView")
         if not isinstance(context, RunContext):
             raise TypeError("approval provider requires a RunContext")
         context.check_active()
@@ -1896,7 +1896,10 @@ class ScriptedApprovalProvider:
         decisions: Iterable[
             ApprovalDecision
             | ApprovalOutcome
-            | Callable[[ApprovalRequest, RunContext], ApprovalDecision | ApprovalOutcome]
+            | Callable[
+                [ApprovalRequestView, RunContext],
+                ApprovalDecision | ApprovalDecisionView | ApprovalOutcome,
+            ]
         ] = (),
         *,
         identity: str = "scripted-approval-provider",
@@ -1938,11 +1941,11 @@ class ScriptedApprovalProvider:
 
     def request_approval(
         self,
-        request: ApprovalRequest,
+        request: ApprovalRequestView,
         context: RunContext,
     ) -> ApprovalDecision | object:
-        if not isinstance(request, ApprovalRequest):
-            raise TypeError("approval provider requires an ApprovalRequest")
+        if not isinstance(request, ApprovalRequestView):
+            raise TypeError("approval provider requires an ApprovalRequestView")
         if not isinstance(context, RunContext):
             raise TypeError("approval provider requires a RunContext")
         context.check_active()
@@ -1959,9 +1962,9 @@ class ScriptedApprovalProvider:
             response = response(request, context)
         if isinstance(response, ApprovalOutcome):
             if response is ApprovalOutcome.APPROVE:
-                return ApprovalDecision.approve_for(
-                    request,
-                    provider_identity=self.identity,
+                return cast(
+                    ApprovalDecision,
+                    request.approve(provider_identity=self.identity),
                 )
             if response is ApprovalOutcome.TIMED_OUT and not self.supports_deadline:
                 return ApprovalDecision(

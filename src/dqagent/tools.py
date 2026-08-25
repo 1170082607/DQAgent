@@ -339,6 +339,15 @@ class ToolExecutionContext:
     def action_record_collection_complete(self) -> bool:
         return self._state.action_record_collection_complete
 
+    @property
+    def max_governed_calls(self) -> int:
+        """Return the run-scoped governed-record capacity."""
+
+        collector = self._state.collector
+        if collector is None:
+            raise _CollectorObservationError("governed call collector is unavailable")
+        return collector.max_records
+
     def with_stage_emitter(
         self,
         emit_stage: Callable[[str, Mapping[str, object]], None] | None,
@@ -683,6 +692,35 @@ class _GovernedActionAdapterProtocol(_GovernedToolProtocol, Protocol):
         action: object | None,
         context: ToolExecutionContext,
     ) -> None: ...
+
+
+def _adapter_is_terminal_execution_error(
+    adapter: object,
+    error: Exception,
+) -> bool:
+    checker = getattr(adapter, "_is_terminal_execution_error", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(error))
+    except Exception:
+        return False
+
+
+def _adapter_control_effect_state(
+    adapter: object,
+    error: Exception,
+    executor_attempts: int,
+) -> EffectState:
+    resolver = getattr(adapter, "_control_effect_state", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(error, executor_attempts)
+            if isinstance(resolved, EffectState):
+                return resolved
+        except Exception:
+            pass
+    return EffectState.UNKNOWN if executor_attempts else EffectState.NONE
 
 
 class ToolRegistry:
@@ -1159,6 +1197,8 @@ class ActionTool(_TrustedGovernedAdapter):
                 elif output_truncated:
                     diagnostics.append("action_output_truncated")
         except Exception as execution_error:
+            if _adapter_is_terminal_execution_error(self, execution_error):
+                raise
             error = execution_error
             effect_state = EffectState.UNKNOWN
             diagnostics.append(self._safe_text(guard_context, str(execution_error)))
@@ -2017,13 +2057,39 @@ class _GovernedExecutionDriver:
                         pre_hook_results=pre_hooks.results if pre_hooks is not None else (),
                         post_hook_results=post_hooks.results if post_hooks is not None else (),
                         executor_attempts=executor_attempts,
-                        effect_state=EffectState.UNKNOWN if executor_attempts else EffectState.NONE,
+                        effect_state=_adapter_control_effect_state(
+                            adapter,
+                            control_error,
+                            executor_attempts,
+                        ),
                         diagnostics=diagnostics,
                     )
                     adapter._store_record(context, call, action, reservation, record)
                 except Exception:
                     logger.exception(
                         "governed action control evidence failed",
+                        extra={"run_id": run_context.run_id},
+                    )
+            raise
+        except Exception as terminal_error:
+            if not _adapter_is_terminal_execution_error(adapter, terminal_error):
+                raise
+            if action is not None and evaluation is not None and current_context is not None:
+                try:
+                    record = adapter._build_record(
+                        evaluation,
+                        current_context,
+                        approval=approval.decision if approval is not None else None,
+                        pre_hook_results=pre_hooks.results if pre_hooks is not None else (),
+                        post_hook_results=post_hooks.results if post_hooks is not None else (),
+                        executor_attempts=executor_attempts,
+                        effect_state=EffectState.UNKNOWN if executor_attempts else EffectState.NONE,
+                        diagnostics=diagnostics,
+                    )
+                    adapter._store_record(context, call, action, reservation, record)
+                except Exception:
+                    logger.exception(
+                        "governed action terminal evidence failed",
                         extra={"run_id": run_context.run_id},
                     )
             raise
