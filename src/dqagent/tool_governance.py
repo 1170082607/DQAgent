@@ -20,7 +20,7 @@ from dataclasses import InitVar, dataclass, field, replace
 from enum import StrEnum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias, TypeVar, cast
+from typing import Final, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from dqagent.errors import RunCancelledError, RunDeadlineExceededError
 from dqagent.execution import RunContext
@@ -48,9 +48,11 @@ __all__ = [
     "ActionPolicy",
     "ActionRecord",
     "ApprovalDecision",
+    "ApprovalDecisionView",
     "ApprovalOutcome",
     "ApprovalProvider",
     "ApprovalRequest",
+    "ApprovalRequestView",
     "DefaultActionPolicy",
     "EffectKind",
     "EffectPrecondition",
@@ -1418,6 +1420,82 @@ def _validate_optional_sanitized_text(
     return _validate_sanitized_text(label, value, maximum=maximum, allow_empty=True)
 
 
+@runtime_checkable
+class ApprovalDecisionView(Protocol):
+    """Read-only provider-neutral projection of one approval decision."""
+
+    @property
+    def outcome(self) -> ApprovalOutcome: ...
+
+    @property
+    def run_id(self) -> str | None: ...
+
+    @property
+    def scope_kind(self) -> str: ...
+
+    @property
+    def scope_id(self) -> str: ...
+
+    @property
+    def action_digest(self) -> str | None: ...
+
+    @property
+    def provider_identity(self) -> str: ...
+
+
+@runtime_checkable
+class ApprovalRequestView(Protocol):
+    """Read-only provider-neutral projection of one exact approval request."""
+
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def scope_kind(self) -> str: ...
+
+    @property
+    def scope_id(self) -> str: ...
+
+    @property
+    def action_kind(self) -> str: ...
+
+    @property
+    def effect_kind(self) -> str: ...
+
+    @property
+    def action_digest(self) -> str: ...
+
+    @property
+    def policy_identity(self) -> str: ...
+
+    @property
+    def policy_reason(self) -> str: ...
+
+    @property
+    def action_display(self) -> str: ...
+
+    @property
+    def preconditions(self) -> EffectPreconditions: ...
+
+    @property
+    def required_capabilities(self) -> tuple[object, ...]: ...
+
+    @property
+    def available_capabilities(self) -> tuple[object, ...]: ...
+
+    @property
+    def backend_identity(self) -> str: ...
+
+    def approve(self, *, provider_identity: str) -> ApprovalDecisionView: ...
+
+    def reject(
+        self,
+        *,
+        reason: str,
+        provider_identity: str,
+    ) -> ApprovalDecisionView: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalRequest:
     """Exact, bounded, sanitized data shown to one foreground approver."""
@@ -1593,6 +1671,32 @@ class ApprovalRequest:
     def digest(self) -> str:
         return self.action_digest
 
+    @property
+    def scope_kind(self) -> str:
+        return "workspace"
+
+    @property
+    def scope_id(self) -> str:
+        return self.workspace_id
+
+    def approve(self, *, provider_identity: str) -> ApprovalDecisionView:
+        return ApprovalDecision.approve_for(
+            self,
+            provider_identity=provider_identity,
+        )
+
+    def reject(
+        self,
+        *,
+        reason: str,
+        provider_identity: str,
+    ) -> ApprovalDecisionView:
+        return ApprovalDecision(
+            ApprovalOutcome.REJECT,
+            reason,
+            provider_identity=provider_identity,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ApprovalDecision:
@@ -1720,6 +1824,14 @@ class ApprovalDecision:
     @property
     def accepted(self) -> bool:
         return self.approved
+
+    @property
+    def scope_kind(self) -> str:
+        return "workspace"
+
+    @property
+    def scope_id(self) -> str:
+        return self.workspace_id or ""
 
 
 class ApprovalProvider(Protocol):

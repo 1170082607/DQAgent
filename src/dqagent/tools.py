@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field, replace
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeVar, cast, runtime_checkable
 
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -39,6 +39,7 @@ from dqagent.tool_governance import (
     PolicyOutcome,
     PostActionHook,
     PreActionHook,
+    PreActionHookInput,
     PreActionHookSpec,
     PreparedAction,
     authorize_action,
@@ -50,6 +51,7 @@ from dqagent.tool_governance import (
     run_post_hooks,
     run_pre_hooks,
 )
+from dqagent.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +169,23 @@ class ActionExecutionError(Exception):
         self.output = output
 
 
+@runtime_checkable
+class _GovernedRecordProtocol(Protocol):
+    """Private content-free record shape retained for one governed run."""
+
+    @property
+    def action_digest(self) -> str: ...
+
+    @property
+    def executor_attempts(self) -> int: ...
+
+    @property
+    def effect_state(self) -> EffectState: ...
+
+    @property
+    def observation_failure(self) -> bool: ...
+
+
 class GuardContextFactory(Protocol):
     def __call__(
         self,
@@ -183,7 +202,12 @@ class _ActionRecordCollector(Protocol):
 
     def reserve(self, run_id: str) -> object: ...
 
-    def append(self, run_id: str, record: ActionRecord, reservation: object) -> None: ...
+    def append(
+        self,
+        run_id: str,
+        record: _GovernedRecordProtocol,
+        reservation: object,
+    ) -> None: ...
 
 
 class _ActionRecordCollectorError(RuntimeError):
@@ -208,13 +232,13 @@ class _RunActionRecordCollector:
             raise ValueError("collector capacity must be a positive integer")
         self.run_id = run_id
         self.max_records = max_records
-        self._records: list[ActionRecord] = []
+        self._records: list[_GovernedRecordProtocol] = []
         self._reservations: dict[int, bool] = {}
         self._next_reservation = 1
         self._closed = False
 
     @property
-    def records(self) -> tuple[ActionRecord, ...]:
+    def records(self) -> tuple[_GovernedRecordProtocol, ...]:
         return tuple(self._records)
 
     @property
@@ -234,10 +258,15 @@ class _RunActionRecordCollector:
         self._reservations[token] = False
         return token
 
-    def append(self, run_id: str, record: ActionRecord, reservation: object) -> None:
+    def append(
+        self,
+        run_id: str,
+        record: _GovernedRecordProtocol,
+        reservation: object,
+    ) -> None:
         self._check_run(run_id)
-        if not isinstance(record, ActionRecord):
-            raise _CollectorObservationError("collector received an invalid action record")
+        if not isinstance(record, _GovernedRecordProtocol):
+            raise _CollectorObservationError("collector received an invalid governed record")
         if not isinstance(reservation, int) or reservation not in self._reservations:
             raise _CollectorObservationError("collector reservation does not belong to the run")
         if self._reservations[reservation]:
@@ -245,7 +274,7 @@ class _RunActionRecordCollector:
         self._reservations[reservation] = True
         self._records.append(record)
 
-    def close(self, run_id: str) -> tuple[ActionRecord, ...]:
+    def close(self, run_id: str) -> tuple[_GovernedRecordProtocol, ...]:
         self._check_run(run_id)
         retained = tuple(self._records)
         self._records.clear()
@@ -373,7 +402,11 @@ class ToolExecutionContext:
         self._state.local_reservations.add(token)
         return token
 
-    def append_action_record(self, record: ActionRecord, reservation: object) -> None:
+    def append_action_record(
+        self,
+        record: _GovernedRecordProtocol,
+        reservation: object,
+    ) -> None:
         collector = self._state.collector
         if collector is None:
             raise _CollectorObservationError("governed call collector is unavailable")
@@ -403,14 +436,260 @@ class ToolExecution:
     result: ToolResult
     error_type: str | None = None
     error_message: str | None = None
-    action_record: ActionRecord | None = None
+    action_record: _GovernedRecordProtocol | None = None
+
+
+class _GovernedToolProtocol(Protocol):
+    """Private protocol for a trusted governed tool adapter."""
+
+    @property
+    def definition(self) -> ToolDefinition: ...
+
+    def execute_detailed(
+        self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+    ) -> ToolExecution: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernedEvaluation:
+    """Provider-neutral result of one adapter-owned governance evaluation."""
+
+    decision: object
+    guard_context: object
+    binding: object | None
+    guards_passed: bool
+    guard_count: int
+    policy_evaluated: bool
+    policy_outcome: str
+    policy_reason: str
+    requires_approval: bool
+    policy_denied: bool
+    capacity_exhausted: bool
+    reservation_max_calls: int
+    reservation_base_count: int
+    scope_binding_failure: bool
+    failed_guard: object | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernedRevalidation:
+    """Provider-neutral result of an adapter-owned revalidation step."""
+
+    guard_context: object
+    guards_passed: bool
+    guard_count: int
+    failed_guard: object | None = None
+    scope_binding_failure: bool = False
+    domain_results: object | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernedApproval:
+    """Provider-neutral result of approval and approval-boundary revalidation."""
+
+    decision: object
+    guard_context: object
+    granted: bool
+    guard_count: int
+    outcome: str
+    reason: str
+    error_code: ToolErrorCode
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernedHookStage:
+    """Opaque adapter hook state plus bounded evidence counters."""
+
+    state: object | None
+    results: tuple[object, ...]
+    count: int
+    failures: int
+    proceeded: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _GovernedExecutionOutcome:
+    """Normalized adapter-owned executor observation."""
+
+    output: str
+    effect_state: EffectState
+    diagnostics: tuple[str, ...] = ()
+    error: Exception | None = None
+    error_code: ToolErrorCode | None = None
+    error_output: str | None = None
+    observation_failure: bool = False
+
+
+class _TrustedGovernedAdapter:
+    """Nominal marker for adapters admitted by trusted application composition."""
+
+    __slots__ = ()
+
+
+@runtime_checkable
+class _GovernedActionAdapterProtocol(_GovernedToolProtocol, Protocol):
+    """Private domain boundary consumed by the common execution driver."""
+
+    @property
+    def definition(self) -> ToolDefinition: ...
+
+    @property
+    def max_argument_bytes(self) -> int: ...
+
+    def prepare(
+        self,
+        arguments: Mapping[str, object],
+        context: ToolExecutionContext,
+    ) -> object: ...
+
+    def _evaluate_governed(
+        self,
+        action: object,
+        context: ToolExecutionContext,
+    ) -> _GovernedEvaluation: ...
+
+    def _authorize_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedApproval: ...
+
+    def _revalidate_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedRevalidation: ...
+
+    def _revalidate_effect_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedRevalidation: ...
+
+    def _run_pre_hooks_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        revalidation: _GovernedRevalidation,
+        approval: _GovernedApproval | None,
+        context: ToolExecutionContext,
+    ) -> _GovernedHookStage: ...
+
+    def _execute_effect_governed(
+        self,
+        action: object,
+        revalidation: _GovernedRevalidation,
+        context: ToolExecutionContext,
+    ) -> _GovernedExecutionOutcome: ...
+
+    def _run_post_hooks_governed(
+        self,
+        action: object,
+        pre_hooks: _GovernedHookStage,
+        execution: _GovernedExecutionOutcome,
+        revalidation: _GovernedRevalidation,
+        context: ToolExecutionContext,
+    ) -> _GovernedHookStage: ...
+
+    def _build_record(
+        self,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
+        *,
+        approval: object | None,
+        pre_hook_results: tuple[object, ...],
+        post_hook_results: tuple[object, ...],
+        executor_attempts: int,
+        effect_state: EffectState,
+        diagnostics: Sequence[str],
+        observation_failure: bool = False,
+    ) -> _GovernedRecordProtocol: ...
+
+    def _store_record(
+        self,
+        context: ToolExecutionContext,
+        call: ToolCall,
+        action: object,
+        reservation: object | None,
+        record: _GovernedRecordProtocol,
+    ) -> ToolExecution | None: ...
+
+    def _finish_recorded_error(
+        self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        action: object,
+        reservation: object | None,
+        record: _GovernedRecordProtocol,
+        code: ToolErrorCode,
+        message: str,
+    ) -> ToolExecution: ...
+
+    def _decision_after_revalidation(
+        self,
+        decision: object,
+        revalidation: _GovernedRevalidation,
+        reason: str,
+    ) -> object: ...
+
+    def _emit(
+        self,
+        context: ToolExecutionContext,
+        event_type: RunEventType,
+        *,
+        action: object | None = None,
+        reason: str | None = None,
+        guard_context: object | None = None,
+        **attributes: object,
+    ) -> None: ...
+
+    def _guard_error_code(self, result: object | None) -> ToolErrorCode: ...
+
+    def _error_execution(
+        self,
+        call: ToolCall,
+        code: ToolErrorCode,
+        message: str,
+        *,
+        error_type: str | None = None,
+        error_message: str | None = None,
+        record: _GovernedRecordProtocol | None = None,
+        output: str | None = None,
+    ) -> ToolExecution: ...
+
+    def _execution_error(
+        self,
+        call: ToolCall,
+        code: ToolErrorCode,
+        message: str,
+        record: _GovernedRecordProtocol,
+        error: Exception,
+        guard_context: object,
+        output: str | None = None,
+    ) -> ToolExecution: ...
+
+    def _cleanup_governed(
+        self,
+        action: object | None,
+        context: ToolExecutionContext,
+    ) -> None: ...
 
 
 class ToolRegistry:
     """Explicit name-to-tool registry and the single tool execution boundary."""
 
     def __init__(self, tools: Sequence[Tool | ActionTool] = ()) -> None:
-        self._tools: dict[str, Tool | ActionTool] = {}
+        self._tools: dict[str, Tool | _GovernedActionAdapterProtocol] = {}
         for tool in tools:
             self.register(tool)
 
@@ -435,6 +714,19 @@ class ToolRegistry:
     def register_action(self, tool: ActionTool) -> None:
         if not isinstance(tool, ActionTool):
             raise TypeError("governed registration requires an ActionTool")
+        self._register_governed(tool)
+
+    def _register_trusted_action(self, tool: _GovernedActionAdapterProtocol) -> None:
+        """Private composition seam for future nominally trusted adapters."""
+
+        if not isinstance(tool, _TrustedGovernedAdapter) or not isinstance(
+            tool,
+            _GovernedActionAdapterProtocol,
+        ):
+            raise TypeError("trusted governed registration requires an owned adapter")
+        self._register_governed(tool)
+
+    def _register_governed(self, tool: _GovernedActionAdapterProtocol) -> None:
         name = tool.definition.name
         if name in self._tools:
             raise ValueError(f"tool '{name}' is already registered")
@@ -479,7 +771,7 @@ class ToolRegistry:
                 self._error(call, ToolErrorCode.UNKNOWN_TOOL, f"unknown tool: {call.name}")
             )
 
-        if isinstance(tool, ActionTool):
+        if isinstance(tool, _GovernedActionAdapterProtocol):
             if execution_context is None:
                 return ToolExecution(
                     self._error(
@@ -602,7 +894,7 @@ class ToolRegistry:
 
 
 @dataclass(frozen=True, slots=True)
-class ActionTool:
+class ActionTool(_TrustedGovernedAdapter):
     """Explicit governed adapter for one model-reachable action."""
 
     definition: ToolDefinition
@@ -660,658 +952,265 @@ class ActionTool:
         call: ToolCall,
         context: ToolExecutionContext,
     ) -> ToolExecution:
-        """Run the fixed governed path exactly once for one tool call."""
+        return _GovernedExecutionDriver().execute(
+            cast(_GovernedActionAdapterProtocol, self),
+            call,
+            context,
+        )
 
-        run_context = context.run_context
-        run_context.check_active()
-        action: PreparedAction | None = None
-        decision: GovernanceDecision | None = None
-        current_guard_context: GuardContext | None = None
-        reservation: object | None = None
-        approval: ApprovalDecision | None = None
-        pre_hook_results: tuple[HookResult, ...] = ()
-        post_hook_results: tuple[HookResult, ...] = ()
-        executor_attempts = 0
-        effect_state = EffectState.NONE
-        diagnostics: list[str] = []
-        execution_error_code: ToolErrorCode | None = None
-        revalidated_guard_count = 0
+    def _evaluate_governed(
+        self,
+        action: object,
+        context: ToolExecutionContext,
+    ) -> _GovernedEvaluation:
+        prepared = cast(PreparedAction, action)
         expected_workspace = (
             self.guard_context.workspace
             if self.guard_context is not None and self.guard_context_factory is None
             else None
         )
+        guard_context = self._guard_context(prepared, context)
+        if expected_workspace is None:
+            expected_workspace = guard_context.workspace
+        decision = evaluate_action(
+            prepared,
+            guard_context,
+            self.policy,
+            expected_workspace=expected_workspace,
+        )
+        failed_guard = next(
+            (result for result in decision.guard_results if not result.passed),
+            None,
+        )
+        return _GovernedEvaluation(
+            decision=decision,
+            guard_context=guard_context,
+            binding=expected_workspace,
+            guards_passed=decision.guards_passed,
+            guard_count=len(decision.guard_results),
+            policy_evaluated=decision.policy_evaluated,
+            policy_outcome=decision.policy_decision.outcome.value,
+            policy_reason=decision.policy_decision.reason,
+            requires_approval=decision.requires_approval,
+            policy_denied=decision.policy_decision.outcome is PolicyOutcome.DENY,
+            capacity_exhausted=(
+                failed_guard is not None and failed_guard.name is GuardName.MAX_GOVERNED_CALLS
+            ),
+            reservation_max_calls=guard_context.max_governed_calls,
+            reservation_base_count=guard_context.governed_call_count,
+            scope_binding_failure=self._has_scope_binding_failure(decision.guard_results),
+            failed_guard=failed_guard,
+        )
 
+    def _authorize_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedApproval:
+        prepared = cast(PreparedAction, action)
+        revalidation_context = self._guard_context(prepared, context, excluding=reservation)
+        approval = authorize_action(
+            cast(GovernanceDecision, evaluation.decision),
+            provider=self.approval_provider or _non_interactive_provider(),
+            context=context.run_context,
+            guard_context=cast(GuardContext, evaluation.guard_context),
+            execution_guard_context=revalidation_context,
+            secret_values=self.secret_values,
+        )
+        return _GovernedApproval(
+            decision=approval,
+            guard_context=revalidation_context,
+            granted=approval.outcome is ApprovalOutcome.APPROVE,
+            guard_count=len(HARD_GUARD_ORDER),
+            outcome=approval.outcome.value,
+            reason=approval.reason,
+            error_code=self._approval_error_code(approval),
+        )
+
+    def _revalidate_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedRevalidation:
+        del current_context
+        prepared = cast(PreparedAction, action)
+        revalidation_context = self._guard_context(prepared, context, excluding=reservation)
+        guard_results = evaluate_guards(
+            prepared,
+            revalidation_context,
+            expected_workspace=cast(Workspace | None, evaluation.binding),
+        )
+        failed_guard = next((result for result in guard_results if not result.passed), None)
+        return _GovernedRevalidation(
+            guard_context=revalidation_context,
+            guards_passed=len(guard_results) == len(HARD_GUARD_ORDER)
+            and all(result.passed for result in guard_results),
+            guard_count=len(guard_results),
+            failed_guard=failed_guard,
+            scope_binding_failure=self._has_scope_binding_failure(guard_results),
+            domain_results=guard_results,
+        )
+
+    def _revalidate_effect_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
+        context: ToolExecutionContext,
+        reservation: object,
+    ) -> _GovernedRevalidation:
+        return self._revalidate_governed(
+            action,
+            evaluation,
+            current_context,
+            context,
+            reservation,
+        )
+
+    def _run_pre_hooks_governed(
+        self,
+        action: object,
+        evaluation: _GovernedEvaluation,
+        revalidation: _GovernedRevalidation,
+        approval: _GovernedApproval | None,
+        context: ToolExecutionContext,
+    ) -> _GovernedHookStage:
+        del action
+        approval_decision = (
+            cast(ApprovalDecision, approval.decision) if approval is not None else None
+        )
+        pre_input = build_pre_action_hook_input(
+            cast(GovernanceDecision, evaluation.decision),
+            context.run_context,
+            cast(GuardContext, revalidation.guard_context),
+            approval_decision=approval_decision,
+            secret_values=self.secret_values,
+        )
+        pre_result = run_pre_hooks(
+            self.pre_hooks,
+            pre_input,
+            context=context.run_context,
+            workspace=cast(GuardContext, revalidation.guard_context).workspace,
+            secret_values=self.secret_values,
+        )
+        return _GovernedHookStage(
+            state=pre_input,
+            results=tuple(pre_result.results),
+            count=len(pre_result.results),
+            failures=sum(result.failed for result in pre_result.results),
+            proceeded=pre_result.proceeded,
+        )
+
+    def _execute_effect_governed(
+        self,
+        action: object,
+        revalidation: _GovernedRevalidation,
+        context: ToolExecutionContext,
+    ) -> _GovernedExecutionOutcome:
+        prepared = cast(PreparedAction, action)
+        guard_context = cast(GuardContext, revalidation.guard_context)
+        run_context = context.run_context
+        effect_state = EffectState.NONE
+        diagnostics: list[str] = []
+        output = "governed action execution produced no observation"
+        error: Exception | None = None
+        error_code: ToolErrorCode | None = None
+        error_output: str | None = None
+        observation_failure = False
         try:
-            try:
-                raw_bytes = call.arguments.encode("utf-8")
-            except UnicodeEncodeError:
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="invalid_utf8")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.INVALID_ARGUMENTS,
-                    "governed action arguments are not valid UTF-8",
-                )
-            if len(raw_bytes) > self.max_argument_bytes:
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="argument_too_large")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.ARGUMENT_TOO_LARGE,
-                    "governed action arguments exceed the byte limit",
-                )
-
-            try:
-                arguments = json.loads(raw_bytes)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="invalid_json")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.INVALID_ARGUMENTS,
-                    "governed action arguments are invalid JSON",
-                )
-            if not isinstance(arguments, dict):
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="arguments_not_object")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.INVALID_ARGUMENTS,
-                    "governed action arguments must be a JSON object",
-                )
-
-            try:
-                Draft202012Validator(
-                    self.definition.input_schema,
-                    format_checker=FormatChecker(),
-                ).validate(arguments)
-            except ValidationError:
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="schema_invalid")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.INVALID_ARGUMENTS,
-                    "governed action arguments do not match the tool schema",
-                )
-
-            try:
-                action = self.prepare(arguments, context)
-                if not isinstance(action, PreparedAction):
-                    raise TypeError("action preparer returned an invalid PreparedAction")
-            except (RunCancelledError, RunDeadlineExceededError):
-                raise
-            except ActionPreparationError as error:
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason=error.code.value)
-                return self._error_execution(
-                    call,
-                    error.code,
-                    "governed action preparation failed",
-                    error_type=type(error).__name__,
-                    error_message="governed action preparation failed",
-                )
-            except Exception as error:
-                self._emit(context, RunEventType.ACTION_OBSERVED, reason="preparation_failed")
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.GOVERNANCE_FAILURE,
-                    "governed action preparation failed",
-                    error_type=type(error).__name__,
-                    error_message="governed action preparation failed",
-                )
-
-            self._emit(context, RunEventType.ACTION_PREPARED, action=action)
-            try:
-                current_guard_context = self._guard_context(action, context)
-                if expected_workspace is None:
-                    expected_workspace = current_guard_context.workspace
-                decision = evaluate_action(
-                    action,
-                    current_guard_context,
-                    self.policy,
-                    expected_workspace=expected_workspace,
-                )
-            except (RunCancelledError, RunDeadlineExceededError):
-                raise
-            except _ActionRecordCollectorError:
-                self._emit(
-                    context,
-                    RunEventType.ACTION_RECORD_FAILED,
-                    action=action,
-                    reason="collector_failure",
-                )
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.OBSERVATION_FAILURE,
-                    "governed action observation failed",
-                )
-            except Exception:
-                self._emit(
-                    context,
-                    RunEventType.ACTION_OBSERVED,
-                    action=action,
-                    reason="governance_failed",
-                )
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.GOVERNANCE_FAILURE,
-                    "governed action evaluation failed",
-                )
-
-            failed_guard = next(
-                (result for result in decision.guard_results if not result.passed),
-                None,
-            )
-            self._emit(
-                context,
-                RunEventType.ACTION_GUARDS_EVALUATED,
-                action=action,
-                guard_count=len(decision.guard_results),
-                guards_passed=decision.guards_passed,
-                reason=failed_guard.reason if failed_guard is not None else None,
-                guard_context=current_guard_context,
-            )
-            if decision.policy_evaluated:
-                self._emit(
-                    context,
-                    RunEventType.ACTION_POLICY_DECIDED,
-                    action=action,
-                    policy_outcome=decision.policy_decision.outcome.value,
-                    reason=decision.policy_decision.reason,
-                    guard_context=current_guard_context,
-                )
-
-            max_guard_failed = (
-                failed_guard is not None
-                and failed_guard.name is GuardName.MAX_GOVERNED_CALLS
-            )
-            if not max_guard_failed:
-                try:
-                    reservation = context.reserve_governed_call(
-                        current_guard_context.max_governed_calls,
-                        current_guard_context.governed_call_count,
-                    )
-                except _CollectorCapacityError:
-                    self._emit(
-                        context,
-                        RunEventType.ACTION_OBSERVED,
-                        action=action,
-                        reason="max_governed_calls_exhausted",
-                        guard_context=current_guard_context,
-                    )
-                    return self._error_execution(
-                        call,
-                        ToolErrorCode.GOVERNED_CALL_LIMIT,
-                        "maximum governed action calls exhausted",
-                    )
-                except Exception as error:
-                    self._emit(
-                        context,
-                        RunEventType.ACTION_RECORD_FAILED,
-                        action=action,
-                        reason="collector_failure",
-                    )
-                    return self._error_execution(
-                        call,
-                        ToolErrorCode.OBSERVATION_FAILURE,
-                        "governed action observation failed",
-                        error_type=type(error).__name__,
-                        error_message="governed action observation failed",
-                    )
-
-            if not decision.guards_passed:
-                code = self._guard_error_code(failed_guard)
-                record = self._build_record(
-                    decision,
-                    current_guard_context,
-                    approval=approval,
-                    pre_hook_results=pre_hook_results,
-                    post_hook_results=post_hook_results,
-                    executor_attempts=executor_attempts,
-                    effect_state=effect_state,
-                    diagnostics=diagnostics,
-                    observation_failure=self._has_scope_binding_failure(
-                        decision.guard_results
-                    ),
-                )
-                return self._finish_recorded_error(
-                    call,
-                    context,
-                    action,
-                    reservation,
-                    record,
-                    code,
-                    "governed action denied by a technical guard",
-                )
-
-            if decision.policy_decision.outcome is PolicyOutcome.DENY:
-                record = self._build_record(
-                    decision,
-                    current_guard_context,
-                    approval=approval,
-                    pre_hook_results=pre_hook_results,
-                    post_hook_results=post_hook_results,
-                    executor_attempts=executor_attempts,
-                    effect_state=effect_state,
-                    diagnostics=diagnostics,
-                )
-                return self._finish_recorded_error(
-                    call,
-                    context,
-                    action,
-                    reservation,
-                    record,
-                    ToolErrorCode.POLICY_DENIED,
-                    "governed action denied by policy",
-                )
-
-            if decision.requires_approval:
-                self._emit(context, RunEventType.ACTION_APPROVAL_REQUESTED, action=action)
-                try:
-                    revalidation_context = self._guard_context(
-                        action,
-                        context,
-                        excluding=reservation,
-                    )
-                    approval = authorize_action(
-                        decision,
-                        provider=self.approval_provider or _non_interactive_provider(),
-                        context=run_context,
-                        guard_context=current_guard_context,
-                        execution_guard_context=revalidation_context,
-                        secret_values=self.secret_values,
-                    )
-                except (RunCancelledError, RunDeadlineExceededError):
-                    raise
-                except _ActionRecordCollectorError:
-                    self._emit(
-                        context,
-                        RunEventType.ACTION_RECORD_FAILED,
-                        action=action,
-                        reason="collector_failure",
-                    )
-                    return self._error_execution(
-                        call,
-                        ToolErrorCode.OBSERVATION_FAILURE,
-                        "governed action observation failed",
-                    )
-                revalidated_guard_count = len(HARD_GUARD_ORDER)
-                current_guard_context = revalidation_context
-                self._emit(
-                    context,
-                    RunEventType.ACTION_APPROVAL_DECIDED,
-                    action=action,
-                    approval_outcome=approval.outcome.value,
-                    reason=approval.reason,
-                )
-                if approval.outcome is not ApprovalOutcome.APPROVE:
-                    record = self._build_record(
-                        decision,
-                        revalidation_context,
-                        approval=approval,
-                        pre_hook_results=pre_hook_results,
-                        post_hook_results=post_hook_results,
-                        executor_attempts=executor_attempts,
-                        effect_state=effect_state,
-                        diagnostics=diagnostics,
-                    )
-                    return self._finish_recorded_error(
-                        call,
-                        context,
-                        action,
-                        reservation,
-                        record,
-                        self._approval_error_code(approval),
-                        "governed action approval was not granted",
-                    )
-            else:
-                try:
-                    revalidation_context = self._guard_context(
-                        action,
-                        context,
-                        excluding=reservation,
-                    )
-                    fresh_guards = evaluate_guards(
-                        action,
-                        revalidation_context,
-                        expected_workspace=expected_workspace,
-                    )
-                except (RunCancelledError, RunDeadlineExceededError):
-                    raise
-                except _ActionRecordCollectorError:
-                    self._emit(
-                        context,
-                        RunEventType.ACTION_RECORD_FAILED,
-                        action=action,
-                        reason="collector_failure",
-                    )
-                    return self._error_execution(
-                        call,
-                        ToolErrorCode.OBSERVATION_FAILURE,
-                        "governed action observation failed",
-                    )
-                revalidated_guard_count = len(fresh_guards)
-                current_guard_context = revalidation_context
-                if not all(result.passed for result in fresh_guards):
-                    decision = self._decision_after_revalidation(
-                        decision,
-                        fresh_guards,
-                        "action_revalidation_failed",
-                    )
-                    self._emit(
-                        context,
-                        RunEventType.ACTION_REVALIDATED,
-                        action=action,
-                        guards_passed=False,
-                        guard_count=len(fresh_guards),
-                        reason="action_revalidation_failed",
-                    )
-                    record = self._build_record(
-                        decision,
-                        revalidation_context,
-                        approval=approval,
-                        pre_hook_results=pre_hook_results,
-                        post_hook_results=post_hook_results,
-                        executor_attempts=executor_attempts,
-                        effect_state=effect_state,
-                        diagnostics=diagnostics,
-                        observation_failure=self._has_scope_binding_failure(fresh_guards),
-                    )
-                    return self._finish_recorded_error(
-                        call,
-                        context,
-                        action,
-                        reservation,
-                        record,
-                        self._guard_error_code(
-                            next(result for result in fresh_guards if not result.passed)
-                        ),
-                        "governed action changed before execution",
-                    )
-
-            self._emit(
-                context,
-                RunEventType.ACTION_REVALIDATED,
-                action=action,
-                guards_passed=True,
-                guard_count=revalidated_guard_count,
-            )
-            pre_input = build_pre_action_hook_input(
-                decision,
-                run_context,
-                revalidation_context,
-                approval_decision=approval,
-                secret_values=self.secret_values,
-            )
-            pre_result = run_pre_hooks(
-                self.pre_hooks,
-                pre_input,
-                context=run_context,
-                workspace=revalidation_context.workspace,
-                secret_values=self.secret_values,
-            )
-            pre_hook_results = pre_result.results
-            self._emit(
-                context,
-                RunEventType.ACTION_PRE_HOOKS_COMPLETED,
-                action=action,
-                hook_count=len(pre_hook_results),
-                hook_failures=sum(result.failed for result in pre_hook_results),
-                proceeded=pre_result.proceeded,
-            )
-            if not pre_result.proceeded:
-                record = self._build_record(
-                    decision,
-                    revalidation_context,
-                    approval=approval,
-                    pre_hook_results=pre_hook_results,
-                    post_hook_results=post_hook_results,
-                    executor_attempts=executor_attempts,
-                    effect_state=effect_state,
-                    diagnostics=diagnostics,
-                )
-                return self._finish_recorded_error(
-                    call,
-                    context,
-                    action,
-                    reservation,
-                    record,
-                    ToolErrorCode.GOVERNANCE_FAILURE,
-                    "required pre-hook blocked the governed action",
-                )
-
-            try:
-                effect_guard_context = self._guard_context(
-                    action,
-                    context,
-                    excluding=reservation,
-                )
-                effect_guards = evaluate_guards(
-                    action,
-                    effect_guard_context,
-                    expected_workspace=expected_workspace,
-                )
-            except (RunCancelledError, RunDeadlineExceededError):
-                raise
-            except _ActionRecordCollectorError:
-                self._emit(
-                    context,
-                    RunEventType.ACTION_RECORD_FAILED,
-                    action=action,
-                    reason="collector_failure",
-                )
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.OBSERVATION_FAILURE,
-                    "governed action observation failed",
-                )
-            effect_guards_passed = len(effect_guards) == len(HARD_GUARD_ORDER) and all(
-                result.passed for result in effect_guards
-            )
-            current_guard_context = effect_guard_context
-            self._emit(
-                context,
-                RunEventType.ACTION_EFFECT_REVALIDATED,
-                action=action,
-                guards_passed=effect_guards_passed,
-                guard_count=len(effect_guards),
-            )
-            if not effect_guards_passed:
-                decision = self._decision_after_revalidation(
-                    decision,
-                    effect_guards,
-                    "effect_boundary_revalidation_failed",
-                )
-                record = self._build_record(
-                    decision,
-                    effect_guard_context,
-                    approval=approval,
-                    pre_hook_results=pre_hook_results,
-                    post_hook_results=post_hook_results,
-                    executor_attempts=executor_attempts,
-                    effect_state=effect_state,
-                    diagnostics=diagnostics,
-                    observation_failure=self._has_scope_binding_failure(effect_guards),
-                )
-                return self._finish_recorded_error(
-                    call,
-                    context,
-                    action,
-                    reservation,
-                    record,
-                    self._guard_error_code(
-                        next(result for result in effect_guards if not result.passed)
-                    ),
-                    "governed action changed at the effect boundary",
-                )
-
+            raw_execution = self.executor(prepared, context)
+            execution_result = self._normalize_execution_result(raw_execution)
+            effect_state = execution_result.effect_state
+            diagnostics.extend(execution_result.diagnostics)
             run_context.check_active()
-            executor_attempts = 1
-            self._emit(context, RunEventType.ACTION_EXECUTOR_STARTED, action=action, attempt=1)
-            executor_error: Exception | None = None
-            execution_result: ActionExecutionResult | None = None
-            output = "governed action execution produced no observation"
-            execution_output: str | None = None
-            output_observation_failure = False
-            output_truncated = False
-            try:
-                raw_execution = self.executor(action, context)
-                execution_result = self._normalize_execution_result(raw_execution)
-                effect_state = execution_result.effect_state
-                diagnostics.extend(execution_result.diagnostics)
-                run_context.check_active()
+            output, output_truncated, output_observation_failure = self._sanitize_output(
+                guard_context,
+                execution_result.output,
+                prepared.limits.max_output_characters,
+            )
+            observation_failure = output_observation_failure
+            if output_observation_failure:
+                diagnostics.append("action_output_sanitization_failed")
+            elif output_truncated:
+                diagnostics.append("action_output_truncated")
+        except (RunCancelledError, RunDeadlineExceededError):
+            effect_state = EffectState.UNKNOWN
+            raise
+        except ActionExecutionError as execution_error:
+            error = execution_error
+            effect_state = execution_error.effect_state
+            error_code = execution_error.code
+            diagnostics.extend(execution_error.diagnostics)
+            if execution_error.output is not None:
                 output, output_truncated, output_observation_failure = self._sanitize_output(
-                    effect_guard_context,
-                    execution_result.output,
-                    action.limits.max_output_characters,
+                    guard_context,
+                    execution_error.output,
+                    prepared.limits.max_output_characters,
                 )
+                error_output = output
+                observation_failure = output_observation_failure
                 if output_observation_failure:
                     diagnostics.append("action_output_sanitization_failed")
                 elif output_truncated:
                     diagnostics.append("action_output_truncated")
-            except (RunCancelledError, RunDeadlineExceededError):
-                effect_state = EffectState.UNKNOWN
-                raise
-            except ActionExecutionError as error:
-                executor_error = error
-                effect_state = error.effect_state
-                execution_error_code = error.code
-                diagnostics.extend(error.diagnostics)
-                execution_output = error.output
-                if execution_output is not None:
-                    output, output_truncated, output_observation_failure = self._sanitize_output(
-                        effect_guard_context,
-                        execution_output,
-                        action.limits.max_output_characters,
-                    )
-                    execution_output = output
-                    if output_observation_failure:
-                        diagnostics.append("action_output_sanitization_failed")
-                    elif output_truncated:
-                        diagnostics.append("action_output_truncated")
-            except Exception as error:
-                executor_error = error
-                effect_state = EffectState.UNKNOWN
-                diagnostics.append(self._safe_text(effect_guard_context, str(error)))
-                output_observation_failure = False
-            self._emit(
-                context,
-                RunEventType.ACTION_EXECUTOR_COMPLETED,
-                action=action,
-                attempt=executor_attempts,
-                effect_state=effect_state.value,
-                executor_failed=executor_error is not None,
-            )
+        except Exception as execution_error:
+            error = execution_error
+            effect_state = EffectState.UNKNOWN
+            diagnostics.append(self._safe_text(guard_context, str(execution_error)))
+        return _GovernedExecutionOutcome(
+            output=output,
+            effect_state=effect_state,
+            diagnostics=tuple(diagnostics),
+            error=error,
+            error_code=error_code,
+            error_output=error_output,
+            observation_failure=observation_failure,
+        )
 
-            effect_diagnostic = diagnostics[0] if diagnostics else ""
-            post_input = build_post_action_hook_input(
-                pre_input,
-                effect_state=effect_state,
-                executor_attempts=executor_attempts,
-                workspace=effect_guard_context.workspace,
-                secret_values=self.secret_values,
-                effect_diagnostic=effect_diagnostic,
-            )
-            post_result = run_post_hooks(
-                self.post_hooks,
-                post_input,
-                context=run_context,
-                workspace=effect_guard_context.workspace,
-                secret_values=self.secret_values,
-            )
-            post_hook_results = post_result.results
-            self._emit(
-                context,
-                RunEventType.ACTION_POST_HOOKS_COMPLETED,
-                action=action,
-                hook_count=len(post_hook_results),
-                hook_failures=sum(result.failed for result in post_hook_results),
-            )
-            observation_failure = output_observation_failure
-            record = self._build_record(
-                decision,
-                effect_guard_context,
-                approval=approval,
-                pre_hook_results=pre_hook_results,
-                post_hook_results=post_hook_results,
-                executor_attempts=executor_attempts,
-                effect_state=effect_state,
-                diagnostics=diagnostics,
-                observation_failure=observation_failure,
-            )
-            stored_error = self._store_record(
-                context,
-                call,
-                action,
-                reservation,
-                record,
-            )
-            if stored_error is not None:
-                return stored_error
-            self._emit(
-                context,
-                RunEventType.ACTION_OBSERVED,
-                action=action,
-                effect_state=effect_state.value,
-                executor_attempts=executor_attempts,
-                observation_failure=observation_failure,
-            )
-            if executor_error is not None:
-                code = execution_error_code or (
-                    ToolErrorCode.PROCESS_FAILURE
-                    if action.effect_kind.value == "process_execution"
-                    else ToolErrorCode.EXECUTION_ERROR
-                )
-                return self._execution_error(
-                    call,
-                    code,
-                    "governed action executor failed",
-                    record,
-                    executor_error,
-                    effect_guard_context,
-                    output=execution_output,
-                )
-            if observation_failure:
-                return self._error_execution(
-                    call,
-                    ToolErrorCode.OBSERVATION_FAILURE,
-                    "governed action observation failed",
-                    error_type="ActionObservationError",
-                    error_message="governed action observation failed",
-                    record=record,
-                )
-            return ToolExecution(
-                ToolResult(call.call_id, call.name, output),
-                action_record=record,
-            )
-        except (RunCancelledError, RunDeadlineExceededError) as control_error:
-            partial_post_hook_results = getattr(
-                control_error,
-                "_dqagent_partial_post_hook_results",
-                (),
-            )
-            if isinstance(partial_post_hook_results, tuple) and all(
-                isinstance(result, HookResult) for result in partial_post_hook_results
-            ):
-                post_hook_results = partial_post_hook_results
-            if action is not None and decision is not None and current_guard_context is not None:
-                try:
-                    control_effect = EffectState.UNKNOWN if executor_attempts else EffectState.NONE
-                    record = self._build_record(
-                        decision,
-                        current_guard_context,
-                        approval=approval,
-                        pre_hook_results=pre_hook_results,
-                        post_hook_results=post_hook_results,
-                        executor_attempts=executor_attempts,
-                        effect_state=control_effect,
-                        diagnostics=diagnostics,
-                    )
-                    self._store_record(context, call, action, reservation, record)
-                except Exception:
-                    logger.exception(
-                        "governed action control evidence failed",
-                        extra={"run_id": run_context.run_id},
-                    )
-            raise
-        finally:
-            if self.action_cleanup is not None:
-                self.action_cleanup(action, context)
+    def _run_post_hooks_governed(
+        self,
+        action: object,
+        pre_hooks: _GovernedHookStage,
+        execution: _GovernedExecutionOutcome,
+        revalidation: _GovernedRevalidation,
+        context: ToolExecutionContext,
+    ) -> _GovernedHookStage:
+        del action
+        post_input = build_post_action_hook_input(
+            cast(PreActionHookInput, pre_hooks.state),
+            effect_state=execution.effect_state,
+            executor_attempts=1,
+            workspace=cast(GuardContext, revalidation.guard_context).workspace,
+            secret_values=self.secret_values,
+            effect_diagnostic=execution.diagnostics[0] if execution.diagnostics else "",
+        )
+        post_result = run_post_hooks(
+            self.post_hooks,
+            post_input,
+            context=context.run_context,
+            workspace=cast(GuardContext, revalidation.guard_context).workspace,
+            secret_values=self.secret_values,
+        )
+        return _GovernedHookStage(
+            state=post_input,
+            results=tuple(post_result.results),
+            count=len(post_result.results),
+            failures=sum(result.failed for result in post_result.results),
+            proceeded=True,
+        )
+
+    def _cleanup_governed(
+        self,
+        action: object | None,
+        context: ToolExecutionContext,
+    ) -> None:
+        if self.action_cleanup is not None:
+            self.action_cleanup(cast(PreparedAction | None, action), context)
 
     def _guard_context(
         self,
@@ -1335,17 +1234,19 @@ class ActionTool:
 
     def _build_record(
         self,
-        decision: GovernanceDecision,
-        guard_context: GuardContext,
+        evaluation: _GovernedEvaluation,
+        current_context: object,
         *,
-        approval: ApprovalDecision | None,
-        pre_hook_results: tuple[HookResult, ...],
-        post_hook_results: tuple[HookResult, ...],
+        approval: object | None,
+        pre_hook_results: tuple[object, ...],
+        post_hook_results: tuple[object, ...],
         executor_attempts: int,
         effect_state: EffectState,
         diagnostics: Sequence[str],
         observation_failure: bool = False,
     ) -> ActionRecord:
+        decision = cast(GovernanceDecision, evaluation.decision)
+        guard_context = cast(GuardContext, current_context)
         return build_action_record(
             decision,
             workspace=guard_context.workspace,
@@ -1355,9 +1256,9 @@ class ActionTool:
             executor_attempts=executor_attempts,
             effect_state=effect_state,
             diagnostics=tuple(diagnostics),
-            approval_decision=approval,
-            pre_hook_results=pre_hook_results,
-            post_hook_results=post_hook_results,
+            approval_decision=cast(ApprovalDecision | None, approval),
+            pre_hook_results=cast(tuple[HookResult, ...], pre_hook_results),
+            post_hook_results=cast(tuple[HookResult, ...], post_hook_results),
             observation_failure=observation_failure,
         )
 
@@ -1365,28 +1266,30 @@ class ActionTool:
         self,
         context: ToolExecutionContext,
         call: ToolCall,
-        action: PreparedAction,
+        action: object,
         reservation: object | None,
-        record: ActionRecord,
+        record: _GovernedRecordProtocol,
     ) -> ToolExecution | None:
         if reservation is None:
             return None
+        prepared = cast(PreparedAction, action)
+        action_record = cast(ActionRecord, record)
         try:
-            context.append_action_record(record, reservation)
+            context.append_action_record(action_record, reservation)
         except Exception as error:
             failed_record = replace(
-                record,
+                action_record,
                 observation_failure=True,
                 sanitized_diagnostics=tuple(
-                    (*record.sanitized_diagnostics, "action_record_collector_failed")[:8]
+                    (*action_record.sanitized_diagnostics, "action_record_collector_failed")[:8]
                 ),
-                diagnostics_truncated=record.diagnostics_truncated
-                or len(record.sanitized_diagnostics) >= 8,
+                diagnostics_truncated=action_record.diagnostics_truncated
+                or len(action_record.sanitized_diagnostics) >= 8,
             )
             self._emit(
                 context,
                 RunEventType.ACTION_RECORD_FAILED,
-                action=action,
+                action=prepared,
                 reason="collector_failure",
             )
             return ToolExecution(
@@ -1405,9 +1308,9 @@ class ActionTool:
         self,
         call: ToolCall,
         context: ToolExecutionContext,
-        action: PreparedAction,
+        action: object,
         reservation: object | None,
-        record: ActionRecord,
+        record: _GovernedRecordProtocol,
         code: ToolErrorCode,
         message: str,
     ) -> ToolExecution:
@@ -1426,28 +1329,34 @@ class ActionTool:
         self._emit(
             context,
             RunEventType.ACTION_OBSERVED,
-            action=action,
+            action=cast(PreparedAction, action),
             effect_state=record.effect_state.value,
             executor_attempts=record.executor_attempts,
         )
-        return self._error_execution(call, code, message, record=record)
+        return self._error_execution(
+            call,
+            code,
+            message,
+            record=cast(ActionRecord, record),
+        )
 
     def _decision_after_revalidation(
         self,
-        decision: GovernanceDecision,
-        guard_results: Sequence[GuardResult],
+        decision: object,
+        revalidation: _GovernedRevalidation,
         reason: str,
-    ) -> GovernanceDecision:
-        results = tuple(guard_results)
+    ) -> object:
+        governance_decision = cast(GovernanceDecision, decision)
+        results = tuple(cast(Sequence[GuardResult], revalidation.domain_results))
         if all(result.passed for result in results) and len(results) == 7:
             return GovernanceDecision(
-                decision.action,
+                governance_decision.action,
                 results,
-                decision.policy_decision,
-                decision.policy_evaluated,
+                governance_decision.policy_decision,
+                governance_decision.policy_evaluated,
             )
         return GovernanceDecision(
-            decision.action,
+            governance_decision.action,
             results,
             PolicyDecision(PolicyOutcome.DENY, reason, "hard-guards"),
             False,
@@ -1458,25 +1367,26 @@ class ActionTool:
         context: ToolExecutionContext,
         event_type: RunEventType,
         *,
-        action: PreparedAction | None = None,
+        action: object | None = None,
         reason: str | None = None,
-        guard_context: GuardContext | None = None,
+        guard_context: object | None = None,
         **attributes: object,
     ) -> None:
         values: dict[str, object] = {"tool": self.definition.name, **attributes}
         if action is not None:
+            prepared = cast(PreparedAction, action)
             values.update(
                 {
-                    "action_digest": action.canonical_digest,
-                    "action_kind": action.action_kind.value,
-                    "effect_kind": action.effect_kind.value,
+                    "action_digest": prepared.canonical_digest,
+                    "action_kind": prepared.action_kind.value,
+                    "effect_kind": prepared.effect_kind.value,
                 }
             )
             if reason is not None:
                 values["reason"] = self._safe_text_from_action(
-                    action,
+                    prepared,
                     reason,
-                    guard_context=guard_context,
+                    guard_context=cast(GuardContext | None, guard_context),
                 )
         elif reason is not None:
             values["reason"] = reason[:160]
@@ -1581,7 +1491,7 @@ class ActionTool:
         *,
         error_type: str | None = None,
         error_message: str | None = None,
-        record: ActionRecord | None = None,
+        record: _GovernedRecordProtocol | None = None,
         output: str | None = None,
     ) -> ToolExecution:
         return ToolExecution(
@@ -1596,12 +1506,12 @@ class ActionTool:
         call: ToolCall,
         code: ToolErrorCode,
         message: str,
-        record: ActionRecord,
+        record: _GovernedRecordProtocol,
         error: Exception,
-        guard_context: GuardContext,
+        guard_context: object,
         output: str | None = None,
     ) -> ToolExecution:
-        diagnostic = self._safe_text(guard_context, str(error))
+        diagnostic = self._safe_text(cast(GuardContext, guard_context), str(error))
         return self._error_execution(
             call,
             code,
@@ -1611,6 +1521,514 @@ class ActionTool:
             record=record,
             output=output,
         )
+
+
+class _GovernedExecutionDriver:
+    """Private invariant orchestration for governed tool adapters."""
+
+    def execute(
+        self,
+        adapter: _GovernedActionAdapterProtocol,
+        call: ToolCall,
+        context: ToolExecutionContext,
+    ) -> ToolExecution:
+        """Coordinate provider-neutral invariants through adapter-owned domain stages."""
+
+        run_context = context.run_context
+        run_context.check_active()
+        action: object | None = None
+        evaluation: _GovernedEvaluation | None = None
+        current_context: object | None = None
+        reservation: object | None = None
+        approval: _GovernedApproval | None = None
+        revalidation: _GovernedRevalidation | None = None
+        pre_hooks: _GovernedHookStage | None = None
+        post_hooks: _GovernedHookStage | None = None
+        execution: _GovernedExecutionOutcome | None = None
+        executor_attempts = 0
+        effect_state = EffectState.NONE
+        diagnostics: list[str] = []
+
+        def record_error(
+            code: ToolErrorCode,
+            message: str,
+            *,
+            observation_failure: bool = False,
+        ) -> ToolExecution:
+            assert evaluation is not None
+            assert current_context is not None
+            record = adapter._build_record(
+                evaluation,
+                current_context,
+                approval=approval.decision if approval is not None else None,
+                pre_hook_results=pre_hooks.results if pre_hooks is not None else (),
+                post_hook_results=post_hooks.results if post_hooks is not None else (),
+                executor_attempts=executor_attempts,
+                effect_state=effect_state,
+                diagnostics=diagnostics,
+                observation_failure=observation_failure,
+            )
+            return adapter._finish_recorded_error(
+                call,
+                context,
+                action,
+                reservation,
+                record,
+                code,
+                message,
+            )
+
+        try:
+            try:
+                raw_bytes = call.arguments.encode("utf-8")
+            except UnicodeEncodeError:
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="invalid_utf8")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.INVALID_ARGUMENTS,
+                    "governed action arguments are not valid UTF-8",
+                )
+            if len(raw_bytes) > adapter.max_argument_bytes:
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="argument_too_large")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.ARGUMENT_TOO_LARGE,
+                    "governed action arguments exceed the byte limit",
+                )
+
+            try:
+                arguments = json.loads(raw_bytes)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="invalid_json")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.INVALID_ARGUMENTS,
+                    "governed action arguments are invalid JSON",
+                )
+            if not isinstance(arguments, dict):
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="arguments_not_object")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.INVALID_ARGUMENTS,
+                    "governed action arguments must be a JSON object",
+                )
+
+            try:
+                Draft202012Validator(
+                    adapter.definition.input_schema,
+                    format_checker=FormatChecker(),
+                ).validate(arguments)
+            except ValidationError:
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="schema_invalid")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.INVALID_ARGUMENTS,
+                    "governed action arguments do not match the tool schema",
+                )
+
+            try:
+                action = adapter.prepare(arguments, context)
+            except (RunCancelledError, RunDeadlineExceededError):
+                raise
+            except ActionPreparationError as error:
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason=error.code.value)
+                return adapter._error_execution(
+                    call,
+                    error.code,
+                    "governed action preparation failed",
+                    error_type=type(error).__name__,
+                    error_message="governed action preparation failed",
+                )
+            except Exception as error:
+                adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="preparation_failed")
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.GOVERNANCE_FAILURE,
+                    "governed action preparation failed",
+                    error_type=type(error).__name__,
+                    error_message="governed action preparation failed",
+                )
+
+            adapter._emit(context, RunEventType.ACTION_PREPARED, action=action)
+            try:
+                evaluation = adapter._evaluate_governed(action, context)
+                current_context = evaluation.guard_context
+            except (RunCancelledError, RunDeadlineExceededError):
+                raise
+            except _ActionRecordCollectorError:
+                adapter._emit(
+                    context,
+                    RunEventType.ACTION_RECORD_FAILED,
+                    action=action,
+                    reason="collector_failure",
+                )
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.OBSERVATION_FAILURE,
+                    "governed action observation failed",
+                )
+            except Exception:
+                adapter._emit(
+                    context,
+                    RunEventType.ACTION_OBSERVED,
+                    action=action,
+                    reason="governance_failed",
+                )
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.GOVERNANCE_FAILURE,
+                    "governed action evaluation failed",
+                )
+
+            adapter._emit(
+                context,
+                RunEventType.ACTION_GUARDS_EVALUATED,
+                action=action,
+                guard_count=evaluation.guard_count,
+                guards_passed=evaluation.guards_passed,
+                reason=(
+                    getattr(evaluation.failed_guard, "reason", None)
+                    if evaluation.failed_guard is not None
+                    else None
+                ),
+                guard_context=current_context,
+            )
+            if evaluation.policy_evaluated:
+                adapter._emit(
+                    context,
+                    RunEventType.ACTION_POLICY_DECIDED,
+                    action=action,
+                    policy_outcome=evaluation.policy_outcome,
+                    reason=evaluation.policy_reason,
+                    guard_context=current_context,
+                )
+
+            if not evaluation.capacity_exhausted:
+                try:
+                    reservation = context.reserve_governed_call(
+                        evaluation.reservation_max_calls,
+                        evaluation.reservation_base_count,
+                    )
+                except _CollectorCapacityError:
+                    adapter._emit(
+                        context,
+                        RunEventType.ACTION_OBSERVED,
+                        action=action,
+                        reason="max_governed_calls_exhausted",
+                        guard_context=current_context,
+                    )
+                    return adapter._error_execution(
+                        call,
+                        ToolErrorCode.GOVERNED_CALL_LIMIT,
+                        "maximum governed action calls exhausted",
+                    )
+                except Exception as error:
+                    adapter._emit(
+                        context,
+                        RunEventType.ACTION_RECORD_FAILED,
+                        action=action,
+                        reason="collector_failure",
+                    )
+                    return adapter._error_execution(
+                        call,
+                        ToolErrorCode.OBSERVATION_FAILURE,
+                        "governed action observation failed",
+                        error_type=type(error).__name__,
+                        error_message="governed action observation failed",
+                    )
+
+            if not evaluation.guards_passed:
+                return record_error(
+                    adapter._guard_error_code(evaluation.failed_guard),
+                    "governed action denied by a technical guard",
+                    observation_failure=evaluation.scope_binding_failure,
+                )
+            if evaluation.policy_denied:
+                return record_error(
+                    ToolErrorCode.POLICY_DENIED,
+                    "governed action denied by policy",
+                )
+
+            if evaluation.requires_approval:
+                adapter._emit(context, RunEventType.ACTION_APPROVAL_REQUESTED, action=action)
+                try:
+                    approval = adapter._authorize_governed(
+                        action,
+                        evaluation,
+                        context,
+                        reservation,
+                    )
+                except (RunCancelledError, RunDeadlineExceededError):
+                    raise
+                except _ActionRecordCollectorError:
+                    adapter._emit(
+                        context,
+                        RunEventType.ACTION_RECORD_FAILED,
+                        action=action,
+                        reason="collector_failure",
+                    )
+                    return adapter._error_execution(
+                        call,
+                        ToolErrorCode.OBSERVATION_FAILURE,
+                        "governed action observation failed",
+                    )
+                current_context = approval.guard_context
+                adapter._emit(
+                    context,
+                    RunEventType.ACTION_APPROVAL_DECIDED,
+                    action=action,
+                    approval_outcome=approval.outcome,
+                    reason=approval.reason,
+                )
+                if not approval.granted:
+                    return record_error(
+                        approval.error_code,
+                        "governed action approval was not granted",
+                    )
+                revalidation = _GovernedRevalidation(
+                    guard_context=approval.guard_context,
+                    guards_passed=True,
+                    guard_count=approval.guard_count,
+                )
+            else:
+                try:
+                    revalidation = adapter._revalidate_governed(
+                        action,
+                        evaluation,
+                        current_context,
+                        context,
+                        reservation,
+                    )
+                except (RunCancelledError, RunDeadlineExceededError):
+                    raise
+                except _ActionRecordCollectorError:
+                    adapter._emit(
+                        context,
+                        RunEventType.ACTION_RECORD_FAILED,
+                        action=action,
+                        reason="collector_failure",
+                    )
+                    return adapter._error_execution(
+                        call,
+                        ToolErrorCode.OBSERVATION_FAILURE,
+                        "governed action observation failed",
+                    )
+                current_context = revalidation.guard_context
+                if not revalidation.guards_passed:
+                    evaluation = replace(
+                        evaluation,
+                        decision=adapter._decision_after_revalidation(
+                            evaluation.decision,
+                            revalidation,
+                            "action_revalidation_failed",
+                        ),
+                    )
+                    adapter._emit(
+                        context,
+                        RunEventType.ACTION_REVALIDATED,
+                        action=action,
+                        guards_passed=False,
+                        guard_count=revalidation.guard_count,
+                        reason="action_revalidation_failed",
+                    )
+                    return record_error(
+                        adapter._guard_error_code(revalidation.failed_guard),
+                        "governed action changed before execution",
+                        observation_failure=revalidation.scope_binding_failure,
+                    )
+
+            adapter._emit(
+                context,
+                RunEventType.ACTION_REVALIDATED,
+                action=action,
+                guards_passed=True,
+                guard_count=revalidation.guard_count,
+            )
+            pre_hooks = adapter._run_pre_hooks_governed(
+                action,
+                evaluation,
+                revalidation,
+                approval,
+                context,
+            )
+            adapter._emit(
+                context,
+                RunEventType.ACTION_PRE_HOOKS_COMPLETED,
+                action=action,
+                hook_count=pre_hooks.count,
+                hook_failures=pre_hooks.failures,
+                proceeded=pre_hooks.proceeded,
+            )
+            if not pre_hooks.proceeded:
+                return record_error(
+                    ToolErrorCode.GOVERNANCE_FAILURE,
+                    "required pre-hook blocked the governed action",
+                )
+
+            try:
+                effect_revalidation = adapter._revalidate_effect_governed(
+                    action,
+                    evaluation,
+                    revalidation.guard_context,
+                    context,
+                    reservation,
+                )
+            except (RunCancelledError, RunDeadlineExceededError):
+                raise
+            except _ActionRecordCollectorError:
+                adapter._emit(
+                    context,
+                    RunEventType.ACTION_RECORD_FAILED,
+                    action=action,
+                    reason="collector_failure",
+                )
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.OBSERVATION_FAILURE,
+                    "governed action observation failed",
+                )
+            current_context = effect_revalidation.guard_context
+            effect_revalidation_passed = effect_revalidation.guards_passed
+            adapter._emit(
+                context,
+                RunEventType.ACTION_EFFECT_REVALIDATED,
+                action=action,
+                guards_passed=effect_revalidation_passed,
+                guard_count=effect_revalidation.guard_count,
+            )
+            if not effect_revalidation_passed:
+                evaluation = replace(
+                    evaluation,
+                    decision=adapter._decision_after_revalidation(
+                        evaluation.decision,
+                        effect_revalidation,
+                        "effect_boundary_revalidation_failed",
+                    ),
+                )
+                return record_error(
+                    adapter._guard_error_code(effect_revalidation.failed_guard),
+                    "governed action changed at the effect boundary",
+                    observation_failure=effect_revalidation.scope_binding_failure,
+                )
+
+            run_context.check_active()
+            executor_attempts = 1
+            adapter._emit(context, RunEventType.ACTION_EXECUTOR_STARTED, action=action, attempt=1)
+            execution = adapter._execute_effect_governed(
+                action,
+                effect_revalidation,
+                context,
+            )
+            effect_state = execution.effect_state
+            diagnostics.extend(execution.diagnostics)
+            adapter._emit(
+                context,
+                RunEventType.ACTION_EXECUTOR_COMPLETED,
+                action=action,
+                attempt=executor_attempts,
+                effect_state=effect_state.value,
+                executor_failed=execution.error is not None,
+            )
+            post_hooks = adapter._run_post_hooks_governed(
+                action,
+                pre_hooks,
+                execution,
+                effect_revalidation,
+                context,
+            )
+            adapter._emit(
+                context,
+                RunEventType.ACTION_POST_HOOKS_COMPLETED,
+                action=action,
+                hook_count=post_hooks.count,
+                hook_failures=post_hooks.failures,
+            )
+            record = adapter._build_record(
+                evaluation,
+                current_context,
+                approval=approval.decision if approval is not None else None,
+                pre_hook_results=pre_hooks.results,
+                post_hook_results=post_hooks.results,
+                executor_attempts=executor_attempts,
+                effect_state=effect_state,
+                diagnostics=diagnostics,
+                observation_failure=execution.observation_failure,
+            )
+            stored_error = adapter._store_record(
+                context,
+                call,
+                action,
+                reservation,
+                record,
+            )
+            if stored_error is not None:
+                return stored_error
+            adapter._emit(
+                context,
+                RunEventType.ACTION_OBSERVED,
+                action=action,
+                effect_state=effect_state.value,
+                executor_attempts=executor_attempts,
+                observation_failure=execution.observation_failure,
+            )
+            if execution.error is not None:
+                code = execution.error_code or ToolErrorCode.EXECUTION_ERROR
+                return adapter._execution_error(
+                    call,
+                    code,
+                    "governed action executor failed",
+                    record,
+                    execution.error,
+                    current_context,
+                    output=execution.error_output,
+                )
+            if execution.observation_failure:
+                return adapter._error_execution(
+                    call,
+                    ToolErrorCode.OBSERVATION_FAILURE,
+                    "governed action observation failed",
+                    error_type="ActionObservationError",
+                    error_message="governed action observation failed",
+                    record=record,
+                )
+            return ToolExecution(
+                ToolResult(call.call_id, call.name, execution.output),
+                action_record=record,
+            )
+        except (RunCancelledError, RunDeadlineExceededError) as control_error:
+            partial_results = getattr(control_error, "_dqagent_partial_post_hook_results", ())
+            if (
+                isinstance(partial_results, tuple)
+                and all(isinstance(result, HookResult) for result in partial_results)
+            ):
+                post_hooks = _GovernedHookStage(
+                    state=None,
+                    results=partial_results,
+                    count=len(partial_results),
+                    failures=sum(result.failed for result in partial_results),
+                    proceeded=False,
+                )
+            if action is not None and evaluation is not None and current_context is not None:
+                try:
+                    record = adapter._build_record(
+                        evaluation,
+                        current_context,
+                        approval=approval.decision if approval is not None else None,
+                        pre_hook_results=pre_hooks.results if pre_hooks is not None else (),
+                        post_hook_results=post_hooks.results if post_hooks is not None else (),
+                        executor_attempts=executor_attempts,
+                        effect_state=EffectState.UNKNOWN if executor_attempts else EffectState.NONE,
+                        diagnostics=diagnostics,
+                    )
+                    adapter._store_record(context, call, action, reservation, record)
+                except Exception:
+                    logger.exception(
+                        "governed action control evidence failed",
+                        extra={"run_id": run_context.run_id},
+                    )
+            raise
+        finally:
+            adapter._cleanup_governed(action, context)
 
 
 def _non_interactive_provider() -> ApprovalProvider:
