@@ -2203,6 +2203,7 @@ class MCPCallResult:
     structured_content: _FrozenJson | None = field(repr=False)
     is_error: bool
     omissions: tuple[str, ...]
+    output_schema_valid: bool | None
     completion_identity: str = field(repr=False)
 
     def __init__(
@@ -2211,6 +2212,7 @@ class MCPCallResult:
         structured_content: object | None = None,
         is_error: bool = False,
         omissions: Iterable[str] = (),
+        output_schema_valid: bool | None = None,
         completion_identity: str | None = None,
         *,
         text_blocks: Iterable[str] | str | None = None,
@@ -2278,10 +2280,13 @@ class MCPCallResult:
         )
         if not isinstance(is_error, bool):
             raise _error("MCP call result is_error must be a boolean")
+        if output_schema_valid is not None and not isinstance(output_schema_valid, bool):
+            raise _error("MCP call result output schema status must be a boolean or null")
         object.__setattr__(self, "text", normalized_text)
         object.__setattr__(self, "structured_content", normalized_structured)
         object.__setattr__(self, "is_error", is_error)
         object.__setattr__(self, "omissions", normalized_omissions)
+        object.__setattr__(self, "output_schema_valid", output_schema_valid)
         object.__setattr__(self, "completion_identity", normalized_completion)
 
     @property
@@ -2402,7 +2407,11 @@ class MCPClientCloseResult:
 
     @property
     def succeeded(self) -> bool:
-        return self.protocol_streams_closed and self.direct_child_reaped
+        return (
+            self.protocol_streams_closed
+            and self.direct_child_reaped
+            and not self.reason_codes
+        )
 
     @property
     def cleanup_succeeded(self) -> bool:
@@ -2418,6 +2427,15 @@ class MCPClient(Protocol):
 
     @property
     def limits(self) -> MCPLimits: ...
+
+    @property
+    def state(self) -> MCPClientState: ...
+
+    @property
+    def sequential_only(self) -> bool: ...
+
+    @property
+    def last_transmission_state(self) -> MCPTransmissionState | None: ...
 
     def start(self, context: RunContext) -> MCPDiscoveryResult: ...
 
@@ -2889,6 +2907,7 @@ class ScriptedMCPClient:
                 structured_content=fixture.structured_content,
                 is_error=fixture.is_error,
                 omissions=fixture.omissions,
+                output_schema_valid=fixture.output_schema_valid,
                 completion_identity=fixture.completion_identity,
                 limits=self._limits,
             )

@@ -21,6 +21,7 @@ from dqagent.execution import RunContext
 from dqagent.mcp import (
     MCPCallRequest,
     MCPCallResult,
+    MCPClient,
     MCPClientState,
     MCPConfigurationError,
     MCPLimits,
@@ -34,7 +35,6 @@ from dqagent.mcp import (
     MCPTransmissionState,
     MCPTransportError,
     MCPUnknownEffectError,
-    ScriptedMCPClient,
     canonical_json,
     canonical_sha256,
     mcp_name_digest,
@@ -702,7 +702,7 @@ class MCPGuardContext:
     config: MCPServerConfig = field(repr=False)
     catalog: MCPToolCatalog = field(repr=False)
     descriptor: MCPToolDescriptor = field(repr=False)
-    client: ScriptedMCPClient = field(repr=False)
+    client: MCPClient = field(repr=False)
     trusted_client_identity: str | None = field(default=None, repr=False)
     run_id: str = "mcp-run"
     governed_call_count: int = 0
@@ -717,8 +717,8 @@ class MCPGuardContext:
             raise TypeError("MCP guard context catalog is invalid")
         if not isinstance(self.descriptor, MCPToolDescriptor):
             raise TypeError("MCP guard context descriptor is invalid")
-        if not isinstance(self.client, ScriptedMCPClient):
-            raise TypeError("MCP guard context client must be ScriptedMCPClient")
+        if not isinstance(self.client, MCPClient):
+            raise TypeError("MCP guard context client must implement MCPClient")
         trusted_client_identity = (
             self.client.identity
             if self.trusted_client_identity is None
@@ -1153,7 +1153,7 @@ class MCPGovernedTool(_TrustedGovernedAdapter):
     descriptor: MCPToolDescriptor
     catalog: MCPToolCatalog = field(repr=False)
     config: MCPServerConfig = field(repr=False)
-    client: ScriptedMCPClient = field(repr=False)
+    client: MCPClient = field(repr=False)
     trusted_client_identity: str = field(default="", repr=False, compare=False)
     approval_provider: ApprovalProvider | None = field(default=None, repr=False, compare=False)
     secret_values: tuple[str, ...] = field(default=(), repr=False, compare=False)
@@ -1173,8 +1173,8 @@ class MCPGovernedTool(_TrustedGovernedAdapter):
             raise TypeError("MCP governed tool catalog is invalid")
         if not isinstance(self.config, MCPServerConfig):
             raise TypeError("MCP governed tool config is invalid")
-        if not isinstance(self.client, ScriptedMCPClient):
-            raise MCPConfigurationError("T6 MCP execution requires ScriptedMCPClient")
+        if not isinstance(self.client, MCPClient):
+            raise MCPConfigurationError("MCP execution requires an MCPClient")
         trusted_client_identity = self.trusted_client_identity or self.client.identity
         object.__setattr__(
             self,
@@ -1597,6 +1597,13 @@ class MCPGovernedTool(_TrustedGovernedAdapter):
         self._runtime.transmission_state = MCPTransmissionState.RESPONSE_RECEIVED
         self._runtime.is_error = result.is_error
         self._runtime.result_omitted = bool(result.omissions)
+        if result.output_schema_valid is False:
+            raise ActionExecutionError(
+                ToolErrorCode.OBSERVATION_FAILURE,
+                "MCP structured result did not satisfy its admitted output schema",
+                effect_state=EffectState.COMPLETE,
+                diagnostics=("mcp_output_schema_invalid",),
+            ) from None
         try:
             rendered = _render_mcp_result(result, prepared.secret_values)
         except _MCPResultSanitizationError:
@@ -2070,7 +2077,7 @@ def _render_mcp_result(
 def build_mcp_governed_tool(
     catalog: MCPToolCatalog | MCPToolCatalogComposition,
     config: MCPServerConfig,
-    client: ScriptedMCPClient,
+    client: MCPClient,
     *,
     local_tool_name: str | None = None,
     remote_tool_name: str | None = None,
@@ -2125,7 +2132,7 @@ def register_mcp_tool(
 def build_mcp_tool_registry(
     catalog: MCPToolCatalog | MCPToolCatalogComposition,
     config: MCPServerConfig,
-    client: ScriptedMCPClient,
+    client: MCPClient,
     *,
     approval_provider: ApprovalProvider | None = None,
     secret_values: Iterable[str] = (),
