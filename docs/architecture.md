@@ -2,8 +2,9 @@
 
 ## Status
 
-This document describes the implemented Phase 8 T5-T13 architecture and the completed Phase 9 T1-T15
-foundations. Memory management is available as a model-free explicit application service,
+This document describes the implemented Phase 8 T5-T13 architecture, the completed Phase 9 T1-T15
+foundations, and the bounded Phase 10 T8 application/CLI path. Memory management is available as a
+model-free explicit application service,
 request-time policy-filtered recall, an optional durable session read stage, a bounded context
 projection, a pure source-to-transient-candidate extraction boundary, and independent memory/session
 CLI composition. Phase 9 currently has workspace authority/observation, prepared-action governance,
@@ -11,7 +12,10 @@ exact foreground approval, synchronous hook contracts, a governed execution/runt
 workspace read/search/patch tools, local bounded subprocess contracts, governed command/validator
 composition, the `CodingAgentApplication`/`dqagent-code` foreground path, and a disposable coding
 evaluation substrate, the representative coding baseline, and the bounded Phase 9 closure evidence.
-The local subprocess isolation ceiling and live-model quality limitations remain explicit.
+Phase 10 T8 adds one modern-only, one-server, fresh-stdio MCP run with catalog-before-model
+admission, governed remote calls, content-free action/failure evidence, exact foreground approval,
+and cleanup-aware CLI exit semantics. The local subprocess isolation ceiling, MCP transport
+limitations, Phase 10 evaluation gap, and live-model quality limitations remain explicit.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -53,6 +57,14 @@ Memory case -> MemoryEvaluationRunner -> MemoryService + MemorySelector + Contex
 
 Coding case -> CodingEvaluationRunner -> fresh temporary Workspace
                                       -> CodingAgentApplication + scripted fixtures -> bounded report
+
+MCP request -> dqagent-mcp -> MCPAgentApplication -> RunCoordinator
+                                  |                    |
+                                  |                    +-> one RunContext / event stream
+                                  +-> fresh StdioMCPClient -> modern discovery -> frozen catalog
+                                                        -> MCP governed ToolRegistry -> AgentRuntime
+                                                        -> bounded MCPActionRecord retention
+                                                        -> client cleanup in finally
 
 Memory management request -> dqagent-memory CLI -> MemoryService
                                       |             +-> MemoryPolicy + MemoryConsolidator + MemoryStore
@@ -206,6 +218,19 @@ It invokes application orchestration through a callback and exposes only a non-t
 `AgentRuntime` owns the bounded model/tool stage. It controls model/tool iteration, repeated-call
 protection, provider retry, and model/tool stage events. It does not retrieve knowledge, construct
 active context, persist conversation state, or own the surrounding run lifecycle.
+
+`MCPAgentApplication` owns the complete terminal lifecycle for one stateless MCP request. It
+validates the request, creates a fresh client/process, completes discovery and catalog admission
+before constructing the registry/runtime, supplies an external run-scoped record collector to
+`AgentRuntime.execute`, closes the collector, and closes the client in `finally`. It never composes
+the session, retrieval, memory, workflow, workspace, coding, or built-in demo-tool paths. A reused
+application instance is serialized and starts a fresh client and catalog for every run.
+
+`dqagent-mcp` is a separate foreground composition root. It loads one strict config, selects the
+existing provider settings and overrides, chooses neutral foreground or fail-closed non-interactive
+approval, and renders only bounded content-free evidence summaries beside the sanitized final
+answer. Nonzero exit status is required for incomplete evidence, incomplete cleanup, or unknown
+effects.
 
 `RunContext` carries data and control signals shared by all work in one run: run ID, start time,
 deadline, cancellation, and read-only metadata.

@@ -52,14 +52,27 @@ class CoordinatedRun(Generic[T]):
 class RunScope:
     """Stage-facing event capability without run terminal transition methods."""
 
-    def __init__(self, context: RunContext, emitter: RunEventEmitter) -> None:
+    def __init__(
+        self,
+        context: RunContext,
+        emitter: RunEventEmitter,
+        *,
+        error_attributes: Callable[[DQAgentError], Mapping[str, object]] | None = None,
+    ) -> None:
         self._context = context
         self._emitter = emitter
+        self._error_attributes_factory = error_attributes
         self._terminal_state: RunState | None = None
 
     @property
     def context(self) -> RunContext:
         return self._context
+
+    @property
+    def event_emitter(self) -> RunEventEmitter:
+        """Expose the run-owned emitter to transport adapters without terminal authority."""
+
+        return self._emitter
 
     def emit(
         self,
@@ -94,11 +107,15 @@ class RunScope:
         _bind_error(error, self._context)
         details = {
             **(attributes or {}),
-            **_error_attributes(error),
+            **self._project_error_attributes(error),
         }
         if cause_type is not None:
             details["cause_type"] = cause_type
         self.emit(event_type, details)
+
+    def _project_error_attributes(self, error: DQAgentError) -> Mapping[str, object]:
+        factory = self._error_attributes_factory or _error_attributes
+        return factory(error)
 
     def _terminate(
         self,
@@ -140,6 +157,7 @@ class RunCoordinator:
         *,
         default_timeout_seconds: float | None = 120.0,
         event_sinks: Sequence[EventSink] = (),
+        error_attributes: Callable[[DQAgentError], Mapping[str, object]] | None = None,
     ) -> None:
         if default_timeout_seconds is not None and (
             not math.isfinite(default_timeout_seconds) or default_timeout_seconds <= 0
@@ -147,6 +165,7 @@ class RunCoordinator:
             raise ValueError("default run timeout must be a finite number greater than zero")
         self._default_timeout_seconds = default_timeout_seconds
         self._event_sinks = tuple(event_sinks)
+        self._error_attributes_factory = error_attributes
 
     def create_context(
         self,
@@ -164,11 +183,16 @@ class RunCoordinator:
         *,
         context: RunContext | None = None,
         completion_attributes: Callable[[T], Mapping[str, object] | None] | None = None,
+        error_attributes: Callable[[DQAgentError], Mapping[str, object]] | None = None,
     ) -> CoordinatedRun[T]:
         """Run one operation inside a lifecycle that this coordinator closes."""
         run_context = context or self.create_context()
         emitter = RunEventEmitter(run_context, self._event_sinks)
-        scope = RunScope(run_context, emitter)
+        scope = RunScope(
+            run_context,
+            emitter,
+            error_attributes=error_attributes or self._error_attributes_factory,
+        )
         emitter.emit(
             RunEventType.RUN_STARTED,
             RunState.RUNNING,
@@ -218,7 +242,7 @@ class RunCoordinator:
         else:
             event_type = RunEventType.RUN_FAILED
             state = RunState.FAILED
-        details = dict(_error_attributes(error))
+        details = dict(scope._project_error_attributes(error))
         resolved_cause_type = cause_type or (
             type(error.__cause__).__name__ if error.__cause__ is not None else None
         )

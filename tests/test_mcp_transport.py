@@ -703,6 +703,61 @@ def test_environment_allowlist_is_explicit_and_minimal() -> None:
     client.close()
 
 
+def test_environment_secret_for_redaction_can_still_reach_selected_server_env() -> None:
+    context = RunContext(run_id="t8-environment-secret")
+    config = MCPServerConfig(
+        server_id="fixture",
+        protocol_revision="2026-07-28",
+        command=(sys.executable, "-u", str(FIXTURE), "--scenario", "environment"),
+        environment_names=("DQ_FIXTURE_SAFE",),
+        grants=(MCPToolGrant("lookup", MCPToolEffect.EXTERNAL_READ, MCPToolPolicy.ALLOW),),
+        limits=DEFAULT_MCP_LIMITS,
+    )
+    client = StdioMCPClient(
+        config,
+        environment={"DQ_FIXTURE_SAFE": "SECRET_VALUE"},
+        secret_values=("SECRET_VALUE",),
+        environment_secret_values=(),
+    )
+
+    discovery = client.start(context)
+
+    assert discovery.server_info["version"] == "present"
+    client.close()
+
+
+def test_explicit_mcp_environment_allowlist_preserves_selected_sensitive_name() -> None:
+    context = RunContext(run_id="t8-environment-api-token")
+    config = MCPServerConfig(
+        server_id="fixture",
+        protocol_revision="2026-07-28",
+        command=(
+            sys.executable,
+            "-u",
+            str(FIXTURE),
+            "--scenario",
+            "environment-api-token",
+        ),
+        environment_names=("API_TOKEN",),
+        grants=(MCPToolGrant("lookup", MCPToolEffect.EXTERNAL_READ, MCPToolPolicy.ALLOW),),
+        limits=DEFAULT_MCP_LIMITS,
+    )
+    client = StdioMCPClient(
+        config,
+        environment={
+            "API_TOKEN": "secret-value",
+            "UNSELECTED_TOKEN": "must-not-enter",
+        },
+        secret_values=("secret-value",),
+        environment_secret_values=(),
+    )
+
+    discovery = client.start(context)
+
+    assert discovery.server_info["version"] == "present"
+    client.close()
+
+
 def test_environment_configuration_is_rejected_before_worker_start() -> None:
     config = MCPServerConfig(
         server_id="fixture",

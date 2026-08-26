@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
@@ -55,7 +56,14 @@ def _discover_result(scenario: str) -> dict[str, object]:
         supported = ["2099-01-01"]
     version = "fixture"
     if scenario == "environment":
-        version = "present" if "DQ_FIXTURE_SAFE" in __import__("os").environ else "missing"
+        version = "present" if "DQ_FIXTURE_SAFE" in os.environ else "missing"
+    if scenario == "environment-api-token":
+        version = (
+            "present"
+            if os.environ.get("API_TOKEN") == "secret-value"
+            and "UNSELECTED_TOKEN" not in os.environ
+            else "missing"
+        )
     return {
         "supportedVersions": supported,
         "capabilities": {"tools": {}},

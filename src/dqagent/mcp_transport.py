@@ -58,6 +58,7 @@ from dqagent.mcp import (
     admit_mcp_schema,
 )
 from dqagent.subprocesses import (
+    _normalize_environment,
     build_minimal_environment,
     normalize_secret_names,
     normalize_secret_values,
@@ -134,14 +135,19 @@ class StdioMCPClient:
         environment: Mapping[str, str] | None = None,
         secret_names: Iterable[str] = (),
         secret_values: Iterable[str] = (),
+        environment_secret_values: Iterable[str] | None = None,
+        defer_discovery_event: bool = False,
         event_emitter: RunEventEmitter | None = None,
     ) -> None:
         if not isinstance(config, MCPServerConfig):
             raise MCPConfigurationError("MCP stdio client requires MCPServerConfig")
+        if not isinstance(defer_discovery_event, bool):
+            raise MCPConfigurationError("MCP discovery event deferral must be boolean")
 
         self._config = config
         self._limits = config.limits
         self._identity = f"stdio-{config.server_id}"
+        self._defer_discovery_event = defer_discovery_event
         try:
             normalized_secret_values = normalize_secret_values(
                 secret_values,
@@ -149,10 +155,19 @@ class StdioMCPClient:
             )
         except (TypeError, ValueError):
             raise MCPConfigurationError("MCP environment is invalid") from None
+        try:
+            normalized_environment_secret_values = normalize_secret_values(
+                normalized_secret_values
+                if environment_secret_values is None
+                else environment_secret_values,
+                max_items=64,
+            )
+        except (TypeError, ValueError):
+            raise MCPConfigurationError("MCP environment is invalid") from None
         self._environment = self._build_environment(
             environment,
             secret_names=secret_names,
-            secret_values=normalized_secret_values,
+            secret_values=normalized_environment_secret_values,
         )
         self._secret_values = normalized_secret_values
         self._state = MCPClientState.NEW
@@ -245,7 +260,8 @@ class StdioMCPClient:
                 self._state = MCPClientState.DISCOVERING
                 self._active_operation = None
             self._emit_started()
-            self._emit_discovery_completed(result)
+            if not self._defer_discovery_event:
+                self._emit_discovery_completed(result)
             return result
         except _CONTROL_EXCEPTIONS:
             self._emit_started()
@@ -410,11 +426,25 @@ class StdioMCPClient:
                 if name not in source:
                     raise MCPConfigurationError("MCP configured environment variable is missing")
                 selected[name] = source[name]
-            return build_minimal_environment(
-                selected,
-                secret_names=normalized_secret_names,
-                secret_values=secret_values,
+            filtered = dict(
+                build_minimal_environment(
+                    selected,
+                    secret_names=normalized_secret_names,
+                    secret_values=secret_values,
+                )
             )
+            configured_secret_names = {
+                name.casefold() for name in normalized_secret_names
+            }
+            for name, value in selected.items():
+                if name in filtered:
+                    continue
+                if name.casefold() in configured_secret_names or any(
+                    secret in value for secret in secret_values
+                ):
+                    continue
+                filtered[name] = value
+            return _normalize_environment(filtered)
         except MCPConfigurationError:
             raise
         except (TypeError, ValueError):

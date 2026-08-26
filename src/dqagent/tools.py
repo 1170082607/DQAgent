@@ -245,6 +245,12 @@ class _RunActionRecordCollector:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def pending_count(self) -> int:
+        """Return reservations that have not yet produced a retained record."""
+
+        return sum(not appended for appended in self._reservations.values())
+
     def reserved_count(self, run_id: str) -> int:
         self._check_run(run_id)
         return len(self._reservations)

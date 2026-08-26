@@ -1,6 +1,7 @@
 # Phase 10 Detailed Design: MCP Client and Governed External Tools
 
-- Status: Proposed implementation contract; implementation has not started
+- Status: Proposed implementation contract; T8 application/CLI is implemented within the frozen
+  scope, while T9-T11 evaluation, baseline, and final audit remain pending
 - Date: 2026-08-18
 - Roadmap status: Phase 10 `In Progress`
 - Scope: Phase 10 bounded v1 only

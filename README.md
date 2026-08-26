@@ -5,9 +5,10 @@ from foundational components. Its purpose is to understand the design of product
 systems instead of treating frameworks as black boxes.
 
 **Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, and Phase 9 is complete
-within its bounded v1 coding-harness scope. The implementation provides a representative
-credential-free coding baseline above the complete bounded coding path. Host/process isolation,
-live-model quality, and other deferred production capabilities remain outside this phase.
+within its bounded v1 coding-harness scope. Phase 10 is in progress; T8 now provides one bounded,
+modern-only MCP stdio run path and foreground CLI, but not Phase 10 evaluation, release,
+production, or host/process isolation readiness. The implementation provides a representative
+credential-free coding baseline above the complete bounded coding path.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -45,6 +46,12 @@ workspace actions, bounded diffs, trusted validators, and deterministic regressi
   preparation, one governed `AgentRuntime` loop, final diff observation, and trusted validators.
 - A foreground `dqagent-code` CLI with explicit workspace/message/targets/skills, exact approval
   summaries, bounded diff and validator output, evidence-derived verdicts, and blind-spot display.
+- A one-run `MCPAgentApplication` with fresh stdio lifecycle, catalog-before-model admission,
+  governed MCP calls, bounded action records, failure evidence, cleanup evidence, and no
+  conversation history across runs.
+- A foreground `dqagent-mcp --config PATH --message TEXT` CLI with provider overrides, exact
+  foreground approval, fail-closed non-interactive behavior, bounded summaries, and safe nonzero
+  exits for incomplete evidence, cleanup, or unknown effects.
 - A versioned disposable coding-evaluation substrate with fixture digests, fresh temporary
   repositories, production-path execution, direct predicates, bounded reports, cleanup status, and a
   committed 10-case credential-free representative baseline.
@@ -116,7 +123,9 @@ PII defense is intentionally finite and does not establish complete PII classifi
 sensitive memory storage, forensic erase, a persistent memory vector index, unconfirmed automatic
 writes, distributed tenancy or leases, background consolidation, streaming, hard execution
 isolation, approval policy, durable telemetry delivery, LLM-as-judge, repeated live-model sampling,
-and other capabilities not supported by the current evidence remain deferred. Evaluation, security,
+and other capabilities not supported by the current evidence remain deferred. Phase 10 MCP
+evaluation, multiple servers, sessions, RAG, memory, workflow, coding composition, HTTP/OAuth,
+persistent/background processes, and live-model quality remain deferred. Evaluation, security,
 durability, and observability remain continuous constraints for later phases.
 
 ## Installation
@@ -395,6 +404,11 @@ src/dqagent/coding.py Production coding application and bounded run evidence
 src/dqagent/coding_cli.py Foreground `dqagent-code` composition and output boundary
 src/dqagent/coding_evaluation.py Versioned disposable coding cases and production-path reports
 src/dqagent/coding_evaluation_cli.py `dqagent-coding-eval` command-line entry point
+src/dqagent/mcp.py Bounded MCP config, catalog, client, and protocol-neutral values
+src/dqagent/mcp_transport.py Official SDK v2 stdio lifecycle and result projection
+src/dqagent/mcp_tools.py Governed MCP adapters and content-free action records
+src/dqagent/mcp_application.py One-run MCP application and failure evidence
+src/dqagent/mcp_cli.py Foreground `dqagent-mcp` composition and safe output boundary
 src/dqagent/session.py Durable transcript model and session stores
 src/dqagent/context_evaluation.py Deterministic context regression runner
 src/dqagent/retrieval.py Ingestion, embedding, local index, retrieval, and provenance

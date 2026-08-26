@@ -94,6 +94,20 @@ from dqagent.context import (
 from dqagent.events import RunEvent, RunEventType, RunState
 from dqagent.execution import RunContext
 from dqagent.lifecycle import CoordinatedRun, RunCoordinator, RunRecord, RunScope
+from dqagent.mcp import (
+    MCPLimits,
+    MCPServerConfig,
+    MCPToolEffect,
+    MCPToolGrant,
+    MCPToolPolicy,
+)
+from dqagent.mcp_application import (
+    MCPAgentApplication,
+    MCPFailureEvidence,
+    MCPRunRequest,
+    MCPRunResult,
+    create_mcp_agent_application,
+)
 from dqagent.memory_consolidation import (
     ConsolidationAction,
     ConsolidationReason,
@@ -551,6 +565,16 @@ __all__ = [
     "MemoryService",
     "MemoryShowResult",
     "MemoryWriteOutcome",
+    "MCPLimits",
+    "MCPServerConfig",
+    "MCPToolEffect",
+    "MCPToolGrant",
+    "MCPToolPolicy",
+    "MCPAgentApplication",
+    "MCPFailureEvidence",
+    "MCPRunRequest",
+    "MCPRunResult",
+    "create_mcp_agent_application",
     "normalize_isolation_capabilities",
     "PolicyDecision",
     "PolicyOutcome",
