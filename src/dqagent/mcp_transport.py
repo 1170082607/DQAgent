@@ -902,6 +902,8 @@ class StdioMCPClient:
         first_child_deadline = (
             close_started + self._limits.max_direct_child_cleanup_seconds / 2
         )
+        reap_reserve_seconds = self._limits.max_direct_child_cleanup_seconds / 4
+        force_kill_deadline = child_cleanup_deadline - reap_reserve_seconds
         if not await self._wait_process_exit(process, first_child_deadline):
             try:
                 process.terminate()
@@ -911,7 +913,7 @@ class StdioMCPClient:
                 reason_codes.append("terminate_failed")
             else:
                 termination_attempted = True
-            if not await self._wait_process_exit(process, child_cleanup_deadline):
+            if not await self._wait_process_exit(process, force_kill_deadline):
                 force_kill_attempted = False
                 kill = getattr(process, "kill", None)
                 if callable(kill):
@@ -922,8 +924,6 @@ class StdioMCPClient:
                         reason_codes.append("force_kill_failed")
                 else:
                     reason_codes.append("force_kill_unavailable")
-                if not await self._wait_process_exit(process, child_cleanup_deadline):
-                    reason_codes.append("direct_child_exit_timeout")
             else:
                 force_kill_attempted = False
         else:
@@ -932,6 +932,7 @@ class StdioMCPClient:
 
         reaped = await self._reap_process(process, child_cleanup_deadline)
         if not reaped:
+            reason_codes.append("direct_child_exit_timeout")
             reason_codes.append("direct_child_reap_failed")
 
         for task in (self._stdout_task, self._stdin_task, self._stderr_task):

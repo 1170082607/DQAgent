@@ -582,14 +582,16 @@ def test_direct_child_cleanup_uses_its_configured_deadline(monkeypatch) -> None:
 
     closed = asyncio.run(client._close_transport())
 
+    reap_reserve_seconds = limits.max_direct_child_cleanup_seconds / 4
     assert process.terminated is True
     assert process.killed is True
-    assert len(wait_deadlines) == 3
-    assert wait_deadlines[1] - wait_deadlines[0] == pytest.approx(
+    assert len(wait_deadlines) == 2
+    assert reap_deadlines[0] - wait_deadlines[0] == pytest.approx(
         limits.max_direct_child_cleanup_seconds / 2
     )
-    assert wait_deadlines[2] == wait_deadlines[1]
-    assert reap_deadlines == [wait_deadlines[1]]
+    assert wait_deadlines[1] == pytest.approx(
+        reap_deadlines[0] - reap_reserve_seconds
+    )
     assert closed.direct_child_reaped is True
 
 
