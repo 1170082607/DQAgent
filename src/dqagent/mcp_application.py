@@ -505,6 +505,9 @@ class MCPAgentApplication:
                 coordinated = self._run_coordinator.execute(
                     lambda scope: self._execute(request, state, scope),
                     context=run_context,
+                    start_event_metadata={
+                        "mcp_server_id": self._config.server_id,
+                    },
                     completion_attributes=lambda value: {
                         "action_record_count": len(value.action_records),
                         "catalog_admitted_count": value.catalog.admitted_count,

@@ -399,6 +399,6 @@ class AgentRuntime:
         try:
             arguments = json.loads(call.arguments)
             canonical_arguments = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (json.JSONDecodeError, RecursionError, TypeError, ValueError):
             canonical_arguments = call.arguments
         return call.name, canonical_arguments

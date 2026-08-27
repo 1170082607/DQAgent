@@ -1,8 +1,8 @@
 # Phase 10 MCP Client Comparison
 
-This note records the source comparison used for the Phase 10 T10 baseline. It separates reusable
-protocol and host-boundary principles from SDK or framework mechanics. It is not a conformance,
-security, or production-readiness certification.
+This note records the source comparison used for the Phase 10 T10 baseline and T11 closure. It
+separates reusable protocol and host-boundary principles from SDK or framework mechanics. It is not
+a conformance, security, or production-readiness certification.
 
 ## Pinned Sources
 
@@ -88,3 +88,7 @@ should use the same restrictions.
 - Focused source and transport regressions:
   `tests/test_mcp.py`, `tests/test_mcp_tools.py`, `tests/test_mcp_transport.py`,
   and `tests/test_mcp_evaluation_t10.py`.
+- T11 closure chain:
+  `.local/reviews/phase10/T11/2026-08-27-t11-final-audit-01-disposition.md`,
+  `.local/reviews/phase10/T11/2026-08-27-t11-final-audit-01-fixed.md`, and
+  `.local/reviews/phase10/T11/2026-08-27-t11-final-audit-02-closure.md`.

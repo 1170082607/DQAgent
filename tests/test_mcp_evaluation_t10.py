@@ -124,8 +124,42 @@ def test_t10_stdio_fixture_rejects_untrusted_command_before_process_start(
 
     with pytest.raises(mcp_evaluation.MCPEvaluationDefinitionError):
         MCPEvaluationRunner().run(load_mcp_evaluation_suite(suite_path))
-
     assert not marker.exists()
+
+
+def test_t11_suite_loader_reads_only_one_byte_past_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del monkeypatch
+    requested: list[int] = []
+    read_bytes_called = False
+
+    class TrackingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback) -> None:
+            del exc_type, exc_value, traceback
+
+        def read(self, size: int) -> bytes:
+            requested.append(size)
+            return b"x" * (mcp_evaluation._MAX_SUITE_BYTES + 1)
+
+    class FakePath:
+        def read_bytes(self) -> bytes:
+            nonlocal read_bytes_called
+            read_bytes_called = True
+            return b"x" * (mcp_evaluation._MAX_SUITE_BYTES + 1)
+
+        def open(self, mode: str) -> TrackingReader:
+            assert mode == "rb"
+            return TrackingReader()
+
+    with pytest.raises(mcp_evaluation.MCPEvaluationDefinitionError, match="byte bound"):
+        load_mcp_evaluation_suite(FakePath())  # type: ignore[arg-type]
+
+    assert read_bytes_called is False
+    assert requested == [mcp_evaluation._MAX_SUITE_BYTES + 1]
 
 
 def test_t10_stdio_fixture_rejects_case_environment_names_before_transport(

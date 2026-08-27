@@ -182,6 +182,7 @@ class RunCoordinator:
         operation: Callable[[RunScope], T],
         *,
         context: RunContext | None = None,
+        start_event_metadata: Mapping[str, object] | None = None,
         completion_attributes: Callable[[T], Mapping[str, object] | None] | None = None,
         error_attributes: Callable[[DQAgentError], Mapping[str, object]] | None = None,
     ) -> CoordinatedRun[T]:
@@ -200,7 +201,11 @@ class RunCoordinator:
                 "deadline": (
                     run_context.deadline.isoformat() if run_context.deadline else None
                 ),
-                "metadata": dict(run_context.metadata),
+                "metadata": dict(
+                    run_context.metadata
+                    if start_event_metadata is None
+                    else start_event_metadata
+                ),
             },
         )
 

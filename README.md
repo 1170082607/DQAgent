@@ -4,12 +4,12 @@ DQAgent is an engineering-first learning project for building AI Agent capabilit
 from foundational components. Its purpose is to understand the design of production-oriented agent
 systems instead of treating frameworks as black boxes.
 
-**Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, and Phase 9 is complete
-within its bounded v1 coding-harness scope. Phase 10 is in progress; T8 now provides one bounded,
-modern-only MCP stdio run path and foreground CLI. T10 now provides a 10-case credential-free
-representative MCP baseline and CI wiring, but not Phase 10 closure, release, production, live-model,
-or host/process isolation readiness. The implementation provides representative coding and MCP
-baselines above their complete bounded paths.
+**Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, Phase 9 is complete
+within its bounded v1 coding-harness scope, and Phase 10 is complete within its bounded v1 MCP
+scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
+deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
+version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
+host/process isolation readiness.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -507,6 +507,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Architecture](docs/architecture.md)
 - [Architecture Decision Records](docs/adr/README.md)
 - [Learning Notes](docs/learning/README.md)
+- [Phase 10 Closure Record](docs/learning/phase-10-closure.md)
 - [Behavioral Evaluations](evaluations/README.md)
 
 ## License

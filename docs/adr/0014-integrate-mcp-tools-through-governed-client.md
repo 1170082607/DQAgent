@@ -1,7 +1,8 @@
 # ADR-0014: Integrate MCP Tools Through a Governed Client Boundary
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-08-18
+- Accepted: 2026-08-27
 - Extends: [ADR-0002](0002-explicit-tool-boundary-and-bounded-loop.md),
   [ADR-0003](0003-observable-runtime-and-cooperative-cancellation.md), and
   [ADR-0011](0011-govern-tool-actions-before-side-effects.md)
@@ -45,10 +46,10 @@ an application architecture.
 
 ## Decision
 
-DQAgent will add an application-owned MCP client boundary that discovers a bounded, immutable tool
+DQAgent adds an application-owned MCP client boundary that discovers a bounded, immutable tool
 catalog during application composition and adapts allowed remote tools into the existing
-`ToolRegistry`. Model-selected invocations will pass through the same semantic governance order as
-local effectful actions before the MCP client sends a request.
+`ToolRegistry`. Model-selected invocations pass through the same semantic governance order as local
+effectful actions before the MCP client sends a request.
 
 The first implementation supports only:
 
@@ -65,15 +66,15 @@ media, and MCP server implementation remain outside this initial contract.
 
 ## Implementation Evidence
 
-This implementation snapshot was recorded on 2026-08-26. It supports the proposed decision within
-the bounded v1 contract:
+The implementation evidence was completed on 2026-08-27. It supports and accepts this decision
+within the bounded v1 contract:
 
 - `pyproject.toml` pins `mcp==2.0.0` and `mcp-types==2.0.0`; the official SDK v2 adapter remains
   isolated in `src/dqagent/mcp_transport.py`.
 - T8 provides the one-run `MCPAgentApplication` and `dqagent-mcp` foreground path with fresh
   stdio lifecycle, catalog-before-model admission, governed calls, exact approval, bounded
   content-free evidence, and cleanup-aware exit behavior.
-- T9 provides the production-path deterministic evaluator and three-case smoke suite. T10 adds
+- T9 provides the production-path deterministic evaluator and three-case smoke suite. T10 added
   `evaluations/cases/phase-10-mcp-baseline-v1.json`, a 10-case representative suite, and the
   accepted credential-free baseline
   `evaluations/baselines/phase-10-mcp-deterministic-v1.json` with 10/10 passed cases and
@@ -86,13 +87,19 @@ the bounded v1 contract:
   fingerprint excludes generated IDs, timestamps, process IDs, output text, and elapsed timing;
   timing is a ceiling only. There is no live MCP evaluation mode.
 - T10 formal-document, compatibility, evaluation-validity, end-to-end security, and transport/
-  process-security evidence is recorded under `.local/reviews/phase10/T10/`. T11 final audit and
-  closure remain pending.
+  process-security evidence is recorded under `.local/reviews/phase10/T10/`.
+- T11 completed the fresh Final Audit, six accepted-finding remediations with red-to-green
+  regressions, current release gates, and fresh closure review. The disposition, Fixed evidence,
+  and closure artifacts are recorded under `.local/reviews/phase10/T11/`.
+- The final current-worktree gates include full pytest `1075 passed, 10 skipped` with `85.17%`
+  coverage, Ruff, strict mypy, compileall, `pip check`, diff check, SDK/raw-bound tests,
+  Phase 3/6/7/8/9/10 deterministic evaluations, credential/artifact scans, and local-link checks.
+  The Phase 10 representative fingerprint remains
+  `313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6`.
 
-This evidence does not change the lifecycle state. The ADR remains **Proposed** until the T11
-acceptance conditions and final audit are complete. It also does not claim HTTP/OAuth, legacy
-compatibility, multiple-server composition, resource/prompt/callback support, live-model quality,
-external-state correctness, or host/process/descendant isolation.
+The ADR is **Accepted** for the bounded Phase 10 v1 contract. This acceptance does not claim
+HTTP/OAuth, legacy compatibility, multiple-server composition, resource/prompt/callback support,
+live-model quality, external-state correctness, or host/process/descendant isolation.
 
 ### Dependency direction
 
@@ -124,7 +131,7 @@ continues to receive provider-neutral `ToolDefinition`, `ToolCall`, and `ToolRes
 Official SDK types remain inside the MCP adapter package and cannot appear in application ports,
 runtime models, policy contracts, events, or evaluation case schemas.
 
-The official `mcp` Python SDK v2 will be added as a bounded dependency during implementation.
+The official `mcp` Python SDK v2 is a bounded pinned dependency isolated in the transport adapter.
 DQAgent owns protocol revision acceptance, catalog limits, naming, authority, retries, result
 projection, and failure mapping even when the SDK owns wire framing and transport mechanics.
 SDK adoption is contingent on enforceable inbound and outbound raw-message limits. If the SDK does
@@ -366,8 +373,8 @@ stable server IDs or digests, local tool names, protocol revision, catalog gener
 counts, durations, outcomes, truncation flags, and reason codes. They exclude commands, host paths,
 environment values, credentials, raw schemas, arguments, descriptions, stderr, and tool results.
 
-Deterministic evaluation remains above production execution under ADR-0004. Phase 10 will add a
-versioned fixture suite that uses the production MCP client ports, catalog adapter, `ToolRegistry`,
+Deterministic evaluation remains above production execution under ADR-0004. Phase 10 uses a
+versioned fixture suite through the production MCP client ports, catalog adapter, `ToolRegistry`,
 governed orchestration, events, and result projection. Most cases use a scripted transport; a
 controlled stdio fixture validates real framing, process lifecycle, cancellation, and cleanup.
 
@@ -411,7 +418,8 @@ Representative coverage includes:
 
 ## Acceptance Conditions
 
-This ADR may move from Proposed to Accepted only when:
+This ADR is Accepted for the bounded Phase 10 v1 contract because the following conditions are
+satisfied:
 
 - the official SDK is isolated behind provider-neutral MCP ports;
 - one controlled stdio server can be discovered, namespaced, admitted, invoked, cancelled, and
@@ -425,6 +433,25 @@ This ADR may move from Proposed to Accepted only when:
   scans, and documentation consistency gates pass;
 - README, architecture, roadmap, evaluation documentation, and a source-reading comparison describe
   the implemented boundary and residual risks without claiming HTTP, legacy, or isolation support.
+
+## Acceptance Evidence
+
+The T11 fresh closure review
+(`.local/reviews/phase10/T11/2026-08-27-t11-final-audit-02-closure.md`) confirms that every
+Final Audit finding has a matching disposition, owner-local fix, persisted red-to-green regression,
+and current green gates:
+
+- `P10-T11-F001`: governed parser resource failures stay in the bounded invalid-argument path.
+- `P10-T11-F002`: evaluation suite intake reads only the configured bound plus one byte.
+- `P10-T11-F003`: stdin close timeout/OS failure is non-clean, evidenced, and returns a failed CLI
+  result.
+- `P10-T11-F004`: caller-supplied context metadata is not projected into MCP start events.
+- `P10-T11-F005`: untrusted catalog server metadata is excluded from public repr output.
+- `P10-T11-F006`: catalog evidence is created through the catalog-bound factory and contains the
+  complete ordered schema-digest projection.
+
+No Critical or High finding remains unresolved. The package release state for this accepted
+bounded decision is `0.10.0`; the release state does not extend the deferred capability boundary.
 
 ## Alternatives Considered
 

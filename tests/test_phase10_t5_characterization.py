@@ -222,6 +222,36 @@ def test_success_path_freezes_digest_event_attributes_and_record(tmp_path: Path)
     assert collector.records == (result.action_record,)
 
 
+def test_t11_parser_resource_failure_stays_in_phase9_model_visible_path(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path)
+    executions: list[str] = []
+    action = _action(workspace)
+    tool = ActionTool(
+        ToolDefinition(
+            "workspace_read",
+            "Execute one governed action.",
+            {"type": "object", "additionalProperties": False},
+        ),
+        lambda arguments, execution_context: action,
+        lambda prepared, execution_context: executions.append("executed") or "unexpected",
+        guard_context=GuardContext(workspace),
+    )
+    context = RunContext(run_id="t11-parser-resource")
+    arguments = '{"value":' + ("9" * 5_000) + "}"
+
+    result = ToolRegistry((tool,)).execute_detailed(
+        ToolCall("t11-parser-resource", "workspace_read", arguments),
+        context,
+        execution_context=ToolExecutionContext(context),
+    )
+
+    assert result.result.error_code is ToolErrorCode.INVALID_ARGUMENTS
+    assert result.result.outcome is ToolOutcome.ERROR
+    assert executions == []
+
+
 def test_full_governed_pipeline_freezes_boundary_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

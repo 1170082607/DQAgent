@@ -1,10 +1,10 @@
 # Phase 10 Detailed Design: MCP Client and Governed External Tools
 
-- Status: Proposed implementation contract; T8 application/CLI, T9 evaluation substrate, and T10
-  representative baseline/documentation are implemented within the frozen scope, while T11 final
-  audit and closure remain pending
+- Status: Accepted implementation contract; T8 application/CLI, T9 evaluation substrate, T10
+  representative baseline/documentation, and T11 final audit/closure are complete within the
+  frozen scope
 - Date: 2026-08-18
-- Roadmap status: Phase 10 `In Progress`
+- Roadmap status: Phase 10 `Complete`
 - Scope: Phase 10 bounded v1 only
 - Protocol profile: MCP `2026-07-28`, one stdio server, tools only
 
@@ -1214,7 +1214,7 @@ It is test infrastructure only and does not become a supported DQAgent MCP serve
 
 ### 14.2 Versioned suites
 
-T9 first adds:
+T9 added:
 
 - `evaluations/cases/phase-10-mcp-smoke-v1.json`;
 - a three-case substrate suite;
@@ -1226,7 +1226,7 @@ The smoke cases prove:
 2. one unallowlisted or colliding tool never reaches the model;
 3. one possible-send transport failure records unknown effect and terminal cleanup.
 
-T10 adds `evaluations/cases/phase-10-mcp-baseline-v1.json` with 10 representative cases and the
+T10 added `evaluations/cases/phase-10-mcp-baseline-v1.json` with 10 representative cases and the
 accepted credential-free baseline
 `evaluations/baselines/phase-10-mcp-deterministic-v1.json`. Most cases use the protocol-neutral
 scripted client. The last case uses the controlled stdio fixture through a bounded evaluator
@@ -1385,7 +1385,10 @@ implemented. No live mode was added.
 
 Run focused/full/static/evaluation gates, credential/artifact scans, a fresh security/integration/
 compatibility/evaluation-validity review, accepted finding remediation with red-to-green
-regressions, and final closure. Only then mark ADR-0014 Accepted and Phase 10 Complete.
+regressions, and final closure. The completed evidence is recorded in
+`.local/reviews/phase10/T11/2026-08-27-t11-final-audit-02-closure.md`; the six Final Audit
+findings were remediated and closed within the frozen scope. ADR-0014 is Accepted and Phase 10 is
+Complete.
 
 ## 17. Acceptance Criteria
 

@@ -1427,6 +1427,9 @@ def _bounded_name_set(
     return tuple(normalized)
 
 
+_CATALOG_EVIDENCE_FACTORY_TOKEN = object()
+
+
 def validate_mcp_name_collisions(
     *,
     local_names: Iterable[str] = (),
@@ -1486,7 +1489,7 @@ class MCPToolCatalog:
     protocol_revision: str
     descriptors: tuple[MCPToolDescriptor, ...]
     omitted_remote_names: tuple[str, ...] = ()
-    server_info: Mapping[str, str] = field(default_factory=dict)
+    server_info: Mapping[str, str] = field(default_factory=dict, repr=False)
     generation_digest: str = ""
     limits: InitVar[MCPLimits | None] = None
     local_tool_names: InitVar[Iterable[str] | None] = None
@@ -1700,8 +1703,11 @@ class MCPToolCatalogEvidence:
     truncated: bool = False
     failed: bool = False
     limits: InitVar[MCPLimits | None] = None
+    _factory_token: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self, limits: MCPLimits | None) -> None:
+        if self._factory_token is not _CATALOG_EVIDENCE_FACTORY_TOKEN:
+            raise _error("MCP catalog evidence must be created by from_catalog")
         selected_limits = DEFAULT_MCP_LIMITS if limits is None else limits
         if not isinstance(selected_limits, MCPLimits):
             raise _error("MCP limits must be MCPLimits")
@@ -1785,6 +1791,7 @@ class MCPToolCatalogEvidence:
             truncated=truncated,
             failed=failed,
             limits=catalog._limits,
+            _factory_token=_CATALOG_EVIDENCE_FACTORY_TOKEN,
         )
 
 

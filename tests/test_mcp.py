@@ -609,6 +609,19 @@ def test_catalog_server_info_is_an_explicit_content_free_allowlist() -> None:
     assert "credential-value" not in repr(catalog)
 
 
+def test_t11_catalog_repr_excludes_untrusted_server_info_values() -> None:
+    sentinel = "T11_SECRET_SENTINEL"
+    catalog = MCPToolCatalog.from_descriptors(
+        server_id="demo",
+        protocol_revision="2026-07-28",
+        descriptors=(_descriptor(),),
+        server_info={"name": sentinel, "version": "1.0"},
+    )
+
+    assert dict(catalog.server_info)["name"] == sentinel
+    assert sentinel not in repr(catalog)
+
+
 def test_catalog_evidence_counts_are_bounded() -> None:
     local_names = tuple(f"mcp_demo_tool_{index}" for index in range(129))
     with pytest.raises(MCPConfigurationError):
@@ -684,6 +697,42 @@ def test_catalog_evidence_rejects_mismatched_override_and_uses_catalog_limits() 
             catalog,
             page_count=2,
         )
+
+
+def test_t11_catalog_evidence_is_factory_bound_for_output_schema() -> None:
+    descriptor = build_mcp_tool_descriptor(
+        server_id="demo",
+        protocol_revision="2026-07-28",
+        grant=MCPToolGrant(
+            "lookup",
+            MCPToolEffect.EXTERNAL_READ,
+            MCPToolPolicy.REQUIRE_APPROVAL,
+        ),
+        input_schema=_schema(),
+        output_schema={"type": "object", "properties": {"answer": {"type": "string"}}},
+        description="Look up a value.",
+    )
+
+    with pytest.raises(MCPConfigurationError, match="from_catalog"):
+        MCPToolCatalogEvidence(
+            generation_digest=canonical_sha256({"generation": "t11"}),
+            admitted_count=1,
+            omitted_count=0,
+            local_names=(descriptor.local_name,),
+            schema_digests=(descriptor.input_schema_digest,),
+            page_count=1,
+        )
+
+    catalog = MCPToolCatalog.from_descriptors(
+        server_id="demo",
+        protocol_revision="2026-07-28",
+        descriptors=(descriptor,),
+    )
+    evidence = MCPToolCatalogEvidence.from_catalog(catalog, page_count=1)
+    assert evidence.schema_digests == (
+        descriptor.input_schema_digest,
+        descriptor.output_schema_digest,
+    )
 
 
 def test_t4_composition_freezes_nested_tool_definition_schema() -> None:

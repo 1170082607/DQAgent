@@ -883,11 +883,15 @@ class StdioMCPClient:
         if process.stdin is not None:
             try:
                 process.stdin.close()
-                await self._bounded_wait_closed(
+                stdin_closed = await self._bounded_wait_closed(
                     process.stdin,
                     self._limits.max_process_close_seconds,
                 )
+                if not stdin_closed:
+                    streams_closed = False
+                    reason_codes.append("stdin_close_failed")
             except BaseException:
+                streams_closed = False
                 reason_codes.append("stdin_close_failed")
 
         close_started = time.monotonic()
@@ -1470,11 +1474,15 @@ class StdioMCPClient:
         self,
         stream: asyncio.StreamWriter,
         timeout_seconds: float,
-    ) -> None:
+    ) -> bool:
         wait_closed = getattr(stream, "wait_closed", None)
-        if callable(wait_closed):
-            with suppress(TimeoutError, OSError):
-                await asyncio.wait_for(wait_closed(), timeout_seconds)
+        if not callable(wait_closed):
+            return True
+        try:
+            await asyncio.wait_for(wait_closed(), timeout_seconds)
+        except (TimeoutError, OSError):
+            return False
+        return True
 
     async def _wait_process_exit(
         self,

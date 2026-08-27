@@ -239,3 +239,13 @@ The deterministic fingerprint excludes generated run IDs, timestamps, process ID
 check detail strings, and elapsed timing. Timing is observed against a case ceiling only. Phase 10
 v1 has no live evaluation mode: the suite measures the local harness and controlled transport
 contracts, not live-model quality, arbitrary server safety, or external-state correctness.
+
+The T11 final audit and fresh closure review completed on 2026-08-27. The final current-worktree
+gates included full pytest `1075 passed, 10 skipped` with `85.17%` coverage, Ruff, strict mypy,
+compileall, `pip check`, diff check, pinned SDK/raw-bound tests, real stdio lifecycle/cancel/
+cleanup tests, and all Phase 3/6/7/8/9/10 deterministic suites. The Phase 10 fingerprint remained
+`313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6`, equal to the committed
+baseline. Closure evidence is recorded in
+`.local/reviews/phase10/T11/2026-08-27-t11-final-audit-02-closure.md`. This is bounded regression
+evidence, not production isolation, live-model quality, arbitrary-server safety, or external-state
+correctness evidence.

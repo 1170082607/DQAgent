@@ -39,7 +39,14 @@ from dqagent.mcp_application import (
     MCPRunRequest,
     create_mcp_agent_application,
 )
-from dqagent.models import Completion, ConversationItem, ToolCall, ToolDefinition
+from dqagent.models import (
+    Completion,
+    ConversationItem,
+    ToolCall,
+    ToolDefinition,
+    ToolErrorCode,
+    ToolResult,
+)
 from dqagent.runtime import AgentRunResult
 from dqagent.tool_governance import ApprovalOutcome, EffectState, ScriptedApprovalProvider
 
@@ -177,6 +184,49 @@ def test_catalog_and_lifecycle_complete_before_model_and_close_after_model() -> 
     assert event_types.index(RunEventType.MODEL_REQUEST_COMPLETED) < event_types.index(
         RunEventType.MCP_SERVER_CLOSED
     )
+    assert result.clean_success is True
+
+
+def test_t11_supplied_context_metadata_is_not_projected_to_mcp_events() -> None:
+    sentinel = "T11_SECRET_SENTINEL"
+    context = RunContext(
+        run_id="t11-mcp-metadata",
+        metadata={"secret": sentinel, "nested": {"value": sentinel}},
+    )
+
+    result = _app(StubLLM([Completion("done")]), [_client()]).run(
+        MCPRunRequest("inspect"),
+        context=context,
+    )
+
+    started = result.events[0]
+    assert started.type is RunEventType.RUN_STARTED
+    assert started.attributes["metadata"] == {"mcp_server_id": "demo"}
+    assert sentinel not in repr(result.events)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        '{"nested":' + ("[" * 2_000) + "0" + ("]" * 2_000) + "}",
+        '{"value":' + ("9" * 5_000) + "}",
+    ),
+    ids=("nested-json", "oversized-integer"),
+)
+def test_t11_mcp_parser_resource_failures_are_model_visible(arguments: str) -> None:
+    call = ToolCall("t11-parser-resource", "mcp_demo_lookup", arguments)
+    client = _client()
+
+    result = _app(
+        StubLLM([Completion(tool_calls=(call,)), Completion("recovered")]),
+        [client],
+    ).run(MCPRunRequest("inspect"))
+
+    tool_results = [
+        item for item in result.agent.conversation if isinstance(item, ToolResult)
+    ]
+    assert tool_results[0].error_code is ToolErrorCode.INVALID_ARGUMENTS
+    assert client.call_count == 0
     assert result.clean_success is True
 
 
@@ -717,6 +767,51 @@ def test_cleanup_incomplete_is_returned_as_non_clean_success() -> None:
     assert result.evidence_complete is False
     assert result.clean_success is False
     assert "cleanup_incomplete" in result.observation_limitations
+
+
+def test_t11_cli_returns_nonzero_for_incomplete_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cleanup = MCPClientCloseResult(
+        startup_occurred=True,
+        protocol_streams_closed=False,
+        direct_child_reaped=True,
+        reason_codes=("stdin_close_failed",),
+    )
+    result = _app(
+        StubLLM([Completion("done")]),
+        [_client(close_result=cleanup)],
+    ).run(MCPRunRequest("inspect"))
+
+    class FakeApplication:
+        def run(self, request: MCPRunRequest) -> object:
+            assert request.user_message == "inspect"
+            return result
+
+    monkeypatch.setattr(mcp_cli, "load_mcp_server_config", lambda path: _config())
+    monkeypatch.setattr(mcp_cli, "create_llm_client", lambda settings: object())
+    monkeypatch.setattr(
+        mcp_cli,
+        "create_mcp_agent_application",
+        lambda *args, **kwargs: FakeApplication(),
+    )
+    monkeypatch.setenv("DQAGENT_PROVIDER", "llama_cpp")
+    monkeypatch.setenv("DQAGENT_MODEL", "t11-test-model")
+
+    code = mcp_cli.main(
+        [
+            "--config",
+            "ignored.json",
+            "--message",
+            "inspect",
+            "--non-interactive",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "cleanup_complete: False" in captured.out
 
 
 def test_mcp_composition_does_not_import_cross_phase_application_features() -> None:

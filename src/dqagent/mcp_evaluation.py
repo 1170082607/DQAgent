@@ -2179,7 +2179,8 @@ def load_mcp_evaluation_suite(path: Path) -> MCPEvaluationSuite:
     """Load one strict, versioned deterministic MCP evaluation suite."""
 
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as stream:
+            raw_bytes = stream.read(_MAX_SUITE_BYTES + 1)
     except OSError as error:
         raise MCPEvaluationDefinitionError(
             f"cannot load MCP evaluation suite: {type(error).__name__}"

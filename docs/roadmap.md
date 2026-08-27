@@ -261,21 +261,22 @@ multiple agents are added only after evaluation shows where the simpler design f
 
 ### Phase 10: MCP and External Integration
 
-**Status:** In Progress
+**Status:** Complete
 
 **Outcome:** Discover and invoke external capabilities through a governed protocol boundary.
 
-The initial client, transport, trust, governance, and compatibility contract is proposed in
-[ADR-0014](adr/0014-integrate-mcp-tools-through-governed-client.md). Implementation evidence is
-required before that decision becomes Accepted.
+The client, transport, trust, governance, and compatibility contract is accepted in
+[ADR-0014](adr/0014-integrate-mcp-tools-through-governed-client.md), within the bounded v1 scope.
 The bounded v1 task and acceptance contract is in the
 [Phase 10 Detailed Design](phase-10-detailed-design.md).
 
 The bounded T8 implementation now provides the first user-facing one-run MCP path and
 `dqagent-mcp` foreground CLI. T9 provides the production-path deterministic evaluator and smoke
 suite. T10 now provides the 10-case representative baseline, credential-free CI/local wiring,
-formal-document reconciliation, and pinned source comparison. Phase 10 remains `In Progress` until
-the T11 final audit and closure checkpoint is complete.
+formal-document reconciliation, and pinned source comparison. T11 completed the final audit,
+accepted-finding remediation, fresh closure review, release gates, and release-state updates.
+Phase 10 is complete within the bounded v1 contract; durable closure evidence is in
+[the Phase 10 Closure Record](learning/phase-10-closure.md).
 
 - Implement an MCP client for tool discovery and invocation before building a server.
 - Translate schemas into the existing tool boundary with stable namespacing and collision behavior.

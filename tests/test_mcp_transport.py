@@ -593,6 +593,45 @@ def test_direct_child_cleanup_uses_its_configured_deadline(monkeypatch) -> None:
     assert closed.direct_child_reaped is True
 
 
+@pytest.mark.parametrize("failure", (TimeoutError(), OSError("stdin close failed")))
+def test_stdin_wait_closed_failure_is_cleanup_failure(
+    failure: BaseException,
+    monkeypatch,
+) -> None:
+    context = RunContext(run_id="t11-stdin-close-failure")
+    emitter = RunEventEmitter(context, ())
+    client = StdioMCPClient(_config("success"), event_emitter=emitter)
+
+    class FailingStdin:
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            raise failure
+
+    class FakeProcess:
+        stdin = FailingStdin()
+        returncode = 0
+
+    client._process = FakeProcess()  # type: ignore[assignment]
+
+    async def fake_reap_process(process, deadline: float) -> bool:
+        del process, deadline
+        return True
+
+    monkeypatch.setattr(client, "_reap_process", fake_reap_process)
+
+    closed = asyncio.run(client._close_transport())
+
+    assert closed.protocol_streams_closed is False
+    assert closed.direct_child_reaped is True
+    assert closed.cleanup_succeeded is False
+    assert "stdin_close_failed" in closed.reason_codes
+    client._emit_closed(closed)
+    assert emitter.events[-1].type is RunEventType.MCP_SERVER_CLOSED
+    assert emitter.events[-1].state is RunState.FAILED
+
+
 def test_tool_page_projection_uses_configured_total_tool_limit() -> None:
     limits = replace(DEFAULT_MCP_LIMITS, max_total_tools=129)
     client = StdioMCPClient(_config("success", limits=limits))

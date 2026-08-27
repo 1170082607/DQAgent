@@ -1644,7 +1644,7 @@ class _GovernedExecutionDriver:
 
             try:
                 arguments = json.loads(raw_bytes)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, RecursionError, ValueError):
                 adapter._emit(context, RunEventType.ACTION_OBSERVED, reason="invalid_json")
                 return adapter._error_execution(
                     call,

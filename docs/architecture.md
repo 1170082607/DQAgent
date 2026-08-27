@@ -3,7 +3,8 @@
 ## Status
 
 This document describes the implemented Phase 8 T5-T13 architecture, the completed Phase 9 T1-T15
-foundations, and the bounded Phase 10 T10 MCP application, evaluation, and documentation path.
+foundations, and the completed bounded Phase 10 T8-T11 MCP application, evaluation, and closure
+path.
 Memory management is available as a
 model-free explicit application service,
 request-time policy-filtered recall, an optional durable session read stage, a bounded context
@@ -13,10 +14,12 @@ exact foreground approval, synchronous hook contracts, a governed execution/runt
 workspace read/search/patch tools, local bounded subprocess contracts, governed command/validator
 composition, the `CodingAgentApplication`/`dqagent-code` foreground path, and a disposable coding
 evaluation substrate, the representative coding baseline, and the bounded Phase 9 closure evidence.
-Phase 10 T8 adds one modern-only, one-server, fresh-stdio MCP run with catalog-before-model
+Phase 10 T8 added one modern-only, one-server, fresh-stdio MCP run with catalog-before-model
 admission, governed remote calls, content-free action/failure evidence, exact foreground approval,
-and cleanup-aware CLI exit semantics. T9 adds the production-path deterministic evaluator and smoke
-suite; T10 adds the 10-case representative baseline, CI command, and documentation reconciliation.
+and cleanup-aware CLI exit semantics. T9 added the production-path deterministic evaluator and smoke
+suite; T10 added the 10-case representative baseline, CI command, and documentation reconciliation.
+T11 closes the final audit findings with bounded parser, evaluator-intake, cleanup, event-metadata,
+catalog-representation, and catalog-evidence regressions, then completes the release-state review.
 The local subprocess isolation ceiling, MCP transport limitations, and live-model quality
 limitations remain explicit.
 The roadmap remains the source of truth for deferred capabilities.
@@ -907,8 +910,9 @@ the runtime's model-attempt budget and defaults to three. All values are validat
   and the committed Phase 3 deterministic case set.
 - Phase 10 MCP tests assert exact modern discovery, pagination/admission atomicity, bounded schema
   and naming, governed approval/effect state, result/omission projection, real stdio cancellation,
-  stderr drainage, direct-child cleanup, case-digest binding, content-free reports, and the
-  committed 10-case representative baseline.
+  stderr drainage, direct-child cleanup, case-digest binding, content-free reports, final-audit
+  parser/evaluator/cleanup/event/catalog regressions, and the committed 10-case representative
+  baseline.
 - Workflow tests assert graph validation, conditional routing, deterministic parallel merge, sibling
   cancellation, checkpoint conflicts, interruption, resume, replay, and idempotency-key stability.
 - Session tests assert item round-trips, atomic JSON persistence, resume, rollback, CAS conflicts, and
@@ -1023,6 +1027,7 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 8 Memory Framework Comparison](learning/phase-8-memory-framework-comparison.md)
 - [Phase 9 Coding Harness Comparison](learning/phase-9-coding-harness-comparison.md)
 - [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
+- [Phase 10 Closure Record](learning/phase-10-closure.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)
 - [ADR-0010: Keep Memory Extraction Before Deterministic Admission](adr/0010-transient-memory-extraction-boundary.md)
 - [ADR-0011: Govern Tool Actions Before Side Effects](adr/0011-govern-tool-actions-before-side-effects.md)

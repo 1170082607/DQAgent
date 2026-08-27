@@ -454,6 +454,34 @@ def test_oversized_arguments_are_rejected_before_json_parse(tmp_path, monkeypatc
     assert called is False
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        '{"nested":' + ("[" * 2_000) + "0" + ("]" * 2_000) + "}",
+        '{"value":' + ("9" * 5_000) + "}",
+    ),
+    ids=("nested-json", "oversized-integer"),
+)
+def test_parser_resource_failures_are_bounded_invalid_argument_results(
+    tmp_path,
+    arguments: str,
+) -> None:
+    workspace = make_workspace(tmp_path)
+    executions: list[str] = []
+    tool = make_tool(
+        workspace,
+        make_action(workspace=workspace),
+        lambda value, context: executions.append("executed") or "unexpected",
+    )
+
+    result = run_direct(tool, arguments=arguments)
+
+    assert result.result.error_code is ToolErrorCode.INVALID_ARGUMENTS
+    assert result.result.outcome is ToolOutcome.ERROR
+    assert "invalid JSON" in result.result.output
+    assert executions == []
+
+
 def test_unencodable_arguments_are_bounded_parse_failures(tmp_path) -> None:
     workspace = make_workspace(tmp_path)
     prepared = False
