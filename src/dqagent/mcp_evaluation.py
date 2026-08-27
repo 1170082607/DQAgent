@@ -157,6 +157,11 @@ _RESULT_OMISSIONS_TRUNCATED = "result_omissions_truncated"
 _MCP_LIMIT_FIELDS = tuple(item.name for item in fields(MCPLimits))
 
 
+def _canonical_stdio_fixture_source(value: bytes) -> bytes:
+    """Keep the fixture digest stable across Git checkout line endings."""
+    return value.replace(b"\r\n", b"\n")
+
+
 class MCPEvaluationDefinitionError(DQAgentError):
     """Raised when an MCP evaluation suite or fixture is malformed."""
 
@@ -234,7 +239,9 @@ def _validated_stdio_fixture_config(
             "MCP stdio fixture environment names are not evaluator-controlled"
         )
     try:
-        source_digest = hashlib.sha256(_STDIO_FIXTURE_PATH.read_bytes()).hexdigest()
+        source_digest = hashlib.sha256(
+            _canonical_stdio_fixture_source(_STDIO_FIXTURE_PATH.read_bytes())
+        ).hexdigest()
     except OSError:
         raise MCPEvaluationDefinitionError(
             "MCP stdio fixture source is unavailable"

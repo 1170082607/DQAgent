@@ -1500,16 +1500,15 @@ class StdioMCPClient:
         process: asyncio.subprocess.Process,
         deadline: float,
     ) -> bool:
-        if process.returncode is not None:
-            try:
-                await asyncio.wait_for(
-                    process.wait(),
-                    max(0.001, deadline - time.monotonic()),
-                )
-                return True
-            except (TimeoutError, OSError):
-                return False
-        return False
+        # The subprocess transport may not publish returncode until wait() runs.
+        try:
+            await asyncio.wait_for(
+                process.wait(),
+                max(0.001, deadline - time.monotonic()),
+            )
+            return True
+        except (TimeoutError, OSError):
+            return False
 
     async def _bounded_gather_tasks(
         self,

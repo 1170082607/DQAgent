@@ -593,6 +593,23 @@ def test_direct_child_cleanup_uses_its_configured_deadline(monkeypatch) -> None:
     assert closed.direct_child_reaped is True
 
 
+def test_reap_process_waits_until_the_transport_reports_exit() -> None:
+    client = StdioMCPClient(_config("success"))
+
+    class FakeProcess:
+        returncode = None
+        waited = False
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    process = FakeProcess()
+
+    assert asyncio.run(client._reap_process(process, 0.0)) is True  # type: ignore[arg-type]
+    assert process.waited is True
+
+
 @pytest.mark.parametrize("failure", (TimeoutError(), OSError("stdin close failed")))
 def test_stdin_wait_closed_failure_is_cleanup_failure(
     failure: BaseException,

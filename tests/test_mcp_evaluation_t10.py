@@ -202,6 +202,29 @@ def test_t10_stdio_fixture_rejects_changed_fixture_source_before_start(
         case.fixture.client.build(case.config.limits, config=case.config)
 
 
+def test_t10_stdio_fixture_digest_is_stable_across_checkout_line_endings(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    case = next(
+        item
+        for item in load_mcp_evaluation_suite(SUITE_PATH).cases
+        if item.case_id == "real-stdio-cancel-stderr-cleanup"
+    )
+    source = mcp_evaluation._STDIO_FIXTURE_PATH.read_bytes()
+    canonical = source.replace(b"\r\n", b"\n")
+    crlf_fixture = tmp_path / "mcp_stdio_fixture.py"
+    crlf_fixture.write_bytes(canonical.replace(b"\n", b"\r\n"))
+    monkeypatch.setattr(
+        mcp_evaluation,
+        "_STDIO_FIXTURE_PATH",
+        crlf_fixture,
+        raising=False,
+    )
+
+    case.fixture.client.build(case.config.limits, config=case.config)
+
+
 @pytest.mark.parametrize(
     "identity",
     ("TOP_SECRET", r"C:\secret\path", "line\nbreak", "python -c marker"),
