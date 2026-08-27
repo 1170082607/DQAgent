@@ -1535,6 +1535,7 @@ class MCPGovernedTool(_TrustedGovernedAdapter):
                 error=error,
                 error_code=error.code,
                 error_output=error.output,
+                observation_failure=error.code is ToolErrorCode.OBSERVATION_FAILURE,
             )
 
     def _execute_mcp_call(

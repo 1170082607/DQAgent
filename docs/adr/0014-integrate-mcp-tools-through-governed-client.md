@@ -63,6 +63,37 @@ Streamable HTTP, OAuth, legacy revision fallback, resources, prompts, subscripti
 server-initiated sampling or elicitation, roots, tasks, multi-round-trip `input_required`, binary
 media, and MCP server implementation remain outside this initial contract.
 
+## Implementation Evidence
+
+This implementation snapshot was recorded on 2026-08-26. It supports the proposed decision within
+the bounded v1 contract:
+
+- `pyproject.toml` pins `mcp==2.0.0` and `mcp-types==2.0.0`; the official SDK v2 adapter remains
+  isolated in `src/dqagent/mcp_transport.py`.
+- T8 provides the one-run `MCPAgentApplication` and `dqagent-mcp` foreground path with fresh
+  stdio lifecycle, catalog-before-model admission, governed calls, exact approval, bounded
+  content-free evidence, and cleanup-aware exit behavior.
+- T9 provides the production-path deterministic evaluator and three-case smoke suite. T10 adds
+  `evaluations/cases/phase-10-mcp-baseline-v1.json`, a 10-case representative suite, and the
+  accepted credential-free baseline
+  `evaluations/baselines/phase-10-mcp-deterministic-v1.json` with 10/10 passed cases and
+  deterministic fingerprint
+  `313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6`.
+- The T10 suite uses scripted protocol fixtures for most cases and a controlled stdio fixture for
+  real cancellation, bounded stderr, and direct-child cleanup evidence. That fixture is test
+  infrastructure, not a supported MCP server product.
+- CI runs `dqagent-mcp-eval --mode deterministic` against the representative suite. The report
+  fingerprint excludes generated IDs, timestamps, process IDs, output text, and elapsed timing;
+  timing is a ceiling only. There is no live MCP evaluation mode.
+- T10 formal-document, compatibility, evaluation-validity, end-to-end security, and transport/
+  process-security evidence is recorded under `.local/reviews/phase10/T10/`. T11 final audit and
+  closure remain pending.
+
+This evidence does not change the lifecycle state. The ADR remains **Proposed** until the T11
+acceptance conditions and final audit are complete. It also does not claim HTTP/OAuth, legacy
+compatibility, multiple-server composition, resource/prompt/callback support, live-model quality,
+external-state correctness, or host/process/descendant isolation.
+
 ### Dependency direction
 
 The intended dependency direction is:
@@ -449,7 +480,7 @@ trust direction and is explicitly later in the roadmap.
 - [MCP 2026-07-28 transports][mcp-transports]
 - [MCP 2026-07-28 tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 - [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
-- [MCP Python SDK versioning](https://py.sdk.modelcontextprotocol.io/versioning/)
+- [Official MCP Python SDK v2 pinned source](https://github.com/modelcontextprotocol/python-sdk/tree/6f69a3758ebf2ee55ce050f58b470ce11af71133)
 
 [mcp-architecture]: https://modelcontextprotocol.io/specification/2026-07-28/architecture
 [mcp-transports]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports

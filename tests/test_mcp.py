@@ -1546,6 +1546,22 @@ def test_t3_call_result_uses_omission_limit_independently_from_diagnostics() -> 
     assert close_result.diagnostics == ("diagnostic_a", "diagnostic_b")
 
 
+def test_t10_scripted_client_preserves_output_schema_status() -> None:
+    expected = MCPCallResult(
+        structured_content={"ok": "wrong"},
+        output_schema_valid=False,
+        completion_identity="schema-invalid",
+    )
+    client = _ready_client(calls=(expected,))
+
+    observed = client.call_tool(
+        _call_request(),
+        RunContext(run_id="mcp-t10-schema-status"),
+    )
+
+    assert observed.output_schema_valid is False
+
+
 def test_t3_fixture_collections_are_bounded_before_materialization() -> None:
     consumed = 0
 

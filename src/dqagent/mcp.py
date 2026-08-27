@@ -2659,6 +2659,7 @@ class ScriptedMCPClient:
                 structured_content=value.structured_content,
                 is_error=value.is_error,
                 omissions=value.omissions,
+                output_schema_valid=value.output_schema_valid,
                 completion_identity=value.completion_identity,
                 limits=selected_limits,
             ),

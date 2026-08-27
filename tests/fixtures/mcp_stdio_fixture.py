@@ -220,7 +220,7 @@ def main() -> int:
                 sys.stdout.buffer.flush()
                 time.sleep(2)
                 continue
-            if scenario == "stderr-pressure":
+            if scenario in {"stderr-pressure", "hang-call-stderr"}:
                 sys.stderr.buffer.write(b"stderr-pressure-" * 4096)
                 sys.stderr.buffer.flush()
             _response(request_id, _discover_result(scenario))
@@ -241,7 +241,10 @@ def main() -> int:
             continue
 
         if method == "tools/call":
-            if scenario in {"hang-call", "ignore-term-call"}:
+            if scenario in {"hang-call", "hang-call-stderr", "ignore-term-call"}:
+                if scenario == "hang-call-stderr":
+                    sys.stderr.buffer.write(b"stderr-pressure-" * 4096)
+                    sys.stderr.buffer.flush()
                 if scenario == "ignore-term-call":
                     signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 while True:

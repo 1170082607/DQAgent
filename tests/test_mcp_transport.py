@@ -294,6 +294,7 @@ def test_structured_result_is_bounded_before_recursive_projection() -> None:
     assert execution.result.error_code is ToolErrorCode.OBSERVATION_FAILURE
     assert execution.action_record is not None
     assert execution.action_record.effect_state is EffectState.COMPLETE
+    assert execution.action_record.observation_failure is True
     assert (
         execution.action_record.transmission_state
         is MCPTransmissionState.RESPONSE_RECEIVED

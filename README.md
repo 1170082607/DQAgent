@@ -6,9 +6,10 @@ systems instead of treating frameworks as black boxes.
 
 **Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, and Phase 9 is complete
 within its bounded v1 coding-harness scope. Phase 10 is in progress; T8 now provides one bounded,
-modern-only MCP stdio run path and foreground CLI, but not Phase 10 evaluation, release,
-production, or host/process isolation readiness. The implementation provides a representative
-credential-free coding baseline above the complete bounded coding path.
+modern-only MCP stdio run path and foreground CLI. T10 now provides a 10-case credential-free
+representative MCP baseline and CI wiring, but not Phase 10 closure, release, production, live-model,
+or host/process isolation readiness. The implementation provides representative coding and MCP
+baselines above their complete bounded paths.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -52,6 +53,9 @@ workspace actions, bounded diffs, trusted validators, and deterministic regressi
 - A foreground `dqagent-mcp --config PATH --message TEXT` CLI with provider overrides, exact
   foreground approval, fail-closed non-interactive behavior, bounded summaries, and safe nonzero
   exits for incomplete evidence, cleanup, or unknown effects.
+- A 10-case credential-free Phase 10 MCP evaluation suite and committed deterministic baseline,
+  including scripted protocol/governance cases and controlled stdio cancellation, stderr, and
+  direct-child cleanup evidence.
 - A versioned disposable coding-evaluation substrate with fixture digests, fresh temporary
   repositories, production-path execution, direct predicates, bounded reports, cleanup status, and a
   committed 10-case credential-free representative baseline.
@@ -124,7 +128,7 @@ sensitive memory storage, forensic erase, a persistent memory vector index, unco
 writes, distributed tenancy or leases, background consolidation, streaming, hard execution
 isolation, approval policy, durable telemetry delivery, LLM-as-judge, repeated live-model sampling,
 and other capabilities not supported by the current evidence remain deferred. Phase 10 MCP
-evaluation, multiple servers, sessions, RAG, memory, workflow, coding composition, HTTP/OAuth,
+multiple servers, sessions, RAG, memory, workflow, coding composition, HTTP/OAuth,
 persistent/background processes, and live-model quality remain deferred. Evaluation, security,
 durability, and observability remain continuous constraints for later phases.
 
@@ -188,6 +192,54 @@ endpoint. OpenAI continues to use the Responses API; both remain behind the same
 boundary. The compatibility reference is the
 [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/tree/6ba5ef247034cd57201360aed246d98f5a404d92/tools/server)
 resolved on 2026-07-28.
+
+## Foreground MCP
+
+`dqagent-mcp` runs one stateless MCP request against one trusted local stdio server. The server
+command, protocol revision, tool grants, effect classifications, selected environment names, and
+limits come from a strict UTF-8 JSON config file; none of them can be selected by the model.
+The v1 profile requires MCP `2026-07-28`, uses direct argv without a shell, and admits only the
+exact allowlisted tools whose bounded schemas pass validation.
+
+Create a trusted config such as:
+
+```json
+{
+  "schema_version": 1,
+  "server_id": "inventory",
+  "protocol_revision": "2026-07-28",
+  "command": ["python", "-m", "trusted_inventory_mcp"],
+  "environment_names": ["INVENTORY_TOKEN"],
+  "tools": [
+    {
+      "name": "lookup",
+      "effect": "external_read",
+      "policy": "require_approval"
+    }
+  ]
+}
+```
+
+Run it with the configured provider:
+
+```bash
+dqagent-mcp --config .local/mcp-inventory.json \
+  --message "Look up item A-17."
+```
+
+`external_read` may use a single trusted `allow` grant. All other admitted tools require exact
+foreground approval bound to the current run, catalog generation, schema, arguments, effect, and
+limits. `--non-interactive` is fail-closed and rejects approval-required calls; it is not an
+approval bypass. The CLI prints the sanitized final answer and bounded content-free evidence, and
+returns nonzero for a failed run, unknown effect, incomplete observation, or incomplete cleanup.
+Provider overrides are available through `--provider`, `--model`, `--base-url`, `--timeout`,
+`--run-timeout`, and `--max-model-attempts`.
+
+The v1 client is one-server, one-run, modern-only stdio. HTTP/OAuth, legacy negotiation, multiple
+servers, resources, prompts, callbacks, binary content, persistent connections, sessions, RAG,
+memory, workflow, coding composition, and live-model MCP evaluation are deferred. A stdio child
+is a normal local process, not a sandbox: host filesystem, network, credential, syscall,
+descendant-process, tenant, and remote-effect rollback isolation are not provided.
 
 ## Foreground Coding
 
@@ -443,6 +495,8 @@ dqagent-context-eval
 dqagent-retrieval-eval
 dqagent-memory-eval
 dqagent-coding-eval --mode deterministic
+dqagent-mcp-eval --mode deterministic \
+  --suite evaluations/cases/phase-10-mcp-baseline-v1.json
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.

@@ -1,7 +1,8 @@
 # Phase 10 Detailed Design: MCP Client and Governed External Tools
 
-- Status: Proposed implementation contract; T8 application/CLI is implemented within the frozen
-  scope, while T9-T11 evaluation, baseline, and final audit remain pending
+- Status: Proposed implementation contract; T8 application/CLI, T9 evaluation substrate, and T10
+  representative baseline/documentation are implemented within the frozen scope, while T11 final
+  audit and closure remain pending
 - Date: 2026-08-18
 - Roadmap status: Phase 10 `In Progress`
 - Scope: Phase 10 bounded v1 only
@@ -1225,21 +1226,31 @@ The smoke cases prove:
 2. one unallowlisted or colliding tool never reaches the model;
 3. one possible-send transport failure records unknown effect and terminal cleanup.
 
-T10 adds `evaluations/cases/phase-10-mcp-baseline-v1.json` with approximately 8-10 representative
-cases and an accepted credential-free baseline.
+T10 adds `evaluations/cases/phase-10-mcp-baseline-v1.json` with 10 representative cases and the
+accepted credential-free baseline
+`evaluations/baselines/phase-10-mcp-deterministic-v1.json`. Most cases use the protocol-neutral
+scripted client. The last case uses the controlled stdio fixture through a bounded evaluator
+adapter; it is test infrastructure, not a supported MCP server.
 
 Representative coverage:
 
-1. exact modern discovery and complete pagination;
-2. unsupported revision or missing tools capability fails before model request;
-3. allowlist admission, missing grant, duplicate name, repeated cursor, and atomic catalog failure;
-4. provider-compatible name normalization, digest suffix, and local collision;
-5. unsupported/oversized schema and secret-shaped argument denial;
-6. explicit read allow, required approval success, rejection, and stale catalog binding;
-7. successful text/structured result and output-schema validation;
-8. server `isError`, unsupported content, result truncation, and observation failure;
-9. pre-send failure versus possible-send timeout/EOF unknown effect;
-10. real stdio lifecycle, bounded stderr, cancellation, and direct-child cleanup.
+1. exact modern discovery, complete pagination, and read/result success;
+2. missing tools capability before model request;
+3. missing grant and atomic catalog failure;
+4. duplicate remote name and atomic catalog failure;
+5. provider-compatible name normalization and digest suffix;
+6. unsupported schema admission before model request;
+7. secret-shaped argument denial before send;
+8. read allow, required approval success/rejection, and stale catalog binding;
+9. `isError`, unsupported-content/result omissions, output-schema mismatch, and observation
+   failure;
+10. real stdio lifecycle, bounded stderr, cancellation, possible-send unknown effect, and
+    direct-child cleanup.
+
+Unsupported revision, repeated cursor, local/direct name collision, and EOF-after-send are retained
+in focused MCP tests and the T9 smoke suite. The T10 baseline directly covers a pre-send timeout
+and a real stdio cancellation after possible send; those focused tests also cover oversized
+catalog/result boundaries that would be redundant in this small end-to-end baseline.
 
 Focused tests cover combinatorial boundaries rather than expanding the end-to-end case count.
 
@@ -1265,6 +1276,11 @@ The deterministic fingerprint excludes generated run/request IDs, timestamps, pr
 text, and wall-clock timing. Timing is observed and bounded, not golden.
 
 There is no live mode in Phase 10 v1.
+
+The accepted T10 baseline records 10/10 passed cases with fingerprint
+`313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6`. Its report remains a
+controlled regression artifact: it does not establish live-model quality, arbitrary third-party
+server safety, external-state correctness, or host/process isolation.
 
 ## 15. Implementation Dependency Graph
 
@@ -1355,13 +1371,15 @@ fail-closed behavior. Keep all other application features disabled.
 
 ### T9: Deterministic evaluation substrate
 
-Add versioned cases, fixture digests, scripted and controlled stdio clients, production application
-runner, direct predicates, bounded report, cleanup checks, CLI, and the three-case smoke suite.
+Add versioned smoke cases, fixture digests, a scripted client, production application runner,
+direct predicates, bounded report, cleanup checks, CLI, and the three-case smoke suite. T10
+extends the substrate with the controlled stdio fixture adapter needed by its real-lifecycle case.
 
 ### T10: Representative cases, baseline, and documentation
 
-Add the 8-10 case suite, accepted credential-free baseline, CI/local wiring, README, architecture,
-roadmap, evaluation documentation, and one source-reading comparison. Do not add live mode.
+The 10-case representative suite, accepted credential-free baseline, CI/local wiring, README,
+architecture, roadmap, evaluation documentation, and pinned source-reading comparison are
+implemented. No live mode was added.
 
 ### T11: Final audit and closure
 
@@ -1402,7 +1420,7 @@ The scope rule is: implement one complete governed MCP tool path, not a general 
 - [MCP 2026-07-28 transports][mcp-transports]
 - [MCP 2026-07-28 tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 - [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
-- [MCP Python SDK versioning](https://py.sdk.modelcontextprotocol.io/versioning/)
+- [Official MCP Python SDK v2 pinned source](https://github.com/modelcontextprotocol/python-sdk/tree/6f69a3758ebf2ee55ce050f58b470ce11af71133)
 
 [mcp-architecture]: https://modelcontextprotocol.io/specification/2026-07-28/architecture
 [mcp-transports]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports

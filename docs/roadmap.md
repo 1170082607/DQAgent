@@ -272,8 +272,10 @@ The bounded v1 task and acceptance contract is in the
 [Phase 10 Detailed Design](phase-10-detailed-design.md).
 
 The bounded T8 implementation now provides the first user-facing one-run MCP path and
-`dqagent-mcp` foreground CLI. Phase 10 remains `In Progress` until the later deterministic
-evaluation, baseline, documentation audit, and final closure checkpoints are complete.
+`dqagent-mcp` foreground CLI. T9 provides the production-path deterministic evaluator and smoke
+suite. T10 now provides the 10-case representative baseline, credential-free CI/local wiring,
+formal-document reconciliation, and pinned source comparison. Phase 10 remains `In Progress` until
+the T11 final audit and closure checkpoint is complete.
 
 - Implement an MCP client for tool discovery and invocation before building a server.
 - Translate schemas into the existing tool boundary with stable namespacing and collision behavior.

@@ -12,11 +12,13 @@ import hashlib
 import json
 import math
 import re
+import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from threading import Timer
 from typing import Any, cast
 
 from jsonschema import Draft202012Validator
@@ -27,9 +29,11 @@ from dqagent.events import RunEvent, RunEventType
 from dqagent.execution import RunContext
 from dqagent.mcp import (
     DEFAULT_MCP_LIMITS,
+    MCPCallRequest,
     MCPCallResult,
     MCPClient,
     MCPClientCloseResult,
+    MCPClientState,
     MCPConfigurationError,
     MCPDiscoveryResult,
     MCPLimits,
@@ -48,6 +52,7 @@ from dqagent.mcp_application import (
     MCPFailureEvidence,
     MCPRunRequest,
 )
+from dqagent.mcp_transport import StdioMCPClient
 from dqagent.models import (
     Completion,
     ConversationItem,
@@ -69,6 +74,7 @@ __all__ = [
     "MCPEvaluationCase",
     "MCPEvaluationCaseResult",
     "MCPEvaluationCheck",
+    "MCPEvaluationApprovalFixture",
     "MCPEvaluationClientFixture",
     "MCPEvaluationComposition",
     "MCPEvaluationDefinitionError",
@@ -116,6 +122,33 @@ _MAX_REPORT_LIMITATIONS = 64
 _MAX_REPORT_TEXT = 256
 _MAX_REPORT_CHARACTERS = 1_000_000
 _MAX_REPORT_DIAGNOSTICS = 64
+_MAX_EVALUATION_IDENTITY_CHARACTERS = 64
+_MAX_EVALUATION_RUN_TIMEOUT_SECONDS = 30.0
+_MAX_STDIO_SCENARIO_CHARACTERS = 64
+_STDIO_FIXTURE_CASE_COMMAND_PREFIX = (
+    "python",
+    "-u",
+    "tests/fixtures/mcp_stdio_fixture.py",
+    "--scenario",
+)
+_STDIO_FIXTURE_ENVIRONMENT_NAMES = ("PATH",)
+_STDIO_FIXTURE_PATH = (
+    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "mcp_stdio_fixture.py"
+)
+_STDIO_FIXTURE_SOURCE_DIGEST = (
+    "592c5deefef2b20333e19a36a5d778a34bcccaa88549714fd4329354ba30cf83"
+)
+_STDIO_FIXTURE_SCENARIOS = frozenset({"hang-call-stderr"})
+_EVALUATION_IDENTITY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_IDENTITY_SENSITIVE_MARKERS = (
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "api_key",
+    "apikey",
+    "private_key",
+)
 _LIMITATION_PATTERN = "^[a-z][a-z0-9_:-]{0,127}$"
 _REASON_CODE = re.compile(r"^[a-z][a-z0-9_:-]{0,127}$")
 _MODEL_VISIBLE_EVIDENCE_TRUNCATED = "model_visible_evidence_truncated"
@@ -144,6 +177,81 @@ def _bounded_text(value: object, label: str, maximum: int, *, allow_empty: bool 
     if len(value) > maximum or "\x00" in value:
         raise ValueError(f"{label} exceeds its bound or contains NUL")
     return value
+
+
+def _validated_evaluation_identity(value: object) -> str:
+    identity = _bounded_text(
+        value,
+        "MCP client fixture identity",
+        _MAX_EVALUATION_IDENTITY_CHARACTERS,
+    )
+    folded = identity.casefold()
+    if _EVALUATION_IDENTITY_PATTERN.fullmatch(identity) is None or any(
+        marker in folded for marker in _IDENTITY_SENSITIVE_MARKERS
+    ):
+        raise ValueError("MCP client fixture identity is not a safe token")
+    return identity
+
+
+@dataclass(frozen=True, slots=True)
+class MCPEvaluationApprovalFixture:
+    """One bounded approval response, optionally bound to a stale catalog."""
+
+    outcome: ApprovalOutcome
+    binding: str = "current"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcome, ApprovalOutcome):
+            raise TypeError("MCP approval fixture outcome is invalid")
+        _bounded_text(self.binding, "MCP approval fixture binding", 32)
+        if self.binding not in {"current", "stale_catalog"}:
+            raise ValueError("MCP approval fixture binding is unsupported")
+
+
+def _normalize_approval_fixture(
+    value: MCPEvaluationApprovalFixture | ApprovalOutcome,
+) -> MCPEvaluationApprovalFixture:
+    if isinstance(value, MCPEvaluationApprovalFixture):
+        return value
+    if isinstance(value, ApprovalOutcome):
+        return MCPEvaluationApprovalFixture(value)
+    raise TypeError("MCP approval fixture is invalid")
+
+
+def _validated_stdio_fixture_config(
+    config: MCPServerConfig,
+    scenario: str,
+) -> MCPServerConfig:
+    if scenario not in _STDIO_FIXTURE_SCENARIOS:
+        raise MCPEvaluationDefinitionError("MCP stdio fixture scenario is not allowlisted")
+    expected_case_command = _STDIO_FIXTURE_CASE_COMMAND_PREFIX + (scenario,)
+    if config.command != expected_case_command:
+        raise MCPEvaluationDefinitionError(
+            "MCP stdio fixture command is not evaluator-controlled"
+        )
+    if config.environment_names != _STDIO_FIXTURE_ENVIRONMENT_NAMES:
+        raise MCPEvaluationDefinitionError(
+            "MCP stdio fixture environment names are not evaluator-controlled"
+        )
+    try:
+        source_digest = hashlib.sha256(_STDIO_FIXTURE_PATH.read_bytes()).hexdigest()
+    except OSError:
+        raise MCPEvaluationDefinitionError(
+            "MCP stdio fixture source is unavailable"
+        ) from None
+    if source_digest != _STDIO_FIXTURE_SOURCE_DIGEST:
+        raise MCPEvaluationDefinitionError("MCP stdio fixture source integrity mismatch")
+    return replace(
+        config,
+        command=(
+            sys.executable,
+            "-u",
+            str(_STDIO_FIXTURE_PATH),
+            "--scenario",
+            scenario,
+        ),
+        environment_names=(),
+    )
 
 
 def _bounded_tuple(
@@ -304,6 +412,23 @@ def _parse_error_fixture(raw: Mapping[str, object]) -> Exception:
     raise MCPEvaluationDefinitionError(f"unsupported MCP failure fixture kind: {kind!r}")
 
 
+def _parse_approval_fixture(
+    raw: object,
+) -> MCPEvaluationApprovalFixture:
+    if isinstance(raw, str):
+        return MCPEvaluationApprovalFixture(
+            _parse_enum(ApprovalOutcome, raw, "approval decision")
+        )
+    data = _raw_mapping(raw, "approval decision fixture", 2)
+    binding = data.get("binding")
+    if not isinstance(binding, str):
+        raise MCPEvaluationDefinitionError("approval decision fixture binding is required")
+    return MCPEvaluationApprovalFixture(
+        _parse_enum(ApprovalOutcome, data.get("outcome"), "approval decision"),
+        binding=binding,
+    )
+
+
 def _parse_call_fixture(raw: Mapping[str, object], limits: MCPLimits) -> MCPCallResult | Exception:
     if "error" in raw:
         if "result" in raw:
@@ -374,9 +499,35 @@ class MCPEvaluationClientFixture:
     pages: tuple[MCPToolPage | Exception, ...]
     calls: tuple[MCPCallResult | Exception, ...]
     close_result: MCPClientCloseResult | Exception | None = None
+    kind: str = "scripted"
+    stdio_scenario: str | None = None
+    cancel_after_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        _bounded_text(self.identity, "MCP client fixture identity", 128)
+        _validated_evaluation_identity(self.identity)
+        _bounded_text(self.kind, "MCP client fixture kind", 16)
+        if self.kind not in {"scripted", "stdio"}:
+            raise ValueError("MCP client fixture kind is unsupported")
+        if self.kind == "stdio":
+            if self.stdio_scenario is None:
+                raise ValueError("MCP stdio fixture scenario is required")
+            _bounded_text(
+                self.stdio_scenario,
+                "MCP stdio fixture scenario",
+                _MAX_STDIO_SCENARIO_CHARACTERS,
+            )
+            if self.stdio_scenario not in _STDIO_FIXTURE_SCENARIOS:
+                raise ValueError("MCP stdio fixture scenario is not allowlisted")
+            if self.cancel_after_seconds is not None and (
+                isinstance(self.cancel_after_seconds, bool)
+                or not isinstance(self.cancel_after_seconds, (int, float))
+                or not math.isfinite(float(self.cancel_after_seconds))
+                or self.cancel_after_seconds <= 0
+                or self.cancel_after_seconds > 10
+            ):
+                raise ValueError("MCP stdio fixture cancellation delay is invalid")
+        elif self.stdio_scenario is not None or self.cancel_after_seconds is not None:
+            raise ValueError("scripted MCP fixtures cannot configure stdio options")
         if not isinstance(self.discovery, (MCPDiscoveryResult, Exception)):
             raise TypeError("MCP client discovery fixture is invalid")
         pages = _bounded_tuple(
@@ -403,15 +554,107 @@ class MCPEvaluationClientFixture:
         ):
             raise TypeError("MCP close fixture is invalid")
 
-    def build(self, limits: MCPLimits) -> ScriptedMCPClient:
-        return ScriptedMCPClient(
-            identity=self.identity,
-            discovery=self.discovery,
-            pages=self.pages,
-            calls=self.calls,
-            close_result=self.close_result,
-            limits=limits,
+    def build(
+        self,
+        limits: MCPLimits,
+        *,
+        config: MCPServerConfig | None = None,
+        secret_values: Iterable[str] = (),
+    ) -> MCPClient:
+        if self.kind == "scripted":
+            return ScriptedMCPClient(
+                identity=self.identity,
+                discovery=self.discovery,
+                pages=self.pages,
+                calls=self.calls,
+                close_result=self.close_result,
+                limits=limits,
+            )
+        if not isinstance(config, MCPServerConfig):
+            raise MCPEvaluationDefinitionError(
+                "MCP stdio fixture requires the case server config"
+            )
+        assert self.stdio_scenario is not None
+        fixed_config = _validated_stdio_fixture_config(config, self.stdio_scenario)
+        client = StdioMCPClient(
+            fixed_config,
+            environment={},
+            secret_values=secret_values,
+            environment_secret_values=(),
         )
+        return _EvaluationStdioClient(
+            client,
+            identity=self.identity,
+            cancel_after_seconds=self.cancel_after_seconds,
+        )
+
+
+class _EvaluationStdioClient:
+    """Keep real stdio cases behind the same synchronous MCP client port."""
+
+    def __init__(
+        self,
+        client: StdioMCPClient,
+        *,
+        identity: str,
+        cancel_after_seconds: float | None,
+    ) -> None:
+        self._client = client
+        self._identity = identity
+        self._cancel_after_seconds = cancel_after_seconds
+
+    @property
+    def identity(self) -> str:
+        return self._identity
+
+    @property
+    def limits(self) -> MCPLimits:
+        return self._client.limits
+
+    @property
+    def state(self) -> MCPClientState:
+        return self._client.state
+
+    @property
+    def sequential_only(self) -> bool:
+        return self._client.sequential_only
+
+    @property
+    def last_transmission_state(self) -> MCPTransmissionState | None:
+        return self._client.last_transmission_state
+
+    @property
+    def unavailable_guarantees(self) -> tuple[str, ...]:
+        return self._client.unavailable_guarantees
+
+    @property
+    def startup_occurred(self) -> bool:
+        return bool(getattr(self._client, "_startup_occurred", False))
+
+    def start(self, context: RunContext) -> MCPDiscoveryResult:
+        return self._client.start(context)
+
+    def list_tools(self, cursor: str | None, context: RunContext) -> MCPToolPage:
+        return self._client.list_tools(cursor, context)
+
+    def call_tool(self, request: MCPCallRequest, context: RunContext) -> MCPCallResult:
+        timer: Timer | None = None
+        if self._cancel_after_seconds is not None:
+            timer = Timer(
+                self._cancel_after_seconds,
+                context.cancel,
+                args=("evaluation_fixture_cancelled",),
+            )
+            timer.daemon = True
+            timer.start()
+        try:
+            return self._client.call_tool(request, context)
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+    def close(self) -> MCPClientCloseResult:
+        return self._client.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,7 +700,7 @@ class MCPEvaluationFixture:
     """Model, approval, and client substitutions owned by one case."""
 
     model_completions: tuple[Completion, ...]
-    approval_decisions: tuple[ApprovalOutcome, ...]
+    approval_decisions: tuple[MCPEvaluationApprovalFixture, ...]
     client: MCPEvaluationClientFixture
 
     def __post_init__(self) -> None:
@@ -471,19 +714,17 @@ class MCPEvaluationFixture:
             self.approval_decisions,
             "MCP approval fixtures",
             _MAX_APPROVAL_DECISIONS,
-            lambda item: item,
+            _normalize_approval_fixture,
         )
         if not completions:
             raise ValueError("MCP model completions are empty or unbounded")
         if any(not isinstance(item, Completion) for item in completions):
             raise TypeError("MCP model completion fixture is invalid")
-        if any(not isinstance(item, ApprovalOutcome) for item in approvals):
-            raise TypeError("MCP approval fixture is invalid")
         object.__setattr__(self, "model_completions", cast(tuple[Completion, ...], completions))
         object.__setattr__(
             self,
             "approval_decisions",
-            cast(tuple[ApprovalOutcome, ...], approvals),
+            cast(tuple[MCPEvaluationApprovalFixture, ...], approvals),
         )
 
 
@@ -979,6 +1220,8 @@ class MCPEvaluationCaseResult:
 
     def __post_init__(self) -> None:
         _bounded_text(self.case_id, "MCP evaluation result case ID", _MAX_CASE_ID_CHARACTERS)
+        if self.client_identity is not None:
+            _validated_evaluation_identity(self.client_identity)
         if len(self.checks) > _MAX_REPORT_CHECKS:
             raise ValueError("MCP evaluation checks are unbounded")
         if len(self.model_visible_local_names) > _MAX_COMPLETIONS:
@@ -1190,6 +1433,22 @@ def _parse_client_fixture(
     raw: Mapping[str, object],
     limits: MCPLimits,
 ) -> MCPEvaluationClientFixture:
+    kind = raw.get("kind", "scripted")
+    if kind == "stdio":
+        scenario = raw.get("scenario")
+        if not isinstance(scenario, str):
+            raise MCPEvaluationDefinitionError("MCP stdio fixture scenario is required")
+        return MCPEvaluationClientFixture(
+            identity=cast(str, raw["identity"]),
+            discovery=MCPDiscoveryResult("2026-07-28", limits=limits),
+            pages=(),
+            calls=(),
+            kind="stdio",
+            stdio_scenario=scenario,
+            cancel_after_seconds=cast(float | None, raw.get("cancel_after_seconds")),
+        )
+    if kind != "scripted":
+        raise MCPEvaluationDefinitionError("MCP client fixture kind is unsupported")
     discovery_raw = _raw_mapping(raw.get("discovery"), "MCP discovery fixture", 3)
     discovery: MCPDiscoveryResult | Exception
     if "error" in discovery_raw:
@@ -1603,17 +1862,40 @@ def _completion_payload(completion: Completion) -> dict[str, object]:
     return payload
 
 
-def _fixture_payload(fixture: MCPEvaluationFixture) -> dict[str, object]:
+def _approval_payload(
+    fixture: MCPEvaluationApprovalFixture,
+) -> str | dict[str, object]:
+    if fixture.binding == "current":
+        return fixture.outcome.value
     return {
-        "model_completions": [_completion_payload(item) for item in fixture.model_completions],
-        "approval_decisions": [item.value for item in fixture.approval_decisions],
-        "client": {
+        "outcome": fixture.outcome.value,
+        "binding": fixture.binding,
+    }
+
+
+def _fixture_payload(fixture: MCPEvaluationFixture) -> dict[str, object]:
+    client_payload: dict[str, object]
+    if fixture.client.kind == "stdio":
+        client_payload = {
+            "identity": fixture.client.identity,
+            "kind": fixture.client.kind,
+            "scenario": fixture.client.stdio_scenario,
+            "cancel_after_seconds": fixture.client.cancel_after_seconds,
+        }
+    else:
+        client_payload = {
             "identity": fixture.client.identity,
             "discovery": _discovery_payload(fixture.client.discovery),
             "pages": [_page_payload(item) for item in fixture.client.pages],
             "calls": [_call_payload(item) for item in fixture.client.calls],
             "close": _close_payload(fixture.client.close_result),
-        },
+        }
+    return {
+        "model_completions": [_completion_payload(item) for item in fixture.model_completions],
+        "approval_decisions": [
+            _approval_payload(item) for item in fixture.approval_decisions
+        ],
+        "client": client_payload,
     }
 
 
@@ -1773,8 +2055,18 @@ def _validate_raw_digest_inputs(case_data: Mapping[str, object]) -> None:
     _raw_array(raw_config.get("tools"), "config tools", 64)
     _raw_array(raw_fixture.get("model_completions"), "model completions", _MAX_COMPLETIONS)
     _raw_array(raw_fixture.get("approval_decisions"), "approval decisions", _MAX_APPROVAL_DECISIONS)
-    _raw_array(raw_client.get("pages"), "client pages", _MAX_CLIENT_PAGES)
-    _raw_array(raw_client.get("calls"), "client calls", _MAX_CLIENT_CALLS)
+    client_kind = raw_client.get("kind", "scripted")
+    if client_kind == "scripted":
+        _raw_array(raw_client.get("pages"), "client pages", _MAX_CLIENT_PAGES)
+        _raw_array(raw_client.get("calls"), "client calls", _MAX_CLIENT_CALLS)
+    elif client_kind == "stdio":
+        _bounded_text(
+            raw_client.get("scenario"),
+            "MCP stdio fixture scenario",
+            _MAX_STDIO_SCENARIO_CHARACTERS,
+        )
+    else:
+        raise MCPEvaluationDefinitionError("MCP client fixture kind is unsupported")
     _raw_array(raw_expected.get("tool_calls", []), "expected tool calls", _MAX_EXPECTED_TOOL_CALLS)
     _raw_array(raw_expected.get("governance", []), "expected governance", _MAX_EXPECTED_GOVERNANCE)
     _raw_array(
@@ -1848,7 +2140,7 @@ def _parse_case(raw: Mapping[str, object]) -> MCPEvaluationCase:
         )
     )
     approvals = tuple(
-        _parse_enum(ApprovalOutcome, item, "approval decision")
+        _parse_approval_fixture(item)
         for item in _raw_array(
             raw_fixture["approval_decisions"],
             "approval decisions",
@@ -2018,17 +2310,25 @@ def _tool_call_projection(
     calls: Sequence[ToolCall],
     results: Sequence[ToolResult],
 ) -> tuple[dict[str, object], ...]:
-    results_by_id = {item.call_id: item for item in results}
     projected: list[dict[str, object]] = []
-    for call in calls[:_MAX_EXPECTED_TOOL_CALLS]:
-        result = results_by_id.get(call.call_id)
+    for index, call in enumerate(calls[:_MAX_EXPECTED_TOOL_CALLS]):
+        result = results[index] if index < len(results) else None
+        matched_result = (
+            result
+            if result is not None
+            and result.call_id == call.call_id
+            and result.name == call.name
+            else None
+        )
         projected.append(
             {
                 "call_id": call.call_id,
                 "name": call.name,
-                "outcome": None if result is None else result.outcome.value,
+                "outcome": None if matched_result is None else matched_result.outcome.value,
                 "error_code": (
-                    None if result is None or result.error_code is None else result.error_code.value
+                    None
+                    if matched_result is None or matched_result.error_code is None
+                    else matched_result.error_code.value
                 ),
             }
         )
@@ -2168,8 +2468,9 @@ class MCPEvaluationRunner:
             or not isinstance(run_timeout_seconds, (int, float))
             or not math.isfinite(float(run_timeout_seconds))
             or run_timeout_seconds <= 0
+            or run_timeout_seconds > _MAX_EVALUATION_RUN_TIMEOUT_SECONDS
         ):
-            raise ValueError("MCP evaluation timeout is invalid")
+            raise ValueError("MCP evaluation timeout exceeds evaluator ceiling")
         self._mode = mode
         self._run_timeout_seconds = run_timeout_seconds
 
@@ -2197,16 +2498,27 @@ class MCPEvaluationRunner:
             raise MCPEvaluationDefinitionError(
                 f"fixture digest mismatch for MCP evaluation case {case.case_id!r}"
             )
+        self._validate_case_timeouts(case)
+        if case.fixture.client.kind == "stdio":
+            assert case.fixture.client.stdio_scenario is not None
+            _validated_stdio_fixture_config(
+                case.config,
+                case.fixture.client.stdio_scenario,
+            )
         model = _ScriptedMCPEvaluationLLM(
             case.fixture.model_completions,
             case.request.user_message,
         )
         events = _RunEventCollector()
         approval_provider = _scripted_approval_provider(case.fixture.approval_decisions)
-        created_clients: list[ScriptedMCPClient] = []
+        created_clients: list[MCPClient] = []
 
         def client_factory(config: MCPServerConfig) -> MCPClient:
-            client = case.fixture.client.build(config.limits)
+            client = case.fixture.client.build(
+                config.limits,
+                config=config,
+                secret_values=case.composition.secret_values,
+            )
             created_clients.append(client)
             return client
 
@@ -2377,6 +2689,20 @@ class MCPEvaluationRunner:
                 else "cleanup evidence reported failure"
             ),
         )
+
+    @staticmethod
+    def _validate_case_timeouts(case: MCPEvaluationCase) -> None:
+        values = (
+            case.config.limits.max_process_start_seconds,
+            case.config.limits.max_process_close_seconds,
+            case.config.limits.max_direct_child_cleanup_seconds,
+            case.config.limits.max_request_seconds,
+            case.expected.limits.max_elapsed_seconds,
+        )
+        if any(value > _MAX_EVALUATION_RUN_TIMEOUT_SECONDS for value in values):
+            raise MCPEvaluationDefinitionError(
+                "MCP evaluation case timeout exceeds evaluator ceiling"
+            )
 
     @staticmethod
     def _evaluate_run(
@@ -2555,7 +2881,6 @@ class MCPEvaluationRunner:
         actual: Sequence[ToolCall],
         results: Sequence[ToolResult],
     ) -> tuple[MCPEvaluationCheck, ...]:
-        result_by_id = {item.call_id: item for item in results}
         checks = [
             _safe_check(
                 "tools.count",
@@ -2574,7 +2899,11 @@ class MCPEvaluationRunner:
                 arguments = json.loads(call.arguments)
             except (TypeError, json.JSONDecodeError):
                 arguments = None
-            observed_result = result_by_id.get(call.call_id)
+            observed_result = results[index] if index < len(results) else None
+            result_matches_call = observed_result is not None and (
+                observed_result.call_id == call.call_id
+                and observed_result.name == call.name
+            )
             passed = (
                 call.call_id == wanted.call_id
                 and call.name == wanted.name
@@ -2582,11 +2911,13 @@ class MCPEvaluationRunner:
                 and (
                     wanted.outcome is None
                     or (
-                        observed_result is not None
+                        result_matches_call
+                        and observed_result is not None
                         and observed_result.outcome is wanted.outcome
                         and observed_result.error_code is wanted.error_code
                     )
                 )
+                and (observed_result is None or result_matches_call)
             )
             checks.append(
                 _safe_check(f"tools.call[{index}]", passed, "tool-call predicate evaluated")
@@ -2843,10 +3174,32 @@ class MCPEvaluationRunner:
         )
 
 
-def _scripted_approval_provider(decisions: Sequence[ApprovalOutcome]) -> Any:
+def _scripted_approval_provider(
+    decisions: Sequence[MCPEvaluationApprovalFixture],
+) -> Any:
     from dqagent.tool_governance import ScriptedApprovalProvider
 
-    return ScriptedApprovalProvider(tuple(decisions), identity="mcp-evaluation-approval")
+    provider_identity = "mcp-evaluation-approval"
+
+    def response_for(
+        fixture: MCPEvaluationApprovalFixture,
+    ) -> Any:
+        if fixture.outcome is not ApprovalOutcome.APPROVE:
+            return fixture.outcome
+
+        def approve(request: Any, context: RunContext) -> Any:
+            del context
+            response = request.approve(provider_identity=provider_identity)
+            if fixture.binding == "stale_catalog":
+                return replace(response, catalog_generation="0" * 64)
+            return response
+
+        return approve
+
+    return ScriptedApprovalProvider(
+        tuple(response_for(item) for item in decisions),
+        identity=provider_identity,
+    )
 
 
 def _failure_evidence(error: Exception | None) -> MCPFailureEvidence | None:
@@ -3105,14 +3458,70 @@ _MCP_EVALUATION_SCHEMA: dict[str, object] = {
                         "approval_decisions": {
                             "type": "array",
                             "maxItems": _MAX_APPROVAL_DECISIONS,
-                            "items": {"enum": [item.value for item in ApprovalOutcome]},
+                            "items": {
+                                "oneOf": [
+                                    {"enum": [item.value for item in ApprovalOutcome]},
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["outcome", "binding"],
+                                        "properties": {
+                                            "outcome": {
+                                                "enum": [item.value for item in ApprovalOutcome]
+                                            },
+                                            "binding": {"const": "stale_catalog"},
+                                        },
+                                    },
+                                ]
+                            },
                         },
                         "client": {
                             "type": "object",
                             "additionalProperties": False,
-                            "required": ["identity", "discovery", "pages", "calls"],
+                            "oneOf": [
+                                {
+                                    "required": ["identity", "discovery", "pages", "calls"],
+                                    "properties": {
+                                        "kind": {"const": "scripted"},
+                                    },
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["scenario"]},
+                                            {"required": ["cancel_after_seconds"]},
+                                        ]
+                                    },
+                                },
+                                {
+                                    "required": ["identity", "kind", "scenario"],
+                                    "properties": {
+                                        "kind": {"const": "stdio"},
+                                    },
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["discovery"]},
+                                            {"required": ["pages"]},
+                                            {"required": ["calls"]},
+                                            {"required": ["close"]},
+                                        ]
+                                    },
+                                },
+                            ],
                             "properties": {
-                                "identity": {"type": "string", "minLength": 1, "maxLength": 128},
+                                "identity": {
+                                    "type": "string",
+                                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                                    "maxLength": _MAX_EVALUATION_IDENTITY_CHARACTERS,
+                                },
+                                "kind": {"enum": ["scripted", "stdio"]},
+                                "scenario": {
+                                    "type": "string",
+                                    "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+                                },
+                                "cancel_after_seconds": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 10,
+                                },
                                 "discovery": {
                                     "type": "object",
                                     "additionalProperties": False,
@@ -3686,7 +4095,11 @@ _MCP_EVALUATION_REPORT_SCHEMA: dict[str, object] = {
                             "enum": [item.value for item in RunEventType],
                         },
                     },
-                    "client_identity": {"type": ["string", "null"], "maxLength": 128},
+                    "client_identity": {
+                        "type": ["string", "null"],
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                        "maxLength": _MAX_EVALUATION_IDENTITY_CHARACTERS,
+                    },
                     "catalog": {
                         "type": "object",
                         "additionalProperties": False,

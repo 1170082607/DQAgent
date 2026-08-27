@@ -3,7 +3,8 @@
 ## Status
 
 This document describes the implemented Phase 8 T5-T13 architecture, the completed Phase 9 T1-T15
-foundations, and the bounded Phase 10 T8 application/CLI path. Memory management is available as a
+foundations, and the bounded Phase 10 T10 MCP application, evaluation, and documentation path.
+Memory management is available as a
 model-free explicit application service,
 request-time policy-filtered recall, an optional durable session read stage, a bounded context
 projection, a pure source-to-transient-candidate extraction boundary, and independent memory/session
@@ -14,8 +15,10 @@ composition, the `CodingAgentApplication`/`dqagent-code` foreground path, and a 
 evaluation substrate, the representative coding baseline, and the bounded Phase 9 closure evidence.
 Phase 10 T8 adds one modern-only, one-server, fresh-stdio MCP run with catalog-before-model
 admission, governed remote calls, content-free action/failure evidence, exact foreground approval,
-and cleanup-aware CLI exit semantics. The local subprocess isolation ceiling, MCP transport
-limitations, Phase 10 evaluation gap, and live-model quality limitations remain explicit.
+and cleanup-aware CLI exit semantics. T9 adds the production-path deterministic evaluator and smoke
+suite; T10 adds the 10-case representative baseline, CI command, and documentation reconciliation.
+The local subprocess isolation ceiling, MCP transport limitations, and live-model quality
+limitations remain explicit.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -80,6 +83,60 @@ CommittedSessionTurn -> MemoryExtractor -> transient MemoryCandidate
                                       |
                                       +-> MemoryService.preview -> explicit digest confirmation
 ```
+
+## Phase 10 MCP Integration
+
+The implemented MCP path is a separate foreground composition root. It does not extend the
+session, retrieval, memory, workflow, coding, or built-in demonstration-tool compositions:
+
+```text
+trusted MCP JSON config + provider settings
+    -> MCPServerConfig and MCPLimits
+    -> one fresh StdioMCPClient process
+    -> exact 2026-07-28 server/discover
+    -> bounded paginated tools/list
+    -> atomic allowlist/schema/name catalog freeze
+    -> MCPGovernedTool adapters in a MCP-only ToolRegistry
+    -> one existing AgentRuntime loop
+    -> bounded text/structured result observation
+    -> action records and cleanup evidence
+    -> close/reap in finally
+```
+
+Module ownership and dependency direction are concrete:
+
+- `mcp.py` owns strict config, immutable limits, protocol-neutral client values, schema admission,
+  canonical digests, catalog generation, and the scripted client.
+- `mcp_transport.py` is the only module that imports the pinned official SDK. It owns the async
+  worker bridge, raw stdio frame bounds, process streams, result projection, cancellation, stderr
+  drainage, and bounded direct-child cleanup.
+- `mcp_tools.py` owns schema-validated prepared remote actions, trusted effect policy, exact
+  approval binding, hard guards, at-most-once calls, and content-free `MCPActionRecord` values.
+- `mcp_application.py` owns one run identity and terminal lifecycle: discovery and catalog freeze
+  precede model construction, the record collector closes before the client, and client close is
+  attempted in `finally`.
+- `mcp_cli.py` owns strict config-file/provider composition, foreground or fail-closed approval,
+  sanitized output, and exit status.
+- `mcp_evaluation.py` consumes `MCPAgentApplication`; most cases use `ScriptedMCPClient`, while
+  one representative case uses the controlled stdio fixture through a bounded evaluator adapter.
+  It has no alternate catalog, registry, governance, or agent loop.
+
+Failure behavior is evidence-driven. Invalid config, unsupported revision, missing tools capability,
+missing grants, duplicate/repeated pagination, name/schema rejection, and collision failure happen
+before model exposure and produce no partial catalog. Guard, secret, policy, approval, or stale
+binding failures remain `not_sent` and may return a bounded recovery observation. A valid terminal
+MCP response is `response_received` and transport-complete only; `isError`, unsupported content,
+output-schema mismatch, result truncation, and sanitization failure remain separately observable.
+After transmission may have begun, timeout, cancellation, EOF, or connection loss is
+`maybe_sent`/`unknown` and is never automatically retried. Cleanup is independently reported;
+incomplete cleanup makes the result non-clean.
+
+The stdio environment contains only configured names. The direct child is bounded, stderr is
+drained and truncated as evidence, and the process is terminated/reaped within owner limits.
+These are lifecycle and accidental-disclosure controls, not a sandbox. The child can still access
+host resources available to the local account, may create descendants, and may have caused an
+external effect before a timeout or disconnect. The architecture does not claim host filesystem,
+network, credential, syscall, descendant-process, tenant, or remote rollback isolation.
 
 The main CLI is the composition root for model-backed chat. The independent `dqagent-memory` CLI is
 another composition root: it creates only `DefaultMemoryPolicy`, `MemoryService`, and
@@ -848,6 +905,10 @@ the runtime's model-attempt budget and defaults to three. All values are validat
   tool-history translation, usage extraction, and error classification.
 - Evaluation tests assert schema validation, mode isolation, predicates, metrics, report serialization,
   and the committed Phase 3 deterministic case set.
+- Phase 10 MCP tests assert exact modern discovery, pagination/admission atomicity, bounded schema
+  and naming, governed approval/effect state, result/omission projection, real stdio cancellation,
+  stderr drainage, direct-child cleanup, case-digest binding, content-free reports, and the
+  committed 10-case representative baseline.
 - Workflow tests assert graph validation, conditional routing, deterministic parallel merge, sibling
   cancellation, checkpoint conflicts, interruption, resume, replay, and idempotency-key stability.
 - Session tests assert item round-trips, atomic JSON persistence, resume, rollback, CAS conflicts, and
@@ -891,8 +952,8 @@ the runtime's model-attempt budget and defaults to three. All values are validat
   bounded records. T4 tests additionally cover every approval classification, active-run and drift
   revalidation, deadline capability honesty, sanitization, ordered hook modes, and post-effect failure.
 - CI runs Ruff, strict mypy, and pytest with at least 85% coverage.
-- CI also runs the credential-free deterministic behavioral, context, retrieval, and Phase 8 memory
-  suites and the Phase 9 representative coding suite after implementation tests. The Phase 8 report
+- CI also runs the credential-free deterministic behavioral, context, retrieval, Phase 8 memory,
+  Phase 9 coding, and Phase 10 MCP representative suites after implementation tests. The Phase 8 report
   uses the production memory/session path, temporary SQLite databases, deterministic hashing
   embeddings, scripted extraction, and scripted answers; it is a regression gate, not an LLM quality
   or compliance certification. The Phase 9 report uses disposable repositories and the production
@@ -936,8 +997,12 @@ nondeterminism make it an unsuitable correctness gate.
   writes. Cooperative cancellation cannot force-stop a blocking node.
 - llama.cpp compatibility depends on the selected model's chat template and tool-calling support;
   the adapter does not attempt to infer or rewrite incompatible templates.
-- The evaluation corpus is intentionally small, live mode runs once per case, and reports do not yet
-  aggregate repeated samples or compare against a prior report automatically.
+- The MCP v1 path is intentionally one-server, one-run, modern-only stdio. The 10-case MCP
+  representative suite is credential-free and deterministic, has no live mode, and uses timing
+  only as a ceiling. It does not prove arbitrary third-party server safety, external-state
+  correctness, or production isolation.
+- The broader evaluation corpus is intentionally small, live mode runs once per applicable case,
+  and reports do not yet aggregate repeated samples or compare against a prior report automatically.
 - Answer predicates are deterministic; there is no semantic or LLM-based judge.
 
 ## Related Material
@@ -957,5 +1022,10 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 7 Retrieval Framework Comparison](learning/phase-7-retrieval-framework-comparison.md)
 - [Phase 8 Memory Framework Comparison](learning/phase-8-memory-framework-comparison.md)
 - [Phase 9 Coding Harness Comparison](learning/phase-9-coding-harness-comparison.md)
+- [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)
 - [ADR-0010: Keep Memory Extraction Before Deterministic Admission](adr/0010-transient-memory-extraction-boundary.md)
+- [ADR-0011: Govern Tool Actions Before Side Effects](adr/0011-govern-tool-actions-before-side-effects.md)
+- [ADR-0012: Separate Workspace Containment from Process Isolation](adr/0012-separate-workspace-containment-from-process-isolation.md)
+- [ADR-0013: Load Repository Resources and Skills Through Context](adr/0013-load-repository-resources-through-context.md)
+- [ADR-0014: Integrate MCP Tools Through a Governed Client](adr/0014-integrate-mcp-tools-through-governed-client.md)

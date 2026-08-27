@@ -197,3 +197,45 @@ network, credential, syscall, or workspace-only isolation; those guarantees rema
 T13/T14 have no live mode. The deterministic baseline proves controlled harness regression behavior;
 it cannot prove arbitrary hostile-repository safety or live-model coding quality. Local subprocess
 execution is not a host or workspace sandbox.
+
+## Phase 10 MCP Evaluation
+
+`cases/phase-10-mcp-smoke-v1.json` remains the three-case T9 substrate smoke suite. The T10
+representative suite is `cases/phase-10-mcp-baseline-v1.json`; it contains 10 credential-free
+deterministic cases and runs the production `MCPAgentApplication`. The cases cover:
+
+- modern `2026-07-28` discovery, complete pagination, exact allowlist admission, missing tools
+  capability, missing grants, duplicate names, and atomic catalog failure;
+- provider-compatible name normalization and digest suffixes;
+- unsupported schema admission and secret-shaped argument denial before send;
+- read allow, required approval success/rejection, and stale catalog approval binding;
+- text/structured result projection, `isError`, unsupported-content omissions, result limits,
+  output-schema mismatch, and post-response observation failure;
+- a controlled stdio cancellation case with bounded stderr and direct-child cleanup evidence.
+
+The representative suite directly covers a pre-send timeout and a real stdio cancellation after
+possible send; repeated cursors, local/direct catalog collisions, and EOF-after-send remain covered
+by focused MCP tests and the T9 smoke suite. The suite stays small rather than duplicating every
+combinatorial boundary. The controlled stdio fixture is test infrastructure, not a supported DQAgent
+MCP server.
+
+Run the representative suite locally:
+
+```bash
+dqagent-mcp-eval --mode deterministic \
+  --suite evaluations/cases/phase-10-mcp-baseline-v1.json \
+  --output .local/evaluations/phase-10-mcp-baseline-report.json
+```
+
+`baselines/phase-10-mcp-deterministic-v1.json` is the accepted credential-free baseline for this
+suite. It records 10/10 passed cases and fingerprint
+`313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6`. Case digests bind the
+versioned case identity, request, trusted config, deterministic model/approval/client fixture, and
+all expected predicates. The report contains only bounded content-free catalog, governance,
+result-status, event, error, limitation, and cleanup evidence; it omits config paths, commands,
+environment values, schemas, descriptions, arguments, results, stderr, PIDs, and absolute paths.
+
+The deterministic fingerprint excludes generated run IDs, timestamps, process IDs, output text,
+check detail strings, and elapsed timing. Timing is observed against a case ceiling only. Phase 10
+v1 has no live evaluation mode: the suite measures the local harness and controlled transport
+contracts, not live-model quality, arbitrary server safety, or external-state correctness.

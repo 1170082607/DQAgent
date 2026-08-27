@@ -37,6 +37,10 @@ jobs:
             --mode deterministic \
             --suite evaluations/cases/phase-9-coding-baseline-v1.json \
             --output phase-9-coding-evaluation-report.json
+          dqagent-mcp-eval \
+            --mode deterministic \
+            --suite evaluations/cases/phase-10-mcp-baseline-v1.json \
+            --output phase-10-mcp-evaluation-report.json
 
       - name: Upload evaluation report
         if: always()
@@ -49,4 +53,5 @@ jobs:
             retrieval-evaluation-report.json
             memory-evaluation-report.json
             phase-9-coding-evaluation-report.json
+            phase-10-mcp-evaluation-report.json
           retention-days: 30

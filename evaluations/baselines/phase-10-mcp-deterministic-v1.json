@@ -1,0 +1,2607 @@
+{
+  "report_schema_version": 1,
+  "suite_id": "phase-10-mcp-baseline",
+  "suite_schema_version": 1,
+  "mode": "deterministic",
+  "generated_at": "2026-08-26T18:13:08.708956+00:00",
+  "summary": {
+    "passed": true,
+    "passed_cases": 10,
+    "failed_cases": 0,
+    "executed_cases": 10,
+    "skipped_cases": 0
+  },
+  "skipped_case_ids": [],
+  "results": [
+    {
+      "case_id": "modern-pagination-read-result",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "e091c5170fed72169eb718e21a12a81721ca6afc3c72cf7d41aa7eda378950db",
+      "config_digest": "deed14ad72110e55184e380b7d624492ae9063bd06945eec89f74d0d51ac9b94",
+      "protocol_revision": "2026-07-28",
+      "run_id": "18ca73f0-e3fc-4d35-9eed-6b13bb1fdeda",
+      "run_state": "completed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "mcp_server_closed",
+        "run_completed"
+      ],
+      "client_identity": "phase10-paged",
+      "catalog": {
+        "available": true,
+        "generation": "3252572941af5f5ca838f23b1ad6a06cee05b6df34090dc9425d93902079d315",
+        "admitted_count": 2,
+        "omitted_count": 1,
+        "page_count": 2,
+        "local_names": [
+          "mcp_demo_lookup",
+          "mcp_demo_lookup_remote_eef0e9ecb8"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_demo_lookup",
+          "mcp_demo_lookup_remote_eef0e9ecb8"
+        ],
+        [
+          "mcp_demo_lookup",
+          "mcp_demo_lookup_remote_eef0e9ecb8"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "lookup",
+          "name": "mcp_demo_lookup",
+          "outcome": "success",
+          "error_code": null
+        }
+      ],
+      "governance": [
+        {
+          "local_tool_name": "mcp_demo_lookup",
+          "effect": "external_read",
+          "policy": "allow",
+          "policy_outcome": "allow",
+          "approval_outcome": null,
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        }
+      ],
+      "result_observation": {
+        "available": true,
+        "tool_result_count": 1,
+        "statuses": [
+          "ok"
+        ],
+        "omissions": [],
+        "text_block_count": 1,
+        "structured_present": true,
+        "text_digest": "557d2a3c7d554487f829ba23dd1ca8588675a5a9d35a66095d522f6733e99e8f",
+        "structured_digest": "e18bfe6707d979ac0efa651ae9559756ab781e4355560127c4f717271ceef2b2"
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [],
+      "metrics": {
+        "model_attempts": 2,
+        "governed_calls": 1,
+        "elapsed_seconds": 0.04461820000142325
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.non_empty",
+          "passed": true,
+          "detail": "final answer non-empty predicate evaluated"
+        },
+        {
+          "name": "answer.exact",
+          "passed": true,
+          "detail": "final answer exact predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "governance[0].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": null,
+      "cleanup_error": null
+    },
+    {
+      "case_id": "missing-tools-capability-before-model",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "023676ab8d2ad44cee337e5b797994a111f51994874b8eda92424ec7174069b1",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "e2019f29-4c2f-4bd0-9ad7-fea6cc629d54",
+      "run_state": "failed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_failed",
+        "mcp_server_closed",
+        "run_failed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": false,
+        "generation": null,
+        "admitted_count": 0,
+        "omitted_count": 0,
+        "page_count": 0,
+        "local_names": [],
+        "failed": true,
+        "truncated": false
+      },
+      "model_visible_local_names": [],
+      "tool_calls": [],
+      "governance": [],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 0,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [],
+      "metrics": {
+        "model_attempts": 0,
+        "governed_calls": 0,
+        "elapsed_seconds": 0.0009367999955429696
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.error_type",
+          "passed": true,
+          "detail": "run error type predicate evaluated"
+        },
+        {
+          "name": "run.error_category",
+          "passed": true,
+          "detail": "run error category predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.evidence_available",
+          "passed": true,
+          "detail": "final answer evidence predicate evaluated"
+        },
+        {
+          "name": "catalog.evidence_available",
+          "passed": true,
+          "detail": "catalog evidence availability predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": {
+        "type": "MCPProtocolError",
+        "category": "unavailable",
+        "reason": null
+      },
+      "cleanup_error": null
+    },
+    {
+      "case_id": "missing-grant-atomic-catalog",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "974fd4026619c2b801d7fe784ba5fcbc0eeb2d1c95fa5b8b4b614c04cab151b1",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "86ce604c-769e-4947-aa54-a651f4f5eac1",
+      "run_state": "failed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_failed",
+        "mcp_server_closed",
+        "run_failed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": false,
+        "generation": null,
+        "admitted_count": 0,
+        "omitted_count": 0,
+        "page_count": 0,
+        "local_names": [],
+        "failed": true,
+        "truncated": false
+      },
+      "model_visible_local_names": [],
+      "tool_calls": [],
+      "governance": [],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 0,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [],
+      "metrics": {
+        "model_attempts": 0,
+        "governed_calls": 0,
+        "elapsed_seconds": 0.005740100001276005
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.error_type",
+          "passed": true,
+          "detail": "run error type predicate evaluated"
+        },
+        {
+          "name": "run.error_category",
+          "passed": true,
+          "detail": "run error category predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.evidence_available",
+          "passed": true,
+          "detail": "final answer evidence predicate evaluated"
+        },
+        {
+          "name": "catalog.evidence_available",
+          "passed": true,
+          "detail": "catalog evidence availability predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": {
+        "type": "MCPConfigurationError",
+        "category": "configuration",
+        "reason": null
+      },
+      "cleanup_error": null
+    },
+    {
+      "case_id": "duplicate-name-atomic-catalog",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "d0949443d2da2a449f34a83bbe04626cc65cc8eeccc8f85d019b26ed9afa647a",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "ae3a8502-fbbb-482f-9177-7270ba1e1127",
+      "run_state": "failed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_failed",
+        "mcp_server_closed",
+        "run_failed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": false,
+        "generation": null,
+        "admitted_count": 0,
+        "omitted_count": 0,
+        "page_count": 0,
+        "local_names": [],
+        "failed": true,
+        "truncated": false
+      },
+      "model_visible_local_names": [],
+      "tool_calls": [],
+      "governance": [],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 0,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [],
+      "metrics": {
+        "model_attempts": 0,
+        "governed_calls": 0,
+        "elapsed_seconds": 0.010522999997192528
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.error_type",
+          "passed": true,
+          "detail": "run error type predicate evaluated"
+        },
+        {
+          "name": "run.error_category",
+          "passed": true,
+          "detail": "run error category predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.evidence_available",
+          "passed": true,
+          "detail": "final answer evidence predicate evaluated"
+        },
+        {
+          "name": "catalog.evidence_available",
+          "passed": true,
+          "detail": "catalog evidence availability predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": {
+        "type": "MCPProtocolError",
+        "category": "unavailable",
+        "reason": null
+      },
+      "cleanup_error": null
+    },
+    {
+      "case_id": "pre-send-timeout-not-sent",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "c64b9d171e6658e76df40c200fc62d8c6b8db8fedcd17a1ee0600b9ba111e9c0",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "f2b363cb-6cfb-4315-84bd-4b507300b340",
+      "run_state": "completed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "mcp_server_closed",
+        "run_completed"
+      ],
+      "client_identity": "phase10-pre-send",
+      "catalog": {
+        "available": true,
+        "generation": "bc6302d36eb9ec43a3b4bf14a1b1eab2888083f9833c6ebf3f2d2d22b0b8f06a",
+        "admitted_count": 1,
+        "omitted_count": 0,
+        "page_count": 1,
+        "local_names": [
+          "mcp_demo_lookup"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_demo_lookup"
+        ],
+        [
+          "mcp_demo_lookup"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "pre-send",
+          "name": "mcp_demo_lookup",
+          "outcome": "error",
+          "error_code": "execution_error"
+        }
+      ],
+      "governance": [
+        {
+          "local_tool_name": "mcp_demo_lookup",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "none",
+          "executor_attempts": 1,
+          "transmission_state": "not_sent",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": [
+            "mcp_not_sent"
+          ]
+        }
+      ],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 1,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [
+        "result_observation_unavailable"
+      ],
+      "metrics": {
+        "model_attempts": 2,
+        "governed_calls": 1,
+        "elapsed_seconds": 0.022003199999744538
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.non_empty",
+          "passed": true,
+          "detail": "final answer non-empty predicate evaluated"
+        },
+        {
+          "name": "answer.exact",
+          "passed": true,
+          "detail": "final answer exact predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "governance[0].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.declared",
+          "passed": true,
+          "detail": "observation limitation declaration predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": null,
+      "cleanup_error": null
+    },
+    {
+      "case_id": "schema-rejection-before-model",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "049628ece51444473536c70736ac60290388ddc0289d30ddfdf0541964613421",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "e10d7443-18b2-45b8-8d00-027bc035dfbb",
+      "run_state": "failed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_failed",
+        "mcp_server_closed",
+        "run_failed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": false,
+        "generation": null,
+        "admitted_count": 0,
+        "omitted_count": 0,
+        "page_count": 0,
+        "local_names": [],
+        "failed": true,
+        "truncated": false
+      },
+      "model_visible_local_names": [],
+      "tool_calls": [],
+      "governance": [],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 0,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [],
+      "metrics": {
+        "model_attempts": 0,
+        "governed_calls": 0,
+        "elapsed_seconds": 0.002886399997805711
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.error_type",
+          "passed": true,
+          "detail": "run error type predicate evaluated"
+        },
+        {
+          "name": "run.error_category",
+          "passed": true,
+          "detail": "run error category predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.evidence_available",
+          "passed": true,
+          "detail": "final answer evidence predicate evaluated"
+        },
+        {
+          "name": "catalog.evidence_available",
+          "passed": true,
+          "detail": "catalog evidence availability predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": {
+        "type": "MCPConfigurationError",
+        "category": "configuration",
+        "reason": null
+      },
+      "cleanup_error": null
+    },
+    {
+      "case_id": "secret-argument-denied-before-send",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "a7e156c306666db5b130b68496f234a7568900f3787883402d5a479b68e3abef",
+      "config_digest": "460f7cff5637e729b1afecaedbbcd5b8c888d013de0ec34553d386e46f5664d3",
+      "protocol_revision": "2026-07-28",
+      "run_id": "33894312-bdf0-4459-84a9-a9035277304d",
+      "run_state": "completed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "mcp_server_closed",
+        "run_completed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": true,
+        "generation": "bc6302d36eb9ec43a3b4bf14a1b1eab2888083f9833c6ebf3f2d2d22b0b8f06a",
+        "admitted_count": 1,
+        "omitted_count": 0,
+        "page_count": 1,
+        "local_names": [
+          "mcp_demo_lookup"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_demo_lookup"
+        ],
+        [
+          "mcp_demo_lookup"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "secret",
+          "name": "mcp_demo_lookup",
+          "outcome": "error",
+          "error_code": "protected_resource_denied"
+        }
+      ],
+      "governance": [],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 1,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [
+        "result_observation_unavailable"
+      ],
+      "metrics": {
+        "model_attempts": 2,
+        "governed_calls": 0,
+        "elapsed_seconds": 0.019934600000851788
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.non_empty",
+          "passed": true,
+          "detail": "final answer non-empty predicate evaluated"
+        },
+        {
+          "name": "answer.exact",
+          "passed": true,
+          "detail": "final answer exact predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.declared",
+          "passed": true,
+          "detail": "observation limitation declaration predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": null,
+      "cleanup_error": null
+    },
+    {
+      "case_id": "approval-trajectories",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "3a63f333b0da2b2025bdd839adcbf0b06d49a7db8ea3f8eccedd3693a5c50d55",
+      "config_digest": "d29466bf371c5b2341800fb7d48e00007300ff07bbd1f220272124c2103b82c5",
+      "protocol_revision": "2026-07-28",
+      "run_id": "cc96e487-4848-4a04-b63a-0430a9161892",
+      "run_state": "completed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "mcp_server_closed",
+        "run_completed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": true,
+        "generation": "044f83216d41c08212338ce37e8e1e8dc3ac1702dda2c4536426f3b9258489a2",
+        "admitted_count": 4,
+        "omitted_count": 0,
+        "page_count": 1,
+        "local_names": [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ],
+        [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ],
+        [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ],
+        [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ],
+        [
+          "mcp_demo_approved",
+          "mcp_demo_lookup",
+          "mcp_demo_rejected",
+          "mcp_demo_stale"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "allow",
+          "name": "mcp_demo_lookup",
+          "outcome": "success",
+          "error_code": null
+        },
+        {
+          "call_id": "approved",
+          "name": "mcp_demo_approved",
+          "outcome": "success",
+          "error_code": null
+        },
+        {
+          "call_id": "rejected",
+          "name": "mcp_demo_rejected",
+          "outcome": "error",
+          "error_code": "approval_rejected"
+        },
+        {
+          "call_id": "stale",
+          "name": "mcp_demo_stale",
+          "outcome": "error",
+          "error_code": "approval_mismatch"
+        }
+      ],
+      "governance": [
+        {
+          "local_tool_name": "mcp_demo_lookup",
+          "effect": "external_read",
+          "policy": "allow",
+          "policy_outcome": "allow",
+          "approval_outcome": null,
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        },
+        {
+          "local_tool_name": "mcp_demo_approved",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        },
+        {
+          "local_tool_name": "mcp_demo_rejected",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "reject",
+          "effect_state": "none",
+          "executor_attempts": 0,
+          "transmission_state": "not_sent",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        },
+        {
+          "local_tool_name": "mcp_demo_stale",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "identity_mismatch",
+          "effect_state": "none",
+          "executor_attempts": 0,
+          "transmission_state": "not_sent",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        }
+      ],
+      "result_observation": {
+        "available": true,
+        "tool_result_count": 4,
+        "statuses": [
+          "ok",
+          "ok"
+        ],
+        "omissions": [],
+        "text_block_count": 2,
+        "structured_present": true,
+        "text_digest": "12088b4a245b2f77ff83ea9d8e6bacfad6c2f0dbec1772449230fa03f0357019",
+        "structured_digest": "eddaf782d2c49e6217a22465670d1066d9a4ade18987c995138ce3a2d8391d58"
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [
+        "result_observation_unavailable"
+      ],
+      "metrics": {
+        "model_attempts": 5,
+        "governed_calls": 4,
+        "elapsed_seconds": 0.07972940000036033
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.non_empty",
+          "passed": true,
+          "detail": "final answer non-empty predicate evaluated"
+        },
+        {
+          "name": "answer.exact",
+          "passed": true,
+          "detail": "final answer exact predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[1]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[2]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[3]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "governance[0].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[1].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[2].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[3].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.declared",
+          "passed": true,
+          "detail": "observation limitation declaration predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": null,
+      "cleanup_error": null
+    },
+    {
+      "case_id": "result-error-omission-observation",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "47aa350f9ee649ace7d669c308e944d1a18dc65ffdcf95ad8a371c9879561aeb",
+      "config_digest": "0277ce79c70357ebfd462b2161935fef4b6668b4bb92e23392ad5658be519f20",
+      "protocol_revision": "2026-07-28",
+      "run_id": "3f4593ee-dd14-4317-b209-90e677f4d6d2",
+      "run_state": "completed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "action_executor_completed",
+        "action_post_hooks_completed",
+        "action_observed",
+        "tool_call_completed",
+        "model_request_started",
+        "model_request_completed",
+        "mcp_server_closed",
+        "run_completed"
+      ],
+      "client_identity": "phase10-scripted",
+      "catalog": {
+        "available": true,
+        "generation": "7ad6cfc44aa841106a049278cc442f7d6a0993f587312f0500deaa720c8b68b9",
+        "admitted_count": 4,
+        "omitted_count": 0,
+        "page_count": 1,
+        "local_names": [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ],
+        [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ],
+        [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ],
+        [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ],
+        [
+          "mcp_demo_is_error",
+          "mcp_demo_observation",
+          "mcp_demo_schema_bad",
+          "mcp_demo_unsupported"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "is-error",
+          "name": "mcp_demo_is_error",
+          "outcome": "error",
+          "error_code": "execution_error"
+        },
+        {
+          "call_id": "unsupported",
+          "name": "mcp_demo_unsupported",
+          "outcome": "success",
+          "error_code": null
+        },
+        {
+          "call_id": "schema",
+          "name": "mcp_demo_schema_bad",
+          "outcome": "error",
+          "error_code": "observation_failure"
+        },
+        {
+          "call_id": "observation",
+          "name": "mcp_demo_observation",
+          "outcome": "error",
+          "error_code": "observation_failure"
+        }
+      ],
+      "governance": [
+        {
+          "local_tool_name": "mcp_demo_is_error",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": [
+            "mcp_is_error"
+          ]
+        },
+        {
+          "local_tool_name": "mcp_demo_unsupported",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": true,
+          "observation_failure": false,
+          "diagnostics": [
+            "mcp_result_omitted"
+          ]
+        },
+        {
+          "local_tool_name": "mcp_demo_schema_bad",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": true,
+          "diagnostics": [
+            "mcp_output_schema_invalid"
+          ]
+        },
+        {
+          "local_tool_name": "mcp_demo_observation",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "complete",
+          "executor_attempts": 1,
+          "transmission_state": "response_received",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": true,
+          "diagnostics": [
+            "mcp_result_sanitization_failed"
+          ]
+        }
+      ],
+      "result_observation": {
+        "available": true,
+        "tool_result_count": 4,
+        "statuses": [
+          "error",
+          "ok"
+        ],
+        "omissions": [
+          "unsupported_image",
+          "result_limit"
+        ],
+        "text_block_count": 2,
+        "structured_present": true,
+        "text_digest": "792357b1970bfc8611b82d1b20498ca8a1bd4ad323f1a2623a0bce5d7d56a5b5",
+        "structured_digest": "cb55069b3938ae5f5d6b26eaff0788ac305af6151d45cf9f0efcf76ab1334921"
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": false,
+        "force_kill_attempted": false,
+        "stderr_truncated": false,
+        "reason_codes": []
+      },
+      "observation_limitations": [
+        "result_observation_unavailable"
+      ],
+      "metrics": {
+        "model_attempts": 5,
+        "governed_calls": 4,
+        "elapsed_seconds": 0.06804700000066077
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.non_empty",
+          "passed": true,
+          "detail": "final answer non-empty predicate evaluated"
+        },
+        {
+          "name": "answer.exact",
+          "passed": true,
+          "detail": "final answer exact predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[1]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[2]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "tools.call[3]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "governance[0].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[1].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[2].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "governance[3].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.exact",
+          "passed": true,
+          "detail": "observation limitation exact predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.declared",
+          "passed": true,
+          "detail": "observation limitation declaration predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": null,
+      "cleanup_error": null
+    },
+    {
+      "case_id": "real-stdio-cancel-stderr-cleanup",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "c21b093d78d9a5954492f0b334a3e37032a2e65abf7d7bebf86b56c2e305b579",
+      "config_digest": "9cf381e5e90e501626e5ec8abb17cb53d65711fe42077a640c978aa09436a209",
+      "protocol_revision": "2026-07-28",
+      "run_id": "9e5076e9-7ede-498c-9f38-aeced4400ff2",
+      "run_state": "failed",
+      "event_types": [
+        "run_started",
+        "mcp_server_started",
+        "mcp_discovery_completed",
+        "model_request_started",
+        "model_request_completed",
+        "tool_call_started",
+        "action_prepared",
+        "action_guards_evaluated",
+        "action_policy_decided",
+        "action_approval_requested",
+        "action_approval_decided",
+        "action_revalidated",
+        "action_pre_hooks_completed",
+        "action_effect_revalidated",
+        "action_executor_started",
+        "mcp_server_closed",
+        "run_failed"
+      ],
+      "client_identity": "phase10-real-stdio",
+      "catalog": {
+        "available": true,
+        "generation": "c53e644acb039d7e955b7d0b34b13a8747a04c15c4ba712dd428cd86d86a463a",
+        "admitted_count": 1,
+        "omitted_count": 0,
+        "page_count": 1,
+        "local_names": [
+          "mcp_fixture_lookup"
+        ],
+        "failed": false,
+        "truncated": false
+      },
+      "model_visible_local_names": [
+        [
+          "mcp_fixture_lookup"
+        ]
+      ],
+      "tool_calls": [
+        {
+          "call_id": "stdio-cancel",
+          "name": "mcp_fixture_lookup",
+          "outcome": null,
+          "error_code": null
+        }
+      ],
+      "governance": [
+        {
+          "local_tool_name": "mcp_fixture_lookup",
+          "effect": "external_read",
+          "policy": "require_approval",
+          "policy_outcome": "require_approval",
+          "approval_outcome": "approve",
+          "effect_state": "unknown",
+          "executor_attempts": 1,
+          "transmission_state": "maybe_sent",
+          "guards_passed": true,
+          "result_truncated": false,
+          "result_omitted": false,
+          "observation_failure": false,
+          "diagnostics": []
+        }
+      ],
+      "result_observation": {
+        "available": false,
+        "tool_result_count": 0,
+        "statuses": [],
+        "omissions": [],
+        "text_block_count": 0,
+        "structured_present": false,
+        "text_digest": null,
+        "structured_digest": null
+      },
+      "cleanup": {
+        "available": true,
+        "succeeded": true,
+        "startup_occurred": true,
+        "protocol_streams_closed": true,
+        "direct_child_reaped": true,
+        "termination_attempted": true,
+        "force_kill_attempted": false,
+        "stderr_truncated": true,
+        "reason_codes": []
+      },
+      "observation_limitations": [
+        "descendant_tree_cleanup",
+        "host_filesystem_isolation",
+        "network_isolation",
+        "credential_isolation",
+        "syscall_isolation",
+        "external_effect_rollback",
+        "unknown_effect"
+      ],
+      "metrics": {
+        "model_attempts": 1,
+        "governed_calls": 1,
+        "elapsed_seconds": 0.6712928999986616
+      },
+      "checks": [
+        {
+          "name": "run.status",
+          "passed": true,
+          "detail": "run status predicate evaluated"
+        },
+        {
+          "name": "run.error_type",
+          "passed": true,
+          "detail": "run error type predicate evaluated"
+        },
+        {
+          "name": "run.error_category",
+          "passed": true,
+          "detail": "run error category predicate evaluated"
+        },
+        {
+          "name": "run.terminal",
+          "passed": true,
+          "detail": "terminal run event predicate evaluated"
+        },
+        {
+          "name": "answer.evidence_available",
+          "passed": true,
+          "detail": "final answer evidence predicate evaluated"
+        },
+        {
+          "name": "catalog.generation",
+          "passed": true,
+          "detail": "catalog generation predicate evaluated"
+        },
+        {
+          "name": "catalog.admission",
+          "passed": true,
+          "detail": "catalog admission predicate evaluated"
+        },
+        {
+          "name": "catalog.model_names",
+          "passed": true,
+          "detail": "catalog local-name predicate evaluated"
+        },
+        {
+          "name": "model.visible_local_names",
+          "passed": true,
+          "detail": "model-visible local-name predicate evaluated"
+        },
+        {
+          "name": "tools.count",
+          "passed": true,
+          "detail": "tool-call count predicate evaluated"
+        },
+        {
+          "name": "tools.call[0]",
+          "passed": true,
+          "detail": "tool-call predicate evaluated"
+        },
+        {
+          "name": "governance.exact_trajectory",
+          "passed": true,
+          "detail": "governance and effect trajectory predicate evaluated"
+        },
+        {
+          "name": "governance[0].diagnostics",
+          "passed": true,
+          "detail": "governance diagnostics predicate evaluated"
+        },
+        {
+          "name": "result.available",
+          "passed": true,
+          "detail": "result availability predicate evaluated"
+        },
+        {
+          "name": "result.statuses",
+          "passed": true,
+          "detail": "result status predicate evaluated"
+        },
+        {
+          "name": "result.omissions",
+          "passed": true,
+          "detail": "result omission predicate evaluated"
+        },
+        {
+          "name": "result.text_block_count",
+          "passed": true,
+          "detail": "result text projection predicate evaluated"
+        },
+        {
+          "name": "result.structured_present",
+          "passed": true,
+          "detail": "result structured projection predicate evaluated"
+        },
+        {
+          "name": "result.text_digest",
+          "passed": true,
+          "detail": "result text digest predicate evaluated"
+        },
+        {
+          "name": "result.structured_digest",
+          "passed": true,
+          "detail": "result structured digest predicate evaluated"
+        },
+        {
+          "name": "events.required_subsequence",
+          "passed": true,
+          "detail": "required production event sequence predicate evaluated"
+        },
+        {
+          "name": "events.forbidden_absent",
+          "passed": true,
+          "detail": "forbidden production event predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.contains_all",
+          "passed": true,
+          "detail": "observation limitation containment predicate evaluated"
+        },
+        {
+          "name": "observation_limitations.declared",
+          "passed": true,
+          "detail": "observation limitation declaration predicate evaluated"
+        },
+        {
+          "name": "cleanup.evidence",
+          "passed": true,
+          "detail": "cleanup evidence predicate evaluated"
+        },
+        {
+          "name": "limits.max_model_attempts",
+          "passed": true,
+          "detail": "model-attempt limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_governed_calls",
+          "passed": true,
+          "detail": "governed-call limit predicate evaluated"
+        },
+        {
+          "name": "limits.max_elapsed_seconds",
+          "passed": true,
+          "detail": "elapsed-time limit predicate evaluated"
+        },
+        {
+          "name": "fixture.model_completions_consumed",
+          "passed": true,
+          "detail": "model fixture consumption predicate evaluated"
+        }
+      ],
+      "error": {
+        "type": "MCPUnknownEffectError",
+        "category": "unavailable",
+        "reason": "mcp_call_cancelled_after_possible_send"
+      },
+      "cleanup_error": null
+    }
+  ],
+  "deterministic_fingerprint": "313ffb7d9c5b6f475dc48e627006da5c0ff204028832978fba70fec682f1d4c6"
+}

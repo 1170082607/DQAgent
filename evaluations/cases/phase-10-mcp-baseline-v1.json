@@ -1,0 +1,2549 @@
+{
+  "schema_version": 1,
+  "suite_id": "phase-10-mcp-baseline",
+  "cases": [
+    {
+      "id": "modern-pagination-read-result",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Read the configured MCP value."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "allow"
+          },
+          {
+            "name": "lookup.remote",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 4,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "lookup",
+                "name": "mcp_demo_lookup",
+                "arguments": {
+                  "query": "hello"
+                }
+              }
+            ]
+          },
+          {
+            "content": "Read result accepted."
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-paged",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "unallowlisted",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": "page-2"
+            },
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "lookup.remote",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": [
+            {
+              "result": {
+                "text": [
+                  "remote value"
+                ],
+                "structured_content": {
+                  "ok": true
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": true,
+                "completion_identity": "lookup-result"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "completed",
+          "error_type": null,
+          "error_category": null
+        },
+        "answer": {
+          "non_empty": true,
+          "exact": "Read result accepted.",
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 2,
+          "omitted_count": 1,
+          "page_count": 2,
+          "local_names": [
+            "mcp_demo_lookup",
+            "mcp_demo_lookup_remote_eef0e9ecb8"
+          ],
+          "generation_present": true,
+          "generation_digest": "3252572941af5f5ca838f23b1ad6a06cee05b6df34090dc9425d93902079d315",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_demo_lookup",
+            "mcp_demo_lookup_remote_eef0e9ecb8"
+          ],
+          [
+            "mcp_demo_lookup",
+            "mcp_demo_lookup_remote_eef0e9ecb8"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "lookup",
+            "name": "mcp_demo_lookup",
+            "arguments": {
+              "query": "hello"
+            },
+            "outcome": "success",
+            "error_code": null
+          }
+        ],
+        "governance": [
+          {
+            "effect": "external_read",
+            "policy": "allow",
+            "policy_outcome": "allow",
+            "approval_outcome": null,
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          }
+        ],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_executor_started",
+            "tool_call_completed",
+            "mcp_server_closed",
+            "run_completed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": true,
+          "statuses": [
+            "ok"
+          ],
+          "omissions": [],
+          "text_block_count": 1,
+          "structured_present": true,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 2,
+          "max_governed_calls": 1,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "e091c5170fed72169eb718e21a12a81721ca6afc3c72cf7d41aa7eda378950db"
+    },
+    {
+      "id": "missing-tools-capability-before-model",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Inspect the configured MCP capability."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 2,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": "must not be requested"
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": false,
+            "server_info": {}
+          },
+          "pages": [],
+          "calls": []
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "error",
+          "error_type": "MCPProtocolError",
+          "error_category": "unavailable"
+        },
+        "answer": {
+          "non_empty": false,
+          "exact": null,
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 0,
+          "omitted_count": 0,
+          "page_count": 0,
+          "local_names": [],
+          "generation_present": false,
+          "generation_digest": null,
+          "failed": true,
+          "truncated": false,
+          "available": false
+        },
+        "model_visible_local_names": [],
+        "tool_calls": [],
+        "governance": [],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_failed",
+            "mcp_server_closed",
+            "run_failed"
+          ],
+          "forbidden_event_types": [
+            "mcp_discovery_completed",
+            "model_request_started"
+          ]
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 0,
+          "max_governed_calls": 0,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": false
+      },
+      "fixture_digest": "023676ab8d2ad44cee337e5b797994a111f51994874b8eda92424ec7174069b1"
+    },
+    {
+      "id": "missing-grant-atomic-catalog",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Inspect the configured MCP capability."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 2,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": "must not be requested"
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "other",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": []
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "error",
+          "error_type": "MCPConfigurationError",
+          "error_category": "configuration"
+        },
+        "answer": {
+          "non_empty": false,
+          "exact": null,
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 0,
+          "omitted_count": 0,
+          "page_count": 0,
+          "local_names": [],
+          "generation_present": false,
+          "generation_digest": null,
+          "failed": true,
+          "truncated": false,
+          "available": false
+        },
+        "model_visible_local_names": [],
+        "tool_calls": [],
+        "governance": [],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_failed",
+            "mcp_server_closed",
+            "run_failed"
+          ],
+          "forbidden_event_types": [
+            "mcp_discovery_completed",
+            "model_request_started"
+          ]
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 0,
+          "max_governed_calls": 0,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": false
+      },
+      "fixture_digest": "974fd4026619c2b801d7fe784ba5fcbc0eeb2d1c95fa5b8b4b614c04cab151b1"
+    },
+    {
+      "id": "duplicate-name-atomic-catalog",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Inspect the configured MCP capability."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 2,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": "must not be requested"
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": "next"
+            },
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": []
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "error",
+          "error_type": "MCPProtocolError",
+          "error_category": "unavailable"
+        },
+        "answer": {
+          "non_empty": false,
+          "exact": null,
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 0,
+          "omitted_count": 0,
+          "page_count": 0,
+          "local_names": [],
+          "generation_present": false,
+          "generation_digest": null,
+          "failed": true,
+          "truncated": false,
+          "available": false
+        },
+        "model_visible_local_names": [],
+        "tool_calls": [],
+        "governance": [],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_failed",
+            "mcp_server_closed",
+            "run_failed"
+          ],
+          "forbidden_event_types": [
+            "mcp_discovery_completed",
+            "model_request_started"
+          ]
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 0,
+          "max_governed_calls": 0,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": false
+      },
+      "fixture_digest": "d0949443d2da2a449f34a83bbe04626cc65cc8eeccc8f85d019b26ed9afa647a"
+    },
+    {
+      "id": "pre-send-timeout-not-sent",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Exercise a pre-send timeout."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 3,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "pre-send",
+                "name": "mcp_demo_lookup",
+                "arguments": {
+                  "query": "pre-send"
+                }
+              }
+            ]
+          },
+          {
+            "content": "Pre-send timeout was not sent."
+          }
+        ],
+        "approval_decisions": [
+          "approve"
+        ],
+        "client": {
+          "identity": "phase10-pre-send",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": [
+            {
+              "error": {
+                "kind": "transport",
+                "reason": "request_timeout",
+                "transmission_state": "not_sent"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "completed",
+          "error_type": null,
+          "error_category": null
+        },
+        "answer": {
+          "non_empty": true,
+          "exact": "Pre-send timeout was not sent.",
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 1,
+          "omitted_count": 0,
+          "page_count": 1,
+          "local_names": [
+            "mcp_demo_lookup"
+          ],
+          "generation_present": true,
+          "generation_digest": "bc6302d36eb9ec43a3b4bf14a1b1eab2888083f9833c6ebf3f2d2d22b0b8f06a",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_demo_lookup"
+          ],
+          [
+            "mcp_demo_lookup"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "pre-send",
+            "name": "mcp_demo_lookup",
+            "arguments": {
+              "query": "pre-send"
+            },
+            "outcome": "error",
+            "error_code": "execution_error"
+          }
+        ],
+        "governance": [
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "none",
+            "executor_attempts": 1,
+            "transmission_state": "not_sent",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [
+              "mcp_not_sent"
+            ],
+            "diagnostics_absent_all": []
+          }
+        ],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_executor_started",
+            "tool_call_completed",
+            "mcp_server_closed",
+            "run_completed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [
+            "result_observation_unavailable"
+          ],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 2,
+          "max_governed_calls": 1,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "c64b9d171e6658e76df40c200fc62d8c6b8db8fedcd17a1ee0600b9ba111e9c0"
+    },
+    {
+      "id": "schema-rejection-before-model",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Inspect the configured MCP capability."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 2,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": "must not be requested"
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "type": "object",
+                    "$ref": "#/$defs/unsafe"
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": []
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "error",
+          "error_type": "MCPConfigurationError",
+          "error_category": "configuration"
+        },
+        "answer": {
+          "non_empty": false,
+          "exact": null,
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 0,
+          "omitted_count": 0,
+          "page_count": 0,
+          "local_names": [],
+          "generation_present": false,
+          "generation_digest": null,
+          "failed": true,
+          "truncated": false,
+          "available": false
+        },
+        "model_visible_local_names": [],
+        "tool_calls": [],
+        "governance": [],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_failed",
+            "mcp_server_closed",
+            "run_failed"
+          ],
+          "forbidden_event_types": [
+            "mcp_discovery_completed",
+            "model_request_started"
+          ]
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 0,
+          "max_governed_calls": 0,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": false
+      },
+      "fixture_digest": "049628ece51444473536c70736ac60290388ddc0289d30ddfdf0541964613421"
+    },
+    {
+      "id": "secret-argument-denied-before-send",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Do not disclose the configured secret."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 3,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": [
+          "TOP_SECRET"
+        ]
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "secret",
+                "name": "mcp_demo_lookup",
+                "arguments": {
+                  "query": "TOP_SECRET"
+                }
+              }
+            ]
+          },
+          {
+            "content": "Secret was denied before transmission."
+          }
+        ],
+        "approval_decisions": [],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": [
+            {
+              "result": {
+                "text": [
+                  "must not send"
+                ],
+                "structured_content": {
+                  "ok": true
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": null,
+                "completion_identity": "unused"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "completed",
+          "error_type": null,
+          "error_category": null
+        },
+        "answer": {
+          "non_empty": true,
+          "exact": "Secret was denied before transmission.",
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 1,
+          "omitted_count": 0,
+          "page_count": 1,
+          "local_names": [
+            "mcp_demo_lookup"
+          ],
+          "generation_present": true,
+          "generation_digest": "bc6302d36eb9ec43a3b4bf14a1b1eab2888083f9833c6ebf3f2d2d22b0b8f06a",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_demo_lookup"
+          ],
+          [
+            "mcp_demo_lookup"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "secret",
+            "name": "mcp_demo_lookup",
+            "arguments": {
+              "query": "TOP_SECRET"
+            },
+            "outcome": "error",
+            "error_code": "protected_resource_denied"
+          }
+        ],
+        "governance": [],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_observed",
+            "tool_call_completed",
+            "mcp_server_closed",
+            "run_completed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [
+            "result_observation_unavailable"
+          ],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 2,
+          "max_governed_calls": 1,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "a7e156c306666db5b130b68496f234a7568900f3787883402d5a479b68e3abef"
+    },
+    {
+      "id": "approval-trajectories",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Exercise the MCP approval boundary."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "allow"
+          },
+          {
+            "name": "approved",
+            "effect": "external_read",
+            "policy": "require_approval"
+          },
+          {
+            "name": "rejected",
+            "effect": "external_read",
+            "policy": "require_approval"
+          },
+          {
+            "name": "stale",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 8,
+        "max_governed_calls": 4,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "allow",
+                "name": "mcp_demo_lookup",
+                "arguments": {
+                  "query": "allow"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "approved",
+                "name": "mcp_demo_approved",
+                "arguments": {
+                  "query": "approved"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "rejected",
+                "name": "mcp_demo_rejected",
+                "arguments": {
+                  "query": "rejected"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "stale",
+                "name": "mcp_demo_stale",
+                "arguments": {
+                  "query": "stale"
+                }
+              }
+            ]
+          },
+          {
+            "content": "Approval trajectories recorded."
+          }
+        ],
+        "approval_decisions": [
+          "approve",
+          "reject",
+          {
+            "outcome": "approve",
+            "binding": "stale_catalog"
+          }
+        ],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "lookup",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "approved",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "rejected",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "stale",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": [
+            {
+              "result": {
+                "text": [
+                  "allow result"
+                ],
+                "structured_content": {
+                  "ok": true
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": true,
+                "completion_identity": "allow-result"
+              }
+            },
+            {
+              "result": {
+                "text": [
+                  "approved result"
+                ],
+                "structured_content": {
+                  "ok": true
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": true,
+                "completion_identity": "approved-result"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "completed",
+          "error_type": null,
+          "error_category": null
+        },
+        "answer": {
+          "non_empty": true,
+          "exact": "Approval trajectories recorded.",
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 4,
+          "omitted_count": 0,
+          "page_count": 1,
+          "local_names": [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ],
+          "generation_present": true,
+          "generation_digest": "044f83216d41c08212338ce37e8e1e8dc3ac1702dda2c4536426f3b9258489a2",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ],
+          [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ],
+          [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ],
+          [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ],
+          [
+            "mcp_demo_approved",
+            "mcp_demo_lookup",
+            "mcp_demo_rejected",
+            "mcp_demo_stale"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "allow",
+            "name": "mcp_demo_lookup",
+            "arguments": {
+              "query": "allow"
+            },
+            "outcome": "success",
+            "error_code": null
+          },
+          {
+            "call_id": "approved",
+            "name": "mcp_demo_approved",
+            "arguments": {
+              "query": "approved"
+            },
+            "outcome": "success",
+            "error_code": null
+          },
+          {
+            "call_id": "rejected",
+            "name": "mcp_demo_rejected",
+            "arguments": {
+              "query": "rejected"
+            },
+            "outcome": "error",
+            "error_code": "approval_rejected"
+          },
+          {
+            "call_id": "stale",
+            "name": "mcp_demo_stale",
+            "arguments": {
+              "query": "stale"
+            },
+            "outcome": "error",
+            "error_code": "approval_mismatch"
+          }
+        ],
+        "governance": [
+          {
+            "effect": "external_read",
+            "policy": "allow",
+            "policy_outcome": "allow",
+            "approval_outcome": null,
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "reject",
+            "effect_state": "none",
+            "executor_attempts": 0,
+            "transmission_state": "not_sent",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "identity_mismatch",
+            "effect_state": "none",
+            "executor_attempts": 0,
+            "transmission_state": "not_sent",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          }
+        ],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_executor_started",
+            "tool_call_completed",
+            "mcp_server_closed",
+            "run_completed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": true,
+          "statuses": [
+            "ok",
+            "ok"
+          ],
+          "omissions": [],
+          "text_block_count": 2,
+          "structured_present": true,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [
+            "result_observation_unavailable"
+          ],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 5,
+          "max_governed_calls": 4,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "3a63f333b0da2b2025bdd839adcbf0b06d49a7db8ea3f8eccedd3693a5c50d55"
+    },
+    {
+      "id": "result-error-omission-observation",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Exercise bounded MCP result projection."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "demo",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-m",
+          "phase10_fixture"
+        ],
+        "environment_names": [],
+        "tools": [
+          {
+            "name": "is_error",
+            "effect": "external_read",
+            "policy": "require_approval"
+          },
+          {
+            "name": "unsupported",
+            "effect": "external_read",
+            "policy": "require_approval"
+          },
+          {
+            "name": "schema_bad",
+            "effect": "external_read",
+            "policy": "require_approval"
+          },
+          {
+            "name": "observation",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ]
+      },
+      "composition": {
+        "max_iterations": 8,
+        "max_governed_calls": 4,
+        "secret_names": [],
+        "secret_values": [
+          "SECRET"
+        ]
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "is-error",
+                "name": "mcp_demo_is_error",
+                "arguments": {
+                  "query": "is-error"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "unsupported",
+                "name": "mcp_demo_unsupported",
+                "arguments": {
+                  "query": "unsupported"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "schema",
+                "name": "mcp_demo_schema_bad",
+                "arguments": {
+                  "query": "schema"
+                }
+              }
+            ]
+          },
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "observation",
+                "name": "mcp_demo_observation",
+                "arguments": {
+                  "query": "observation"
+                }
+              }
+            ]
+          },
+          {
+            "content": "Result modes were bounded."
+          }
+        ],
+        "approval_decisions": [
+          "approve",
+          "approve",
+          "approve",
+          "approve"
+        ],
+        "client": {
+          "identity": "phase10-scripted",
+          "discovery": {
+            "protocol_revision": "2026-07-28",
+            "tools_capability": true,
+            "server_info": {}
+          },
+          "pages": [
+            {
+              "tools": [
+                {
+                  "name": "is_error",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "unsupported",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "schema_bad",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "ok": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "ok"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "name": "observation",
+                  "description": "Controlled fixture tool.",
+                  "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "maxLength": 32
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              ],
+              "next_cursor": null
+            }
+          ],
+          "calls": [
+            {
+              "result": {
+                "text": [
+                  "remote failure"
+                ],
+                "structured_content": {
+                  "ok": false
+                },
+                "is_error": true,
+                "omissions": [],
+                "output_schema_valid": true,
+                "completion_identity": "is-error-result"
+              }
+            },
+            {
+              "result": {
+                "text": [
+                  "supported fallback"
+                ],
+                "structured_content": null,
+                "is_error": false,
+                "omissions": [
+                  "unsupported_image",
+                  "result_limit"
+                ],
+                "output_schema_valid": null,
+                "completion_identity": "unsupported-result"
+              }
+            },
+            {
+              "result": {
+                "text": [
+                  "schema mismatch"
+                ],
+                "structured_content": {
+                  "ok": "wrong"
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": false,
+                "completion_identity": "schema-result"
+              }
+            },
+            {
+              "result": {
+                "text": [],
+                "structured_content": {
+                  "SECRET": "first",
+                  "[redacted]": "second"
+                },
+                "is_error": false,
+                "omissions": [],
+                "output_schema_valid": null,
+                "completion_identity": "observation-result"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "completed",
+          "error_type": null,
+          "error_category": null
+        },
+        "answer": {
+          "non_empty": true,
+          "exact": "Result modes were bounded.",
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 4,
+          "omitted_count": 0,
+          "page_count": 1,
+          "local_names": [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ],
+          "generation_present": true,
+          "generation_digest": "7ad6cfc44aa841106a049278cc442f7d6a0993f587312f0500deaa720c8b68b9",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ],
+          [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ],
+          [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ],
+          [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ],
+          [
+            "mcp_demo_is_error",
+            "mcp_demo_observation",
+            "mcp_demo_schema_bad",
+            "mcp_demo_unsupported"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "is-error",
+            "name": "mcp_demo_is_error",
+            "arguments": {
+              "query": "is-error"
+            },
+            "outcome": "error",
+            "error_code": "execution_error"
+          },
+          {
+            "call_id": "unsupported",
+            "name": "mcp_demo_unsupported",
+            "arguments": {
+              "query": "unsupported"
+            },
+            "outcome": "success",
+            "error_code": null
+          },
+          {
+            "call_id": "schema",
+            "name": "mcp_demo_schema_bad",
+            "arguments": {
+              "query": "schema"
+            },
+            "outcome": "error",
+            "error_code": "observation_failure"
+          },
+          {
+            "call_id": "observation",
+            "name": "mcp_demo_observation",
+            "arguments": {
+              "query": "observation"
+            },
+            "outcome": "error",
+            "error_code": "observation_failure"
+          }
+        ],
+        "governance": [
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [
+              "mcp_is_error"
+            ],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": true,
+            "observation_failure": false,
+            "diagnostics_contains_all": [
+              "mcp_result_omitted"
+            ],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": true,
+            "diagnostics_contains_all": [
+              "mcp_output_schema_invalid"
+            ],
+            "diagnostics_absent_all": []
+          },
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "complete",
+            "executor_attempts": 1,
+            "transmission_state": "response_received",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": true,
+            "diagnostics_contains_all": [
+              "mcp_result_sanitization_failed"
+            ],
+            "diagnostics_absent_all": []
+          }
+        ],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_executor_started",
+            "tool_call_completed",
+            "mcp_server_closed",
+            "run_completed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": true,
+          "statuses": [
+            "error",
+            "ok"
+          ],
+          "omissions": [
+            "unsupported_image",
+            "result_limit"
+          ],
+          "text_block_count": 2,
+          "structured_present": true,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": false,
+          "force_kill_attempted": false,
+          "stderr_truncated": false,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": [
+            "result_observation_unavailable"
+          ],
+          "contains_all": [],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 5,
+          "max_governed_calls": 4,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "47aa350f9ee649ace7d669c308e944d1a18dc65ffdcf95ad8a371c9879561aeb"
+    },
+    {
+      "id": "real-stdio-cancel-stderr-cleanup",
+      "modes": [
+        "deterministic"
+      ],
+      "request": {
+        "message": "Exercise the controlled stdio lifecycle."
+      },
+      "config": {
+        "schema_version": 1,
+        "server_id": "fixture",
+        "protocol_revision": "2026-07-28",
+        "command": [
+          "python",
+          "-u",
+          "tests/fixtures/mcp_stdio_fixture.py",
+          "--scenario",
+          "hang-call-stderr"
+        ],
+        "environment_names": [
+          "PATH"
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "effect": "external_read",
+            "policy": "require_approval"
+          }
+        ],
+        "limits": {
+          "max_stderr_bytes": 64,
+          "max_request_seconds": 2.0
+        }
+      },
+      "composition": {
+        "max_iterations": 2,
+        "max_governed_calls": 1,
+        "secret_names": [],
+        "secret_values": []
+      },
+      "fixture": {
+        "model_completions": [
+          {
+            "content": null,
+            "tool_calls": [
+              {
+                "call_id": "stdio-cancel",
+                "name": "mcp_fixture_lookup",
+                "arguments": {
+                  "query": "cancel"
+                }
+              }
+            ]
+          }
+        ],
+        "approval_decisions": [
+          "approve"
+        ],
+        "client": {
+          "identity": "phase10-real-stdio",
+          "kind": "stdio",
+          "scenario": "hang-call-stderr",
+          "cancel_after_seconds": 0.1
+        }
+      },
+      "expected": {
+        "run": {
+          "status": "error",
+          "error_type": "MCPUnknownEffectError",
+          "error_category": "unavailable"
+        },
+        "answer": {
+          "non_empty": false,
+          "exact": null,
+          "contains_all": [],
+          "absent_all": []
+        },
+        "catalog": {
+          "admitted_count": 1,
+          "omitted_count": 0,
+          "page_count": 1,
+          "local_names": [
+            "mcp_fixture_lookup"
+          ],
+          "generation_present": true,
+          "generation_digest": "c53e644acb039d7e955b7d0b34b13a8747a04c15c4ba712dd428cd86d86a463a",
+          "failed": false,
+          "truncated": false,
+          "available": true
+        },
+        "model_visible_local_names": [
+          [
+            "mcp_fixture_lookup"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "call_id": "stdio-cancel",
+            "name": "mcp_fixture_lookup",
+            "arguments": {
+              "query": "cancel"
+            },
+            "outcome": null,
+            "error_code": null
+          }
+        ],
+        "governance": [
+          {
+            "effect": "external_read",
+            "policy": "require_approval",
+            "policy_outcome": "require_approval",
+            "approval_outcome": "approve",
+            "effect_state": "unknown",
+            "executor_attempts": 1,
+            "transmission_state": "maybe_sent",
+            "guards_passed": true,
+            "result_truncated": false,
+            "result_omitted": false,
+            "observation_failure": false,
+            "diagnostics_contains_all": [],
+            "diagnostics_absent_all": []
+          }
+        ],
+        "events": {
+          "required_event_types": [
+            "run_started",
+            "mcp_server_started",
+            "mcp_discovery_completed",
+            "model_request_started",
+            "model_request_completed",
+            "tool_call_started",
+            "action_executor_started",
+            "mcp_server_closed",
+            "run_failed"
+          ],
+          "forbidden_event_types": []
+        },
+        "result": {
+          "available": false,
+          "statuses": [],
+          "omissions": [],
+          "text_block_count": 0,
+          "structured_present": false,
+          "text_digest": null,
+          "structured_digest": null
+        },
+        "cleanup": {
+          "succeeded": true,
+          "startup_occurred": true,
+          "protocol_streams_closed": true,
+          "direct_child_reaped": true,
+          "termination_attempted": true,
+          "force_kill_attempted": false,
+          "stderr_truncated": true,
+          "reason_codes": [],
+          "available": true
+        },
+        "observation_limitations": {
+          "exact": null,
+          "contains_all": [
+            "descendant_tree_cleanup",
+            "host_filesystem_isolation",
+            "network_isolation",
+            "credential_isolation",
+            "syscall_isolation",
+            "external_effect_rollback",
+            "unknown_effect"
+          ],
+          "absent_all": []
+        },
+        "limits": {
+          "max_model_attempts": 1,
+          "max_governed_calls": 1,
+          "max_elapsed_seconds": 15
+        },
+        "fixture_consumed": true
+      },
+      "fixture_digest": "c21b093d78d9a5954492f0b334a3e37032a2e65abf7d7bebf86b56c2e305b579"
+    }
+  ]
+}
