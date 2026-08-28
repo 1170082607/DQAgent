@@ -294,6 +294,10 @@ MCP standardizes integration; it does not add planning or reasoning ability.
 
 **Outcome:** Make complex work explicit, recoverable, and budgeted.
 
+The bounded v1 implementation contract is in the
+[Phase 11 Detailed Design](phase-11-detailed-design.md), and the normative architecture decision
+is [ADR-0015](adr/0015-coordinate-long-running-work-through-a-durable-task-graph.md).
+
 - Distinguish an in-context checklist from a durable task graph.
 - Implement task dependencies, ownership, status transitions, and stale-work recovery.
 - Compare ReAct, plan-and-execute, and reflection using the Phase 4 evaluation harness.
