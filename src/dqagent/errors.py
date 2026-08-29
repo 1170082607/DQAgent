@@ -88,6 +88,24 @@ class WorkflowExecutionError(DQAgentError):
     """Raised when a workflow node or transition cannot complete."""
 
 
+class TaskError(DQAgentError):
+    """Base error for the provider-neutral task control-plane domain."""
+
+    category = ErrorCategory.CONFIGURATION
+
+
+class TaskValidationError(TaskError, ValueError):
+    """Raised when a task domain value violates a structural invariant."""
+
+
+class PlanAdmissionError(TaskValidationError):
+    """Raised when a transient plan proposal cannot be admitted."""
+
+
+class TaskTransitionError(TaskValidationError):
+    """Raised when a task status transition is invalid or stale."""
+
+
 class CheckpointError(DQAgentError):
     """Raised when durable workflow state cannot be loaded or saved."""
 

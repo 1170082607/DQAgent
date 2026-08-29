@@ -87,10 +87,28 @@ trusted task composition
          -> bounded notification sink
 ```
 
-`TaskService` owns task identity, graph validation, leases, transitions, and aggregate budgets.
-It does not import provider SDKs, execute tools directly, or reinterpret workflow and session
-state. Operation adapters are composed by the application and remain the only bridge from a task
-attempt to an existing execution owner.
+`TaskService` owns the semantic task-control policy: identity validation, graph admission, legal
+transition decisions, recovery classification, and aggregate-budget policy. It does not import
+provider SDKs, execute tools directly, or reinterpret workflow and session state. `TaskStore` owns
+the persistence authority: versioned snapshots, exact identity lookup, local transactions,
+compare-and-swap, lease/fence mutation, and durable budget reservation state. Every store mutation
+carries the expected identity, revision, and fence where applicable, and the store returns a typed
+conflict without a partial update.
+
+The authority split is:
+
+| Concern | `TaskService` | `TaskStore` |
+| --- | --- | --- |
+| Proposal and graph semantics | Validate bounds, allowlists, cycles, dependency and replan policy | Persist an admitted graph and recheck storage invariants |
+| Status and recovery | Classify bounded outcomes and select the permitted task transition | Atomically apply the requested transition with revision/fence checks |
+| Ownership and lease policy | Select the trusted owner and recovery policy | Allocate, validate, and commit the monotonic fence |
+| Aggregate budget | Define dimensions and unknown-usage policy | Reserve, commit, release, or retain unresolved capacity transactionally |
+| Polling and notifications | Build bounded projections after a successful commit | Return committed state; never authorize a transition |
+
+The service never mutates a store outside its atomic methods, and the store never accepts a raw
+model proposal or independently widens executor, policy, approval, limit, or budget authority.
+Operation adapters are composed by the application and remain the only bridge from a task attempt
+to an existing execution owner.
 
 ### 1. Keep task, operation, run, workflow, and session identities separate
 
@@ -99,7 +117,8 @@ Phase 11 will use the following conceptual identities:
 | Identity | Meaning | Durable owner |
 | --- | --- | --- |
 | Task | One logical unit of work in a plan | Task control plane |
-| Operation | One execution attempt for one task | Task control plane plus operation executor |
+| Operation | One submitted operation record for one task attempt | Task control plane plus operation executor |
+| OperationAttempt | One bounded worker attempt identified by a task-local attempt number | Task control plane |
 | Run | One lifecycle-bounded invocation of an executor | `RunCoordinator` |
 | Workflow | Deterministic control-flow execution, when selected by a task | `WorkflowRunner` and `CheckpointStore` |
 | Session | Complete provider-neutral conversation history, when selected by an agent task | `SessionAgentApplication` and `SessionStore` |
@@ -109,9 +128,52 @@ references do not collapse the identities. A `RunContext` is never persisted as 
 task record stores bounded identity and outcome metadata, not an unbounded transcript, model
 context, tool result, or raw external payload.
 
+`PlanId` is unique within the trusted task-store scope. `PlanRevisionId` is the pair
+`(PlanId, revision)`. `TaskId` is unique within a logical plan and is retained when a committed
+task is carried into a later revision; `TaskIdentity` is the exact pair
+`(PlanRevisionId, TaskId)` used for revision-scoped lookup. `OperationId` is a trusted opaque
+identifier for one submitted operation record and is the polling handle target. `AttemptId` is a
+bounded task-local attempt identity `(TaskIdentity, attempt_number)` and is not independently
+model-selectable. A retry or resume creates a new operation and a new attempt number. `RunId`,
+`WorkflowId`, and `SessionId` retain their existing owner-scoped uniqueness and are references
+from an operation, never aliases for the operation itself. Cross-scope lookup requires the exact
+task-store scope and normal application authorization.
+
 This separation makes a task a control-plane record rather than a second agent runtime. It also
 allows a workflow-backed task to resume its workflow without copying workflow state into a task
 database.
+
+An operation has its own bounded status and outcome. The initial operation status vocabulary is
+`accepted`, `running`, `succeeded`, `failed`, `cancelled`, `blocked`, and `stale`. `accepted` is
+the durable pre-worker state. Legal transitions are `accepted -> running|cancelled` and
+`running -> succeeded|failed|cancelled|blocked|stale`; operation terminal states have no outgoing
+transition. `stale` means that this operation attempt lost its lease/fence before a terminal
+commit. It is terminal for that attempt, but it does not make the logical task terminal. A later
+recovery creates a new operation attempt rather than mutating the stale one.
+
+Start and pre-start expiry are mutually exclusive store mutations. If expiry commits while an
+operation remains `accepted`, the store atomically changes the operation and task to `cancelled`
+and releases the reservation. If the durable start commits first, expiry follows the `running`
+to `stale` path and the reservation remains unresolved. An uncertain store result is handled
+conservatively as stale or unresolved; it is never released as proven no-effect.
+
+The operation outcome preserves separate bounded facts for operation status, effect state,
+transport completion when applicable, observation completeness, retry safety, state-owner outcome,
+and stable reason/error codes. Existing domain values remain authoritative: for example,
+`EffectState.NONE/PARTIAL/COMPLETE/UNKNOWN` and MCP
+`NOT_SENT/MAYBE_SENT/RESPONSE_RECEIVED`. A received response does not by itself prove a complete
+effect or complete observation. Unknown or partial effect, unavailable or incomplete required
+observation, and `requires_reconciliation` or `undeclared` retry safety cannot become clean task
+success or an automatic retry.
+
+Clean task success requires a successful operation, complete required observation, no partial or
+unknown effect, a completed or not-applicable state owner, and no unresolved recovery reason.
+`observation_completeness=unavailable` therefore cannot produce clean success. Automatic retry
+requires `retry_safety=safe` and still requires evidence that the operation is retryable; `unsafe`,
+`requires_reconciliation`, and `undeclared` never authorize automatic retry. `unsafe` may be a
+terminal success only when effect, observation, and state-owner evidence are complete and the
+trusted task policy accepts that outcome. `requires_reconciliation` and `undeclared` require an
+explicit recovery decision before terminal success.
 
 ### 2. Represent plans as bounded, versioned task DAGs
 
@@ -128,8 +190,8 @@ Every plan revision must satisfy all of the following:
 - operation kinds and executor references are allowlisted by trusted composition;
 - task inputs and references are bounded and JSON-compatible where persistence requires it;
 - a task becomes `ready` only after every required dependency is `succeeded`;
-- a failed, cancelled, or reconciliation-blocked dependency does not silently release its
-  dependents;
+- a failed, cancelled, or reconciliation-blocked dependency keeps its dependents `pending` with
+  a bounded dependency-blocked reason;
 - a plan revision cannot silently rewrite or remove a completed task;
 - an in-flight operation is not mutated by a replan.
 
@@ -138,11 +200,18 @@ revision. The current task snapshot and completed task identities are carried fo
 The service rejects cycles, ambiguous identity, dependency regressions, and changes that would
 make already committed work appear uncommitted.
 
+A carried task keeps its logical `TaskId` but receives a new revision-scoped `TaskIdentity`.
+Carry-forward records retain the predecessor identity, task-specification digest, terminal facts,
+cumulative attempt count, and bounded budget facts. A completed task may be carried only when its
+specification digest is unchanged; changing or removing completed work is rejected. Replanning is
+rejected while an operation is in flight; a task is carried only after a terminal or explicit
+recovery outcome.
+
 An in-context checklist remains a transient context projection. It may help a model organize the
 current turn, but it is not durable task state unless an application-owned task service validates
 and admits it as a plan revision.
 
-### 3. Make the task store the authority for transitions and ownership
+### 3. Separate semantic policy from atomic task-store commits
 
 Phase 11 will introduce a provider-neutral `TaskStore` boundary. The initial durable adapter will
 be SQLite, with an in-memory adapter for focused tests and ephemeral use. The task schema is
@@ -156,15 +225,35 @@ The store will expose atomic operations for:
 - claiming a ready task;
 - renewing or releasing an ownership lease;
 - recording one operation attempt and its bounded outcome;
+- marking an accepted operation as started under its current revision and fence;
+- committing a terminal operation outcome, task transition, budget settlement, and lease release
+  as one atomic mutation;
 - applying a legal task transition with an expected revision and owner fence;
 - admitting a new plan revision;
+- loading a submitted operation by exact scope and opaque operation identity;
 - identifying and recovering expired leases.
 
-The current task snapshot is the recovery source of truth. A bounded last-error, attempt summary,
-operation handle, budget summary, and transition reason may be retained with it. Phase 11 will not
-introduce unbounded event sourcing or require a durable audit log for every model token.
+The store is the commit authority, not the semantic recovery authority. The service first
+classifies a bounded operation outcome and requests one legal mutation; the store then verifies
+the exact plan/task/operation identity, expected revision, current fence, and transaction
+preconditions before committing it. A store conflict leaves both the task snapshot and the budget
+ledger unchanged. This keeps policy decisions testable without allowing an adapter or model to
+bypass the persistence boundary.
+
+The current task snapshot is the recovery source of truth. It may be accompanied by bounded
+operation records, attempt summaries, operation handles, budget summaries, and transition reasons.
+Phase 11 will not introduce unbounded event sourcing or require a durable audit log for every model
+token.
+
+Every submitted operation identity retains a bounded immutable operation record for the configured
+handle-retention window. If a record is evicted, exact lookup returns a typed history-expired
+result and never maps the old handle to a newer operation.
 
 Task transitions are explicit. The initial state machine is:
+
+`pending` covers dependency or scheduling non-readiness. `blocked` is reserved for a task-local
+recovery, reconciliation, or explicit-intervention condition; a dependency-blocked projection
+does not change a task to `blocked`.
 
 ```text
 pending
@@ -208,10 +297,12 @@ Lease recovery uses the trusted local UTC clock and a single local scheduler in 
 ownership and stale-writer defense, not a distributed lease service. The implementation will not
 claim correctness across hosts with unsynchronized clocks or across arbitrary process boundaries.
 
-Re-execution is at-least-once. A task executor must declare whether its operation is safe to retry
-or requires reconciliation. Workspace and MCP actions retain the existing ADR-0011 effect,
-approval, at-most-once-per-attempt, and unknown-effect semantics. A task retry never implies
-rollback of an earlier workflow node, workspace change, child process, or remote effect.
+Re-execution is at-least-once. A task executor must declare `safe`, `unsafe`, or
+`requires_reconciliation` retry safety. Only a trusted policy with `retry_safety=safe` and
+no-effect or otherwise sufficient retry evidence may return a stale task to `ready`.
+Workspace and MCP actions retain the existing ADR-0011 effect, approval, at-most-once-per-attempt,
+and unknown-effect semantics. A task retry never implies rollback of an earlier workflow node,
+workspace change, child process, or remote effect.
 
 ### 5. Execute tasks through an explicit operation port
 
@@ -315,6 +406,38 @@ and operation attempts. A budget may include:
 - maximum replans and reflection steps;
 - maximum input, output, or total tokens;
 - maximum monetary cost when a trusted cost meter is supplied.
+
+Each countable work consumer has a durable `BudgetReservation` with an opaque reservation identity,
+consumer kind and identity, optional operation/attempt/fence identity, bounded reserved dimensions,
+trusted meter identity, trusted pricing identity when cost is measured, bounded observed counters,
+and one of four states: `reserved`, `committed`, `released`, or `unresolved`:
+
+- `reserved` holds hard-count capacity before the consumer starts;
+- `committed` applies observed usage at the consumer's terminal commit;
+- `released` is allowed only for a proven pre-start, no-effect rejection;
+- `unresolved` is retained when start, lease ownership, terminal commit, or usage cannot be
+  established, and is not silently returned to available capacity. The durable budget snapshot
+  exposes committed, reserved, unresolved, and available counters for each hard dimension.
+
+Claim, reservation, and creation of the `accepted` operation record are one atomic store
+transaction. A separate `start` mutation changes `accepted` to `running` under the same task
+revision and fence and must commit before the adapter is invoked. Planner and reflection work
+reserve before their model call; an accepted replan consumes its replan budget in the same
+compare-and-swap as the new revision. Provider retries reserve one model-request unit before
+each provider attempt. If the operation remains `accepted`, the pre-start expiry/cancellation
+rule above may release its reservation. Once `running` or possible effect exists, a reservation is
+committed with observed usage or retained as `unresolved`; it is never released merely because a
+worker disappeared. A stale worker cannot release or commit a reservation with an old fence.
+
+Provider retries and planning/reflection calls consume the same aggregate hard-count dimensions
+and cannot bypass the ledger. A crash after the durable `start` mutation, a fence loss, or a
+terminal-commit failure cannot prove that no work began, so the reservation remains `unresolved`
+until a trusted policy reconciles it. Unresolved capacity continues to count against the
+available budget. If the trusted usage or pricing meter is unavailable, the reservation records
+`meter_identity=unavailable` (and `pricing_identity=unavailable` where applicable), the bounded
+reason `budget_unmeasured`, and an unknown observed-usage state; the task is not reported as within
+the hard token or cost ceiling. Only an explicitly selected observational budget mode may proceed
+without enforcement.
 
 The scheduler reserves hard-count capacity before starting work and commits observed usage after
 the operation reports. Per-operation `RunContext` deadlines remain local execution limits; they do
