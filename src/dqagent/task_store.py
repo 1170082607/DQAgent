@@ -1,0 +1,4505 @@
+"""Provider-neutral durable task snapshots, CAS, leases, and stale recovery.
+
+This module owns only the task-control-plane persistence boundary.  It does
+not execute operations, schedule workers, or decide provider-specific policy.
+The SQLite adapter provides local transactional CAS; neither adapter is a
+distributed lease service.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from threading import Lock
+from typing import Final, Protocol, TypeVar, cast
+from uuid import uuid4
+
+from dqagent.errors import (
+    OperationHistoryExpiredError,
+    OperationNotFoundError,
+    TaskBudgetError,
+    TaskFenceConflictError,
+    TaskLeaseError,
+    TaskLeaseExpiredError,
+    TaskLeaseNotExpiredError,
+    TaskNotFoundError,
+    TaskPlanNotFoundError,
+    TaskStoreConflictError,
+    TaskStoreCorruptError,
+    TaskStoreError,
+    TaskStoreIdentityError,
+    TaskStoreSchemaError,
+    TaskStoreValidationError,
+)
+from dqagent.tasks import (
+    PlanId,
+    PlanRevision,
+    PlanRevisionId,
+    Task,
+    TaskId,
+    TaskIdentity,
+    TaskStatus,
+    TaskTransitionReason,
+    evaluate_dependency_readiness,
+)
+from dqagent.tool_governance import EffectState
+
+TASK_STORE_SCHEMA_VERSION: Final[int] = 1
+TASK_SNAPSHOT_SCHEMA_VERSION: Final[int] = 1
+
+_MAX_OWNER_ID_CHARACTERS: Final[int] = 128
+_MAX_OPERATION_ID_CHARACTERS: Final[int] = 128
+_MAX_RESERVATION_ID_CHARACTERS: Final[int] = 128
+_MAX_CONSUMER_KIND_CHARACTERS: Final[int] = 128
+_MAX_CONSUMER_ID_CHARACTERS: Final[int] = 256
+_MAX_REASON_CODE_CHARACTERS: Final[int] = 128
+_MAX_ERROR_CATEGORY_CHARACTERS: Final[int] = 128
+_MAX_DIAGNOSTIC_CHARACTERS: Final[int] = 512
+_MAX_OPERATION_HISTORY: Final[int] = 128
+_MAX_RESERVATIONS: Final[int] = 256
+_MAX_TASK_SNAPSHOT_TASKS: Final[int] = 128
+_MAX_SNAPSHOT_JSON_BYTES: Final[int] = 1_000_000
+_MAX_LEASE_SECONDS: Final[float] = 7 * 24 * 60 * 60
+_MAX_MAPPING_FIELDS: Final[int] = 64
+_MAX_JSON_NESTING: Final[int] = 64
+_SAFE_DIAGNOSTIC_CHARACTERS: Final[frozenset[str]] = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789_.:-"
+)
+
+Clock = Callable[[], datetime]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _require_int(
+    label: str,
+    value: object,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TaskStoreValidationError(f"{label} must be an integer")
+    normalized = int.__int__(value)
+    if normalized < minimum:
+        raise TaskStoreValidationError(f"{label} must be at least {minimum}")
+    if maximum is not None and normalized > maximum:
+        raise TaskStoreValidationError(f"{label} must not exceed {maximum}")
+    return normalized
+
+
+def _bounded_text(label: str, value: object, maximum: int) -> str:
+    if not isinstance(value, str):
+        raise TaskStoreValidationError(f"{label} must be a string")
+    text = str.__str__(value)
+    if not text.strip():
+        raise TaskStoreValidationError(f"{label} must not be empty")
+    if len(text) > maximum:
+        raise TaskStoreValidationError(f"{label} exceeds its character bound")
+    return text
+
+
+def _optional_text(label: str, value: object, maximum: int) -> str | None:
+    if value is None:
+        return None
+    return _bounded_text(label, value, maximum)
+
+
+def _coerce_datetime(label: str, value: object) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise TaskStoreValidationError(f"{label} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _datetime_to_text(value: datetime) -> str:
+    return _coerce_datetime("timestamp", value).isoformat()
+
+
+def _datetime_from_text(label: str, value: object) -> datetime:
+    if not isinstance(value, str):
+        raise TaskStoreValidationError(f"{label} must be an ISO timestamp")
+    try:
+        return _coerce_datetime(label, datetime.fromisoformat(value))
+    except (TypeError, ValueError) as exc:
+        raise TaskStoreValidationError(f"{label} must be a valid timezone-aware timestamp") from exc
+
+
+def _positive_duration(value: timedelta, *, maximum_seconds: float) -> timedelta:
+    if not isinstance(value, timedelta):
+        raise TaskStoreValidationError("lease duration must be a timedelta")
+    seconds = value.total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > maximum_seconds:
+        raise TaskStoreValidationError("lease duration is outside its bounded range")
+    return value
+
+
+EnumT = TypeVar("EnumT", bound=StrEnum)
+
+
+def _coerce_enum(value: object, enum_type: type[EnumT], label: str) -> EnumT:
+    if isinstance(value, enum_type):
+        return enum_type(value.value)
+    if isinstance(value, str):
+        try:
+            return enum_type(str.__str__(value))
+        except ValueError as exc:
+            raise TaskStoreValidationError(f"unknown {label}") from exc
+    raise TaskStoreValidationError(f"{label} must be a string")
+
+
+def _as_mapping(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise TaskStoreValidationError(f"{label} must be an object")
+    mapping = cast(Mapping[object, object], value)
+    try:
+        iterator = iter(mapping)
+    except Exception as exc:
+        raise TaskStoreValidationError(f"{label} keys cannot be read") from exc
+    normalized: dict[str, object] = {}
+    for _ in range(_MAX_MAPPING_FIELDS + 1):
+        try:
+            key = next(iterator)
+        except StopIteration:
+            break
+        except Exception as exc:
+            raise TaskStoreValidationError(f"{label} keys cannot be read") from exc
+        if not isinstance(key, str):
+            raise TaskStoreValidationError(f"{label} keys must be strings")
+        if key in normalized:
+            raise TaskStoreValidationError(f"{label} contains duplicate fields")
+        try:
+            normalized[key] = mapping[key]
+        except Exception as exc:
+            raise TaskStoreValidationError(f"{label} fields cannot be read") from exc
+    else:
+        raise TaskStoreValidationError(f"{label} exceeds its mapping field bound")
+    return normalized
+
+
+def _sanitized_diagnostic(
+    label: str,
+    value: object,
+    maximum: int,
+) -> str | None:
+    text = _optional_text(label, value, maximum)
+    if text is None:
+        return None
+    if (
+        not text.isascii()
+        or not text[0].isalnum()
+        or not text[-1].isalnum()
+        or any(character not in _SAFE_DIAGNOSTIC_CHARACTERS for character in text)
+    ):
+        raise TaskStoreValidationError(f"{label} must be a sanitized diagnostic code")
+    return text
+
+
+def _check_fields(
+    value: Mapping[str, object],
+    *,
+    required: frozenset[str],
+    optional: frozenset[str] = frozenset(),
+    label: str,
+) -> None:
+    missing = required.difference(value)
+    if missing:
+        raise TaskStoreValidationError(f"{label} is missing required fields")
+    unknown = set(value).difference(required | optional)
+    if unknown:
+        raise TaskStoreValidationError(f"{label} contains unknown fields")
+
+
+def _json_dumps(value: object, label: str) -> str:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=True,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise TaskStoreValidationError(f"{label} is not valid bounded JSON") from exc
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"non-finite JSON constant {value!r}")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _validate_json_nesting(value: str, label: str, *, maximum: int) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in value:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character in "[{":
+            depth += 1
+            if depth > maximum:
+                raise TaskStoreCorruptError(f"{label} exceeds its JSON nesting bound")
+        elif character in "]}":
+            depth -= 1
+            if depth < 0:
+                raise TaskStoreCorruptError(f"{label} contains corrupt JSON nesting")
+
+
+def _json_loads(
+    value: object,
+    label: str,
+    *,
+    maximum_bytes: int | None = None,
+) -> Mapping[str, object]:
+    if not isinstance(value, str):
+        raise TaskStoreCorruptError(f"{label} row payload is not text")
+    try:
+        encoded_size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise TaskStoreCorruptError(f"{label} row is not valid UTF-8 text") from exc
+    if maximum_bytes is not None and encoded_size > maximum_bytes:
+        raise TaskStoreCorruptError(f"{label} row exceeds its serialized byte bound")
+    _validate_json_nesting(value, label, maximum=_MAX_JSON_NESTING)
+    try:
+        raw = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (RecursionError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise TaskStoreCorruptError(f"{label} row contains corrupt JSON") from exc
+    try:
+        return _as_mapping(raw, label)
+    except TaskStoreValidationError as exc:
+        raise TaskStoreCorruptError(f"{label} row is not a JSON object") from exc
+
+
+def _canonical_plan(value: PlanRevision) -> PlanRevision:
+    if type(value) is PlanRevision:
+        return value
+    if not isinstance(value, PlanRevision):
+        raise TaskStoreValidationError("task store plan must be a PlanRevision")
+    return PlanRevision(
+        plan_id=object.__getattribute__(value, "plan_id"),
+        revision=object.__getattribute__(value, "revision"),
+        tasks=object.__getattribute__(value, "tasks"),
+        schema_version=object.__getattribute__(value, "schema_version"),
+    )
+
+
+def _canonical_task(value: Task) -> Task:
+    if type(value) is Task:
+        return value
+    if not isinstance(value, Task):
+        raise TaskStoreValidationError("task snapshot must contain a Task")
+    return Task(
+        plan_revision_id=object.__getattribute__(value, "plan_revision_id"),
+        task_id=object.__getattribute__(value, "task_id"),
+        spec=object.__getattribute__(value, "spec"),
+        status=object.__getattribute__(value, "status"),
+        revision=object.__getattribute__(value, "revision"),
+    )
+
+
+def _canonical_plan_revision_id(value: object) -> PlanRevisionId:
+    if not isinstance(value, PlanRevisionId):
+        raise TaskStoreValidationError("task store scope must be a PlanRevisionId")
+    return PlanRevisionId(
+        object.__getattribute__(value, "plan_id"),
+        object.__getattribute__(value, "revision"),
+    )
+
+
+def _canonical_task_identity(value: object) -> TaskIdentity:
+    if not isinstance(value, TaskIdentity):
+        raise TaskStoreValidationError("task store identity must be a TaskIdentity")
+    return TaskIdentity(
+        _canonical_plan_revision_id(object.__getattribute__(value, "plan_revision_id")),
+        object.__getattribute__(value, "task_id"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStoreLimits:
+    """Bounds applied to persisted execution metadata and handle history."""
+
+    max_operation_history: int = 32
+    max_reservations: int = 64
+    max_owner_id_characters: int = _MAX_OWNER_ID_CHARACTERS
+    max_operation_id_characters: int = _MAX_OPERATION_ID_CHARACTERS
+    max_reservation_id_characters: int = _MAX_RESERVATION_ID_CHARACTERS
+    max_consumer_kind_characters: int = _MAX_CONSUMER_KIND_CHARACTERS
+    max_consumer_id_characters: int = _MAX_CONSUMER_ID_CHARACTERS
+    max_reason_code_characters: int = _MAX_REASON_CODE_CHARACTERS
+    max_error_category_characters: int = _MAX_ERROR_CATEGORY_CHARACTERS
+    max_diagnostic_characters: int = _MAX_DIAGNOSTIC_CHARACTERS
+    max_snapshot_json_bytes: int = _MAX_SNAPSHOT_JSON_BYTES
+    max_lease_seconds: float = _MAX_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        for label, value, hard_bound in (
+            ("max_operation_history", self.max_operation_history, _MAX_OPERATION_HISTORY),
+            ("max_reservations", self.max_reservations, _MAX_RESERVATIONS),
+            ("max_owner_id_characters", self.max_owner_id_characters, _MAX_OWNER_ID_CHARACTERS),
+            (
+                "max_operation_id_characters",
+                self.max_operation_id_characters,
+                _MAX_OPERATION_ID_CHARACTERS,
+            ),
+            (
+                "max_reservation_id_characters",
+                self.max_reservation_id_characters,
+                _MAX_RESERVATION_ID_CHARACTERS,
+            ),
+            (
+                "max_consumer_kind_characters",
+                self.max_consumer_kind_characters,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+            (
+                "max_consumer_id_characters",
+                self.max_consumer_id_characters,
+                _MAX_CONSUMER_ID_CHARACTERS,
+            ),
+            (
+                "max_reason_code_characters",
+                self.max_reason_code_characters,
+                _MAX_REASON_CODE_CHARACTERS,
+            ),
+            (
+                "max_error_category_characters",
+                self.max_error_category_characters,
+                _MAX_ERROR_CATEGORY_CHARACTERS,
+            ),
+            (
+                "max_diagnostic_characters",
+                self.max_diagnostic_characters,
+                _MAX_DIAGNOSTIC_CHARACTERS,
+            ),
+            ("max_snapshot_json_bytes", self.max_snapshot_json_bytes, _MAX_SNAPSHOT_JSON_BYTES),
+        ):
+            _require_int(label, value, minimum=1, maximum=hard_bound)
+        if (
+            isinstance(self.max_lease_seconds, bool)
+            or not isinstance(self.max_lease_seconds, (int, float))
+            or not math.isfinite(self.max_lease_seconds)
+            or self.max_lease_seconds <= 0
+            or self.max_lease_seconds > _MAX_LEASE_SECONDS
+        ):
+            raise TaskStoreValidationError("max_lease_seconds is outside its bounded range")
+
+
+@dataclass(frozen=True, slots=True)
+class OperationId:
+    """Opaque bounded identity retained as the exact polling lookup key."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "value",
+            _bounded_text("operation ID", self.value, _MAX_OPERATION_ID_CHARACTERS),
+        )
+
+    def __str__(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationId:
+    """Opaque identity for one bounded budget reservation."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "value",
+            _bounded_text("reservation ID", self.value, _MAX_RESERVATION_ID_CHARACTERS),
+        )
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def _coerce_operation_id(value: object) -> OperationId:
+    if isinstance(value, OperationId):
+        return OperationId(object.__getattribute__(value, "value"))
+    return OperationId(value)  # type: ignore[arg-type]
+
+
+def _coerce_reservation_id(value: object) -> ReservationId:
+    if isinstance(value, ReservationId):
+        return ReservationId(object.__getattribute__(value, "value"))
+    return ReservationId(value)  # type: ignore[arg-type]
+
+
+class OperationStatus(StrEnum):
+    """Lifecycle of one submitted operation attempt."""
+
+    ACCEPTED = "accepted"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    BLOCKED = "blocked"
+    STALE = "stale"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            OperationStatus.SUCCEEDED,
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.BLOCKED,
+            OperationStatus.STALE,
+        }
+
+
+class RetrySafety(StrEnum):
+    """Trusted declaration about whether an operation may be re-executed."""
+
+    SAFE = "safe"
+    UNSAFE = "unsafe"
+    REQUIRES_RECONCILIATION = "requires_reconciliation"
+    UNDECLARED = "undeclared"
+
+
+class TransportCompletion(StrEnum):
+    """Provider-neutral bounded transport progress projection."""
+
+    NOT_APPLICABLE = "not_applicable"
+    NOT_SENT = "not_sent"
+    MAYBE_SENT = "maybe_sent"
+    RESPONSE_RECEIVED = "response_received"
+
+
+class ObservationCompleteness(StrEnum):
+    """Whether required post-operation evidence was available."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    UNAVAILABLE = "unavailable"
+
+
+class StateOwnerOutcome(StrEnum):
+    """Bounded result from an optional workflow/session state owner."""
+
+    NOT_APPLICABLE = "not_applicable"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    CONFLICT = "conflict"
+    UNAVAILABLE = "unavailable"
+    UNKNOWN = "unknown"
+
+
+class BudgetReservationState(StrEnum):
+    """Minimal reservation lifecycle; aggregate budget policy belongs to T6."""
+
+    RESERVED = "reserved"
+    COMMITTED = "committed"
+    RELEASED = "released"
+    UNRESOLVED = "unresolved"
+
+
+class StaleRecoveryAction(StrEnum):
+    """Explicit recovery choice after a lease has been fenced."""
+
+    SAFE_RETRY = "safe_retry"
+    BLOCKED = "blocked"
+
+
+@dataclass(frozen=True, slots=True)
+class OperationOutcome:
+    """Bounded operation evidence without raw prompts, results, or credentials."""
+
+    operation_status: OperationStatus
+    effect_state: EffectState = EffectState.UNKNOWN
+    transport_completion: TransportCompletion = TransportCompletion.MAYBE_SENT
+    observation_completeness: ObservationCompleteness = ObservationCompleteness.UNAVAILABLE
+    retry_safety: RetrySafety = RetrySafety.REQUIRES_RECONCILIATION
+    state_owner_outcome: StateOwnerOutcome = StateOwnerOutcome.UNKNOWN
+    reason_code: str | None = None
+    error_category: str | None = None
+    diagnostic: str | None = None
+    observed_units: int | None = None
+
+    def __post_init__(self) -> None:
+        status = _coerce_enum(self.operation_status, OperationStatus, "operation status")
+        if not status.is_terminal:
+            raise TaskStoreValidationError("operation outcome status must be terminal")
+        object.__setattr__(self, "operation_status", status)
+        if not isinstance(self.effect_state, EffectState):
+            try:
+                object.__setattr__(
+                    self,
+                    "effect_state",
+                    EffectState(str.__str__(cast(str, self.effect_state))),
+                )
+            except (TypeError, ValueError) as exc:
+                raise TaskStoreValidationError("unknown effect state") from exc
+        else:
+            object.__setattr__(self, "effect_state", EffectState(self.effect_state.value))
+        object.__setattr__(
+            self,
+            "transport_completion",
+            _coerce_enum(
+                self.transport_completion,
+                TransportCompletion,
+                "transport completion",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "observation_completeness",
+            _coerce_enum(
+                self.observation_completeness,
+                ObservationCompleteness,
+                "observation completeness",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "retry_safety",
+            _coerce_enum(self.retry_safety, RetrySafety, "retry safety"),
+        )
+        object.__setattr__(
+            self,
+            "state_owner_outcome",
+            _coerce_enum(self.state_owner_outcome, StateOwnerOutcome, "state-owner outcome"),
+        )
+        object.__setattr__(
+            self,
+            "reason_code",
+            _sanitized_diagnostic(
+                "outcome reason code",
+                self.reason_code,
+                _MAX_REASON_CODE_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "error_category",
+            _sanitized_diagnostic(
+                "outcome error category",
+                self.error_category,
+                _MAX_ERROR_CATEGORY_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "diagnostic",
+            _sanitized_diagnostic(
+                "outcome diagnostic",
+                self.diagnostic,
+                _MAX_DIAGNOSTIC_CHARACTERS,
+            ),
+        )
+        if self.observed_units is not None:
+            object.__setattr__(
+                self,
+                "observed_units",
+                _require_int("observed units", self.observed_units, minimum=0),
+            )
+
+    @property
+    def is_clean_success(self) -> bool:
+        return (
+            self.operation_status is OperationStatus.SUCCEEDED
+            and self.effect_state not in {EffectState.PARTIAL, EffectState.UNKNOWN}
+            and not self.has_possible_effect
+            and self.observation_completeness is ObservationCompleteness.COMPLETE
+            and self.retry_safety
+            not in {RetrySafety.REQUIRES_RECONCILIATION, RetrySafety.UNDECLARED}
+            and self.state_owner_outcome
+            in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+        )
+
+    @property
+    def has_possible_effect(self) -> bool:
+        return self.effect_state in {EffectState.PARTIAL, EffectState.UNKNOWN} or (
+            self.transport_completion is TransportCompletion.MAYBE_SENT
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "operation_status": self.operation_status.value,
+            "effect_state": self.effect_state.value,
+            "transport_completion": self.transport_completion.value,
+            "observation_completeness": self.observation_completeness.value,
+            "retry_safety": self.retry_safety.value,
+            "state_owner_outcome": self.state_owner_outcome.value,
+            "reason_code": self.reason_code,
+            "error_category": self.error_category,
+            "diagnostic": self.diagnostic,
+            "observed_units": self.observed_units,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> OperationOutcome:
+        normalized = _as_mapping(data, "operation outcome")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "operation_status",
+                    "effect_state",
+                    "transport_completion",
+                    "observation_completeness",
+                    "retry_safety",
+                    "state_owner_outcome",
+                    "reason_code",
+                    "error_category",
+                    "diagnostic",
+                    "observed_units",
+                }
+            ),
+            label="operation outcome",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        return cls(
+            operation_status=cast(OperationStatus, normalized["operation_status"]),
+            effect_state=cast(EffectState, normalized["effect_state"]),
+            transport_completion=cast(TransportCompletion, normalized["transport_completion"]),
+            observation_completeness=cast(
+                ObservationCompleteness,
+                normalized["observation_completeness"],
+            ),
+            retry_safety=cast(RetrySafety, normalized["retry_safety"]),
+            state_owner_outcome=cast(StateOwnerOutcome, normalized["state_owner_outcome"]),
+            reason_code=cast(str | None, normalized["reason_code"]),
+            error_category=cast(str | None, normalized["error_category"]),
+            diagnostic=cast(str | None, normalized["diagnostic"]),
+            observed_units=cast(int | None, normalized["observed_units"]),
+        )
+
+
+def _has_proven_no_effect(outcome: OperationOutcome) -> bool:
+    return (
+        outcome.effect_state is EffectState.NONE
+        and outcome.transport_completion
+        in {TransportCompletion.NOT_SENT, TransportCompletion.NOT_APPLICABLE}
+        and outcome.observation_completeness is ObservationCompleteness.COMPLETE
+        and outcome.retry_safety is RetrySafety.SAFE
+        and outcome.state_owner_outcome
+        in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+    )
+
+
+def _operation_outcome_digest(outcome: OperationOutcome) -> str:
+    return hashlib.sha256(
+        _json_dumps(outcome.to_dict(), "operation outcome").encode("utf-8")
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetReservation:
+    """One bounded reservation record shared by a task operation."""
+
+    reservation_id: ReservationId
+    consumer_kind: str
+    consumer_id: str
+    state: BudgetReservationState = BudgetReservationState.RESERVED
+    reserved_units: int = 1
+    observed_units: int | None = None
+    operation_id: OperationId | None = None
+    attempt_number: int | None = None
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reservation_id", _coerce_reservation_id(self.reservation_id))
+        object.__setattr__(
+            self,
+            "consumer_kind",
+            _bounded_text(
+                "budget consumer kind",
+                self.consumer_kind,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "consumer_id",
+            _bounded_text("budget consumer ID", self.consumer_id, _MAX_CONSUMER_ID_CHARACTERS),
+        )
+        object.__setattr__(
+            self,
+            "state",
+            _coerce_enum(self.state, BudgetReservationState, "budget reservation state"),
+        )
+        object.__setattr__(
+            self,
+            "reserved_units",
+            _require_int("reserved units", self.reserved_units, minimum=1),
+        )
+        if self.observed_units is not None:
+            object.__setattr__(
+                self,
+                "observed_units",
+                _require_int("reservation observed units", self.observed_units, minimum=0),
+            )
+        if self.operation_id is not None:
+            object.__setattr__(self, "operation_id", _coerce_operation_id(self.operation_id))
+        if self.attempt_number is not None:
+            object.__setattr__(
+                self,
+                "attempt_number",
+                _require_int("reservation attempt number", self.attempt_number, minimum=1),
+            )
+        object.__setattr__(
+            self,
+            "reason_code",
+            _sanitized_diagnostic(
+                "reservation reason code", self.reason_code, _MAX_REASON_CODE_CHARACTERS
+            ),
+        )
+        if self.state is BudgetReservationState.RELEASED and self.observed_units not in {None, 0}:
+            raise TaskStoreValidationError("released reservation cannot report usage")
+        if self.state is BudgetReservationState.UNRESOLVED and self.observed_units is not None:
+            raise TaskStoreValidationError("unresolved reservation cannot report usage")
+
+    @classmethod
+    def for_operation(
+        cls,
+        operation_id: OperationId,
+        *,
+        attempt_number: int,
+        reservation_id: ReservationId | None = None,
+        reserved_units: int = 1,
+    ) -> BudgetReservation:
+        operation_id = _coerce_operation_id(operation_id)
+        return cls(
+            reservation_id=reservation_id or ReservationId(f"reservation-{operation_id.value}"),
+            consumer_kind="operation_attempt",
+            consumer_id=operation_id.value,
+            reserved_units=reserved_units,
+            operation_id=operation_id,
+            attempt_number=attempt_number,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "reservation_id": self.reservation_id.value,
+            "consumer_kind": self.consumer_kind,
+            "consumer_id": self.consumer_id,
+            "state": self.state.value,
+            "reserved_units": self.reserved_units,
+            "observed_units": self.observed_units,
+            "operation_id": self.operation_id.value if self.operation_id else None,
+            "attempt_number": self.attempt_number,
+            "reason_code": self.reason_code,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> BudgetReservation:
+        normalized = _as_mapping(data, "budget reservation")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "reservation_id",
+                    "consumer_kind",
+                    "consumer_id",
+                    "state",
+                    "reserved_units",
+                    "observed_units",
+                    "operation_id",
+                    "attempt_number",
+                    "reason_code",
+                }
+            ),
+            label="budget reservation",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        operation_id = normalized["operation_id"]
+        return cls(
+            reservation_id=_coerce_reservation_id(normalized["reservation_id"]),
+            consumer_kind=cast(str, normalized["consumer_kind"]),
+            consumer_id=cast(str, normalized["consumer_id"]),
+            state=cast(BudgetReservationState, normalized["state"]),
+            reserved_units=cast(int, normalized["reserved_units"]),
+            observed_units=cast(int | None, normalized["observed_units"]),
+            operation_id=(_coerce_operation_id(operation_id) if operation_id is not None else None),
+            attempt_number=cast(int | None, normalized["attempt_number"]),
+            reason_code=cast(str | None, normalized["reason_code"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetSnapshot:
+    """Minimal bounded reservation counters; full aggregate policy is deferred to T6."""
+
+    capacity_units: int | None = None
+    committed_units: int = 0
+    reserved_units: int = 0
+    unresolved_units: int = 0
+    reservations: tuple[BudgetReservation, ...] = ()
+    revision: int = 0
+
+    def __post_init__(self) -> None:
+        if self.capacity_units is not None:
+            object.__setattr__(
+                self,
+                "capacity_units",
+                _require_int("budget capacity", self.capacity_units, minimum=0),
+            )
+        object.__setattr__(
+            self,
+            "committed_units",
+            _require_int("committed budget units", self.committed_units, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "reserved_units",
+            _require_int("reserved budget units", self.reserved_units, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "unresolved_units",
+            _require_int("unresolved budget units", self.unresolved_units, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "revision",
+            _require_int("budget revision", self.revision, minimum=0),
+        )
+        if not isinstance(self.reservations, tuple):
+            raise TaskStoreValidationError("budget reservations must be a tuple")
+        normalized = tuple(
+            item if type(item) is BudgetReservation else BudgetReservation.from_dict(item.to_dict())
+            for item in self.reservations
+        )
+        if len(normalized) != len({item.reservation_id for item in normalized}):
+            raise TaskStoreValidationError("budget reservation IDs must be unique")
+        object.__setattr__(self, "reservations", normalized)
+        committed, reserved, unresolved = self._calculate_totals(normalized)
+        if (committed, reserved, unresolved) != (
+            self.committed_units,
+            self.reserved_units,
+            self.unresolved_units,
+        ):
+            raise TaskStoreValidationError("budget counters do not match reservations")
+        if (
+            self.capacity_units is not None
+            and committed + reserved + unresolved > self.capacity_units
+        ):
+            raise TaskStoreValidationError("budget counters exceed capacity")
+
+    @staticmethod
+    def _calculate_totals(
+        reservations: tuple[BudgetReservation, ...],
+    ) -> tuple[int, int, int]:
+        committed = 0
+        reserved = 0
+        unresolved = 0
+        for reservation in reservations:
+            if reservation.state is BudgetReservationState.COMMITTED:
+                committed += (
+                    reservation.observed_units
+                    if reservation.observed_units is not None
+                    else reservation.reserved_units
+                )
+            elif reservation.state is BudgetReservationState.RESERVED:
+                reserved += reservation.reserved_units
+            elif reservation.state is BudgetReservationState.UNRESOLVED:
+                unresolved += reservation.reserved_units
+        return committed, reserved, unresolved
+
+    @property
+    def available_units(self) -> int | None:
+        if self.capacity_units is None:
+            return None
+        return (
+            self.capacity_units - self.committed_units - self.reserved_units - self.unresolved_units
+        )
+
+    def reserve(self, reservation: BudgetReservation) -> BudgetSnapshot:
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskBudgetError("budget reservation must be a BudgetReservation")
+        if any(item.reservation_id == reservation.reservation_id for item in self.reservations):
+            raise TaskBudgetError("budget reservation ID already exists")
+        candidate_reservations = self.reservations + (reservation,)
+        if self.capacity_units is not None:
+            _, reserved, _ = self._calculate_totals(candidate_reservations)
+            if self.committed_units + reserved + self.unresolved_units > self.capacity_units:
+                raise TaskBudgetError("budget reservation exceeds available capacity")
+        committed, reserved, unresolved = self._calculate_totals(candidate_reservations)
+        return replace(
+            self,
+            committed_units=committed,
+            reserved_units=reserved,
+            unresolved_units=unresolved,
+            reservations=candidate_reservations,
+            revision=self.revision + 1,
+        )
+
+    def settle(
+        self,
+        reservation_id: ReservationId | str,
+        state: BudgetReservationState,
+        *,
+        observed_units: int | None = None,
+        reason_code: str | None = None,
+    ) -> BudgetSnapshot:
+        reservation_id = _coerce_reservation_id(reservation_id)
+        state = _coerce_enum(state, BudgetReservationState, "budget reservation state")
+        index = next(
+            (
+                index
+                for index, item in enumerate(self.reservations)
+                if item.reservation_id == reservation_id
+            ),
+            None,
+        )
+        if index is None:
+            raise TaskBudgetError("budget reservation does not exist")
+        current = self.reservations[index]
+        if current.state not in {
+            BudgetReservationState.RESERVED,
+            BudgetReservationState.UNRESOLVED,
+        }:
+            raise TaskBudgetError("budget reservation is already terminal")
+        if (
+            state is BudgetReservationState.RELEASED
+            and current.state is not BudgetReservationState.RESERVED
+        ):
+            raise TaskBudgetError("only a reserved pre-start budget may be released")
+        if state is BudgetReservationState.UNRESOLVED:
+            observed_units = None
+        elif state is BudgetReservationState.RELEASED:
+            observed_units = 0
+        elif observed_units is None:
+            observed_units = current.reserved_units
+        replacement = replace(
+            current,
+            state=state,
+            observed_units=observed_units,
+            reason_code=reason_code,
+        )
+        reservations = self.reservations[:index] + (replacement,) + self.reservations[index + 1 :]
+        committed, reserved, unresolved = self._calculate_totals(reservations)
+        return replace(
+            self,
+            committed_units=committed,
+            reserved_units=reserved,
+            unresolved_units=unresolved,
+            reservations=reservations,
+            revision=self.revision + 1,
+        )
+
+    def reservation(self, reservation_id: ReservationId | str) -> BudgetReservation:
+        reservation_id = _coerce_reservation_id(reservation_id)
+        for item in self.reservations:
+            if item.reservation_id == reservation_id:
+                return item
+        raise TaskBudgetError("budget reservation does not exist")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "capacity_units": self.capacity_units,
+            "committed_units": self.committed_units,
+            "reserved_units": self.reserved_units,
+            "unresolved_units": self.unresolved_units,
+            "reservations": [item.to_dict() for item in self.reservations],
+            "revision": self.revision,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> BudgetSnapshot:
+        normalized = _as_mapping(data, "budget snapshot")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "capacity_units",
+                    "committed_units",
+                    "reserved_units",
+                    "unresolved_units",
+                    "reservations",
+                    "revision",
+                }
+            ),
+            label="budget snapshot",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        raw_reservations = normalized["reservations"]
+        if not isinstance(raw_reservations, list):
+            raise TaskStoreValidationError("budget reservations must be an array")
+        return cls(
+            capacity_units=cast(int | None, normalized["capacity_units"]),
+            committed_units=cast(int, normalized["committed_units"]),
+            reserved_units=cast(int, normalized["reserved_units"]),
+            unresolved_units=cast(int, normalized["unresolved_units"]),
+            reservations=tuple(
+                BudgetReservation.from_dict(_as_mapping(item, "budget reservation"))
+                for item in raw_reservations
+            ),
+            revision=cast(int, normalized["revision"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSnapshot:
+    """Current task status plus bounded ownership and recovery metadata."""
+
+    task: Task
+    attempt_number: int = 0
+    current_operation_id: OperationId | None = None
+    owner_id: str | None = None
+    lease_expires_at: datetime | None = None
+    fencing_generation: int = 0
+    last_reason_code: str | None = None
+    last_error_category: str | None = None
+    last_diagnostic: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "task", _canonical_task(self.task))
+        object.__setattr__(
+            self,
+            "attempt_number",
+            _require_int("task attempt number", self.attempt_number, minimum=0),
+        )
+        if self.current_operation_id is not None:
+            object.__setattr__(
+                self,
+                "current_operation_id",
+                _coerce_operation_id(self.current_operation_id),
+            )
+        object.__setattr__(
+            self,
+            "owner_id",
+            _optional_text("task owner ID", self.owner_id, _MAX_OWNER_ID_CHARACTERS),
+        )
+        if self.lease_expires_at is not None:
+            object.__setattr__(
+                self,
+                "lease_expires_at",
+                _coerce_datetime("task lease expiry", self.lease_expires_at),
+            )
+        object.__setattr__(
+            self,
+            "fencing_generation",
+            _require_int("task fencing generation", self.fencing_generation, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "last_reason_code",
+            _sanitized_diagnostic(
+                "task reason code",
+                self.last_reason_code,
+                _MAX_REASON_CODE_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "last_error_category",
+            _sanitized_diagnostic(
+                "task error category",
+                self.last_error_category,
+                _MAX_ERROR_CATEGORY_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "last_diagnostic",
+            _sanitized_diagnostic(
+                "task diagnostic",
+                self.last_diagnostic,
+                _MAX_DIAGNOSTIC_CHARACTERS,
+            ),
+        )
+        if self.task.status is TaskStatus.RUNNING:
+            if (
+                self.current_operation_id is None
+                or self.owner_id is None
+                or self.lease_expires_at is None
+                or self.fencing_generation <= 0
+                or self.attempt_number <= 0
+            ):
+                raise TaskStoreValidationError("running task snapshot is missing lease identity")
+        elif self.owner_id is not None or self.lease_expires_at is not None:
+            raise TaskStoreValidationError("non-running task snapshot cannot hold an active lease")
+
+    @property
+    def identity(self) -> TaskIdentity:
+        return self.task.identity
+
+    @property
+    def plan_revision_id(self) -> PlanRevisionId:
+        return self.task.plan_revision_id
+
+    @property
+    def task_id(self) -> TaskId:
+        return self.task.task_id
+
+    @property
+    def status(self) -> TaskStatus:
+        return self.task.status
+
+    @property
+    def revision(self) -> int:
+        return self.task.revision
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "task": self.task.to_dict(),
+            "attempt_number": self.attempt_number,
+            "current_operation_id": (
+                self.current_operation_id.value if self.current_operation_id else None
+            ),
+            "owner_id": self.owner_id,
+            "lease_expires_at": (
+                _datetime_to_text(self.lease_expires_at)
+                if self.lease_expires_at is not None
+                else None
+            ),
+            "fencing_generation": self.fencing_generation,
+            "last_reason_code": self.last_reason_code,
+            "last_error_category": self.last_error_category,
+            "last_diagnostic": self.last_diagnostic,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> TaskSnapshot:
+        normalized = _as_mapping(data, "task snapshot")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "task",
+                    "attempt_number",
+                    "current_operation_id",
+                    "owner_id",
+                    "lease_expires_at",
+                    "fencing_generation",
+                    "last_reason_code",
+                    "last_error_category",
+                    "last_diagnostic",
+                }
+            ),
+            label="task snapshot",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        raw_expiry = normalized["lease_expires_at"]
+        return cls(
+            task=Task.from_dict(_as_mapping(normalized["task"], "task")),
+            attempt_number=cast(int, normalized["attempt_number"]),
+            current_operation_id=(
+                _coerce_operation_id(normalized["current_operation_id"])
+                if normalized["current_operation_id"] is not None
+                else None
+            ),
+            owner_id=cast(str | None, normalized["owner_id"]),
+            lease_expires_at=(
+                _datetime_from_text("task lease expiry", raw_expiry)
+                if raw_expiry is not None
+                else None
+            ),
+            fencing_generation=cast(int, normalized["fencing_generation"]),
+            last_reason_code=cast(str | None, normalized["last_reason_code"]),
+            last_error_category=cast(str | None, normalized["last_error_category"]),
+            last_diagnostic=cast(str | None, normalized["last_diagnostic"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OperationRecord:
+    """Immutable bounded record for one accepted operation and its attempt."""
+
+    operation_id: OperationId
+    task_identity: TaskIdentity
+    attempt_number: int
+    task_revision: int
+    status: OperationStatus
+    operation_revision: int
+    owner_id: str
+    fencing_generation: int
+    accepted_at: datetime
+    lease_expires_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    reservation_id: ReservationId | None = None
+    outcome: OperationOutcome | None = None
+    submitted_sequence: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "operation_id", _coerce_operation_id(self.operation_id))
+        object.__setattr__(self, "task_identity", _canonical_task_identity(self.task_identity))
+        object.__setattr__(
+            self,
+            "attempt_number",
+            _require_int("operation attempt number", self.attempt_number, minimum=1),
+        )
+        object.__setattr__(
+            self,
+            "task_revision",
+            _require_int("operation task revision", self.task_revision, minimum=0),
+        )
+        status = _coerce_enum(self.status, OperationStatus, "operation status")
+        object.__setattr__(self, "status", status)
+        object.__setattr__(
+            self,
+            "operation_revision",
+            _require_int("operation revision", self.operation_revision, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "owner_id",
+            _bounded_text("operation owner ID", self.owner_id, _MAX_OWNER_ID_CHARACTERS),
+        )
+        object.__setattr__(
+            self,
+            "fencing_generation",
+            _require_int("operation fencing generation", self.fencing_generation, minimum=1),
+        )
+        object.__setattr__(
+            self, "accepted_at", _coerce_datetime("operation accepted timestamp", self.accepted_at)
+        )
+        object.__setattr__(
+            self,
+            "lease_expires_at",
+            _coerce_datetime("operation lease expiry", self.lease_expires_at),
+        )
+        if self.started_at is not None:
+            object.__setattr__(
+                self, "started_at", _coerce_datetime("operation start timestamp", self.started_at)
+            )
+        if self.completed_at is not None:
+            object.__setattr__(
+                self,
+                "completed_at",
+                _coerce_datetime("operation completion timestamp", self.completed_at),
+            )
+        if self.reservation_id is not None:
+            object.__setattr__(self, "reservation_id", _coerce_reservation_id(self.reservation_id))
+        if self.outcome is not None and type(self.outcome) is not OperationOutcome:
+            object.__setattr__(self, "outcome", OperationOutcome.from_dict(self.outcome.to_dict()))
+        object.__setattr__(
+            self,
+            "submitted_sequence",
+            _require_int("operation submission sequence", self.submitted_sequence, minimum=1),
+        )
+        if status is OperationStatus.ACCEPTED:
+            if (
+                self.operation_revision != 0
+                or self.started_at is not None
+                or self.completed_at is not None
+            ):
+                raise TaskStoreValidationError("accepted operation record is malformed")
+            if self.outcome is not None:
+                raise TaskStoreValidationError("accepted operation cannot have terminal outcome")
+        elif status is OperationStatus.RUNNING:
+            if (
+                self.operation_revision < 1
+                or self.started_at is None
+                or self.completed_at is not None
+            ):
+                raise TaskStoreValidationError("running operation record is malformed")
+            if self.outcome is not None:
+                raise TaskStoreValidationError("running operation cannot have terminal outcome")
+        else:
+            if self.operation_revision < 1 or self.completed_at is None or self.outcome is None:
+                raise TaskStoreValidationError("terminal operation record is malformed")
+            if self.outcome.operation_status is not status:
+                raise TaskStoreValidationError("operation outcome status does not match record")
+        if self.started_at is not None and self.started_at < self.accepted_at:
+            raise TaskStoreValidationError("operation start precedes acceptance")
+        if self.completed_at is not None and self.completed_at < self.accepted_at:
+            raise TaskStoreValidationError("operation completion precedes acceptance")
+
+    @property
+    def task_id(self) -> TaskId:
+        return self.task_identity.task_id
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "operation_id": self.operation_id.value,
+            "task_identity": {
+                "plan_id": self.task_identity.plan_revision_id.plan_id.value,
+                "plan_revision": self.task_identity.plan_revision_id.revision,
+                "task_id": self.task_identity.task_id.value,
+            },
+            "attempt_number": self.attempt_number,
+            "task_revision": self.task_revision,
+            "status": self.status.value,
+            "operation_revision": self.operation_revision,
+            "owner_id": self.owner_id,
+            "fencing_generation": self.fencing_generation,
+            "accepted_at": _datetime_to_text(self.accepted_at),
+            "lease_expires_at": _datetime_to_text(self.lease_expires_at),
+            "started_at": _datetime_to_text(self.started_at) if self.started_at else None,
+            "completed_at": _datetime_to_text(self.completed_at) if self.completed_at else None,
+            "reservation_id": self.reservation_id.value if self.reservation_id else None,
+            "outcome": self.outcome.to_dict() if self.outcome else None,
+            "submitted_sequence": self.submitted_sequence,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> OperationRecord:
+        normalized = _as_mapping(data, "operation record")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "operation_id",
+                    "task_identity",
+                    "attempt_number",
+                    "task_revision",
+                    "status",
+                    "operation_revision",
+                    "owner_id",
+                    "fencing_generation",
+                    "accepted_at",
+                    "lease_expires_at",
+                    "started_at",
+                    "completed_at",
+                    "reservation_id",
+                    "outcome",
+                    "submitted_sequence",
+                }
+            ),
+            label="operation record",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        identity_data = _as_mapping(normalized["task_identity"], "operation task identity")
+        _check_fields(
+            identity_data,
+            required=frozenset({"plan_id", "plan_revision", "task_id"}),
+            label="operation task identity",
+        )
+        raw_outcome = normalized["outcome"]
+        return cls(
+            operation_id=_coerce_operation_id(normalized["operation_id"]),
+            task_identity=TaskIdentity(
+                PlanRevisionId(
+                    PlanId(cast(str, identity_data["plan_id"])),
+                    cast(int, identity_data["plan_revision"]),
+                ),
+                TaskId(cast(str, identity_data["task_id"])),
+            ),
+            attempt_number=cast(int, normalized["attempt_number"]),
+            task_revision=cast(int, normalized["task_revision"]),
+            status=cast(OperationStatus, normalized["status"]),
+            operation_revision=cast(int, normalized["operation_revision"]),
+            owner_id=cast(str, normalized["owner_id"]),
+            fencing_generation=cast(int, normalized["fencing_generation"]),
+            accepted_at=_datetime_from_text(
+                "operation accepted timestamp",
+                normalized["accepted_at"],
+            ),
+            lease_expires_at=_datetime_from_text(
+                "operation lease expiry",
+                normalized["lease_expires_at"],
+            ),
+            started_at=(
+                _datetime_from_text("operation start timestamp", normalized["started_at"])
+                if normalized["started_at"] is not None
+                else None
+            ),
+            completed_at=(
+                _datetime_from_text("operation completion timestamp", normalized["completed_at"])
+                if normalized["completed_at"] is not None
+                else None
+            ),
+            reservation_id=(
+                _coerce_reservation_id(normalized["reservation_id"])
+                if normalized["reservation_id"] is not None
+                else None
+            ),
+            outcome=(
+                OperationOutcome.from_dict(_as_mapping(raw_outcome, "operation outcome"))
+                if raw_outcome is not None
+                else None
+            ),
+            submitted_sequence=cast(int, normalized["submitted_sequence"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptRecord:
+    """Bounded attempt evidence kept alongside the operation record."""
+
+    task_identity: TaskIdentity
+    attempt_number: int
+    operation_id: OperationId
+    status: OperationStatus
+    task_revision: int
+    owner_id: str
+    fencing_generation: int
+    accepted_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    outcome: OperationOutcome | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "task_identity", _canonical_task_identity(self.task_identity))
+        object.__setattr__(
+            self, "attempt_number", _require_int("attempt number", self.attempt_number, minimum=1)
+        )
+        object.__setattr__(self, "operation_id", _coerce_operation_id(self.operation_id))
+        object.__setattr__(
+            self, "status", _coerce_enum(self.status, OperationStatus, "attempt status")
+        )
+        object.__setattr__(
+            self,
+            "task_revision",
+            _require_int("attempt task revision", self.task_revision, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "owner_id",
+            _bounded_text("attempt owner ID", self.owner_id, _MAX_OWNER_ID_CHARACTERS),
+        )
+        object.__setattr__(
+            self,
+            "fencing_generation",
+            _require_int("attempt fencing generation", self.fencing_generation, minimum=1),
+        )
+        object.__setattr__(
+            self, "accepted_at", _coerce_datetime("attempt accepted timestamp", self.accepted_at)
+        )
+        if self.started_at is not None:
+            object.__setattr__(
+                self, "started_at", _coerce_datetime("attempt start timestamp", self.started_at)
+            )
+        if self.completed_at is not None:
+            object.__setattr__(
+                self,
+                "completed_at",
+                _coerce_datetime("attempt completion timestamp", self.completed_at),
+            )
+        if self.outcome is not None and type(self.outcome) is not OperationOutcome:
+            object.__setattr__(self, "outcome", OperationOutcome.from_dict(self.outcome.to_dict()))
+        if self.outcome is not None and self.outcome.operation_status is not self.status:
+            raise TaskStoreValidationError("attempt outcome status does not match attempt")
+
+    @classmethod
+    def from_operation(cls, operation: OperationRecord) -> AttemptRecord:
+        return cls(
+            task_identity=operation.task_identity,
+            attempt_number=operation.attempt_number,
+            operation_id=operation.operation_id,
+            status=operation.status,
+            task_revision=operation.task_revision,
+            owner_id=operation.owner_id,
+            fencing_generation=operation.fencing_generation,
+            accepted_at=operation.accepted_at,
+            started_at=operation.started_at,
+            completed_at=operation.completed_at,
+            outcome=operation.outcome,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "task_identity": {
+                "plan_id": self.task_identity.plan_revision_id.plan_id.value,
+                "plan_revision": self.task_identity.plan_revision_id.revision,
+                "task_id": self.task_identity.task_id.value,
+            },
+            "attempt_number": self.attempt_number,
+            "operation_id": self.operation_id.value,
+            "status": self.status.value,
+            "task_revision": self.task_revision,
+            "owner_id": self.owner_id,
+            "fencing_generation": self.fencing_generation,
+            "accepted_at": _datetime_to_text(self.accepted_at),
+            "started_at": _datetime_to_text(self.started_at) if self.started_at else None,
+            "completed_at": _datetime_to_text(self.completed_at) if self.completed_at else None,
+            "outcome": self.outcome.to_dict() if self.outcome else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> AttemptRecord:
+        normalized = _as_mapping(data, "attempt record")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "task_identity",
+                    "attempt_number",
+                    "operation_id",
+                    "status",
+                    "task_revision",
+                    "owner_id",
+                    "fencing_generation",
+                    "accepted_at",
+                    "started_at",
+                    "completed_at",
+                    "outcome",
+                }
+            ),
+            label="attempt record",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        identity_data = _as_mapping(normalized["task_identity"], "attempt task identity")
+        _check_fields(
+            identity_data,
+            required=frozenset({"plan_id", "plan_revision", "task_id"}),
+            label="attempt task identity",
+        )
+        raw_outcome = normalized["outcome"]
+        return cls(
+            task_identity=TaskIdentity(
+                PlanRevisionId(
+                    PlanId(cast(str, identity_data["plan_id"])),
+                    cast(int, identity_data["plan_revision"]),
+                ),
+                TaskId(cast(str, identity_data["task_id"])),
+            ),
+            attempt_number=cast(int, normalized["attempt_number"]),
+            operation_id=_coerce_operation_id(normalized["operation_id"]),
+            status=cast(OperationStatus, normalized["status"]),
+            task_revision=cast(int, normalized["task_revision"]),
+            owner_id=cast(str, normalized["owner_id"]),
+            fencing_generation=cast(int, normalized["fencing_generation"]),
+            accepted_at=_datetime_from_text(
+                "attempt accepted timestamp",
+                normalized["accepted_at"],
+            ),
+            started_at=(
+                _datetime_from_text("attempt start timestamp", normalized["started_at"])
+                if normalized["started_at"] is not None
+                else None
+            ),
+            completed_at=(
+                _datetime_from_text("attempt completion timestamp", normalized["completed_at"])
+                if normalized["completed_at"] is not None
+                else None
+            ),
+            outcome=(
+                OperationOutcome.from_dict(_as_mapping(raw_outcome, "attempt outcome"))
+                if raw_outcome is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStoreSnapshot:
+    """One immutable bounded recovery view for an exact plan revision."""
+
+    plan: PlanRevision
+    tasks: tuple[TaskSnapshot, ...]
+    operations: tuple[OperationRecord, ...] = ()
+    attempts: tuple[AttemptRecord, ...] = ()
+    budget: BudgetSnapshot = BudgetSnapshot()
+    revision: int = 0
+    next_operation_sequence: int = 1
+    expired_operation_ids: tuple[OperationId, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "plan", _canonical_plan(self.plan))
+        if not isinstance(self.tasks, tuple) or not all(
+            isinstance(item, TaskSnapshot) for item in self.tasks
+        ):
+            raise TaskStoreValidationError("task store tasks must be a tuple of TaskSnapshot")
+        if tuple(item.task_id for item in self.tasks) != self.plan.task_ids:
+            raise TaskStoreValidationError("task snapshot task identities do not match plan")
+        if any(item.plan_revision_id != self.plan.revision_id for item in self.tasks):
+            raise TaskStoreIdentityError("task snapshot is outside the plan scope")
+        if len({item.identity for item in self.tasks}) != len(self.tasks):
+            raise TaskStoreValidationError("task snapshot identities must be unique")
+        if not isinstance(self.operations, tuple) or not all(
+            isinstance(item, OperationRecord) for item in self.operations
+        ):
+            raise TaskStoreValidationError("task store operations must be a tuple")
+        if len({item.operation_id for item in self.operations}) != len(self.operations):
+            raise TaskStoreValidationError("operation IDs must be unique")
+        if not isinstance(self.attempts, tuple) or not all(
+            isinstance(item, AttemptRecord) for item in self.attempts
+        ):
+            raise TaskStoreValidationError("task store attempts must be a tuple")
+        if len({item.operation_id for item in self.attempts}) != len(self.attempts):
+            raise TaskStoreValidationError("attempt operation IDs must be unique")
+        operation_ids = {item.operation_id for item in self.operations}
+        attempt_ids = {item.operation_id for item in self.attempts}
+        if operation_ids != attempt_ids:
+            raise TaskStoreValidationError("operation and attempt evidence must match")
+        attempts_by_operation = {item.operation_id: item for item in self.attempts}
+        for operation_item in self.operations:
+            attempt_item = attempts_by_operation[operation_item.operation_id]
+            if (
+                attempt_item.task_identity != operation_item.task_identity
+                or attempt_item.attempt_number != operation_item.attempt_number
+                or attempt_item.status is not operation_item.status
+                or attempt_item.task_revision != operation_item.task_revision
+                or attempt_item.owner_id != operation_item.owner_id
+                or attempt_item.fencing_generation != operation_item.fencing_generation
+                or attempt_item.accepted_at != operation_item.accepted_at
+                or attempt_item.started_at != operation_item.started_at
+                or attempt_item.completed_at != operation_item.completed_at
+                or attempt_item.outcome != operation_item.outcome
+            ):
+                raise TaskStoreCorruptError("operation and attempt evidence do not match")
+        plan_revision_id = self.plan.revision_id
+        for operation_item in self.operations:
+            if operation_item.task_identity.plan_revision_id != plan_revision_id:
+                raise TaskStoreIdentityError("operation record is outside the plan scope")
+            if operation_item.task_identity.task_id not in self.plan.task_ids:
+                raise TaskStoreIdentityError("operation record references an unknown task")
+        for attempt_item in self.attempts:
+            if attempt_item.task_identity.plan_revision_id != plan_revision_id:
+                raise TaskStoreIdentityError("attempt record is outside the plan scope")
+        object.__setattr__(
+            self,
+            "budget",
+            self.budget
+            if type(self.budget) is BudgetSnapshot
+            else BudgetSnapshot.from_dict(self.budget.to_dict()),
+        )
+        reservations_by_id = {
+            item.reservation_id: item for item in self.budget.reservations
+        }
+        for operation_item in self.operations:
+            reservation_id = operation_item.reservation_id
+            if reservation_id is None:
+                raise TaskStoreCorruptError(
+                    "operation is missing its budget reservation"
+                )
+            reservation = reservations_by_id.get(reservation_id)
+            if reservation is None:
+                raise TaskStoreCorruptError(
+                    "operation budget reservation does not exist"
+                )
+            if (
+                reservation.operation_id != operation_item.operation_id
+                or reservation.attempt_number != operation_item.attempt_number
+                or reservation.consumer_kind != "operation_attempt"
+                or reservation.consumer_id != operation_item.operation_id.value
+            ):
+                raise TaskStoreCorruptError(
+                    "operation budget reservation identity does not match operation"
+                )
+        object.__setattr__(
+            self, "revision", _require_int("task store revision", self.revision, minimum=0)
+        )
+        object.__setattr__(
+            self,
+            "next_operation_sequence",
+            _require_int("next operation sequence", self.next_operation_sequence, minimum=1),
+        )
+        if (
+            self.operations
+            and max(item.submitted_sequence for item in self.operations)
+            >= self.next_operation_sequence
+        ):
+            raise TaskStoreValidationError(
+                "next operation sequence is not ahead of retained operations"
+            )
+        normalized_expired = tuple(
+            _coerce_operation_id(item) for item in self.expired_operation_ids
+        )
+        if len(normalized_expired) != len(set(normalized_expired)):
+            raise TaskStoreValidationError("expired operation IDs must be unique")
+        if set(normalized_expired).intersection(operation_ids):
+            raise TaskStoreValidationError("operation ID cannot be both retained and expired")
+        object.__setattr__(self, "expired_operation_ids", normalized_expired)
+        task_map = {item.identity: item for item in self.tasks}
+        operations_by_id = {item.operation_id: item for item in self.operations}
+        allowed_statuses = {
+            TaskStatus.SUCCEEDED: {OperationStatus.SUCCEEDED},
+            TaskStatus.FAILED: {OperationStatus.FAILED, OperationStatus.CANCELLED},
+            TaskStatus.CANCELLED: {OperationStatus.CANCELLED},
+            TaskStatus.BLOCKED: {
+                OperationStatus.FAILED,
+                OperationStatus.CANCELLED,
+                OperationStatus.STALE,
+            },
+            TaskStatus.STALE: {OperationStatus.STALE},
+        }
+        for task in self.tasks:
+            operation_id = task.current_operation_id
+            if operation_id is None:
+                continue
+            operation = operations_by_id.get(operation_id)
+            if operation is None:
+                if operation_id not in normalized_expired:
+                    raise TaskStoreCorruptError(
+                        "task current operation is neither retained nor expired"
+                    )
+                continue
+            if operation.task_identity != task.identity:
+                raise TaskStoreCorruptError(
+                    "task current operation identity does not match task"
+                )
+            if task.status in {TaskStatus.PENDING, TaskStatus.READY}:
+                raise TaskStoreCorruptError(
+                    "non-running task retains an operation identity"
+                )
+            expected_operation_statuses = allowed_statuses.get(task.status)
+            if (
+                expected_operation_statuses is not None
+                and operation.status not in expected_operation_statuses
+            ):
+                raise TaskStoreCorruptError(
+                    "terminal task status does not match retained operation"
+                )
+            if (
+                task.status is TaskStatus.SUCCEEDED
+                and (
+                    operation.outcome is None
+                    or not operation.outcome.is_clean_success
+                )
+            ):
+                raise TaskStoreCorruptError(
+                    "succeeded task lacks clean retained operation evidence"
+                )
+            if task.status is TaskStatus.CANCELLED and (
+                operation.outcome is None or not _has_proven_no_effect(operation.outcome)
+            ):
+                raise TaskStoreCorruptError(
+                    "cancelled task lacks proven no-effect operation evidence"
+                )
+        active_operations: dict[TaskIdentity, OperationRecord] = {}
+        for operation_item in self.operations:
+            if operation_item.status in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}:
+                if operation_item.task_identity in active_operations:
+                    raise TaskStoreValidationError("a task cannot have two active operations")
+                active_operations[operation_item.task_identity] = operation_item
+        for identity, task in task_map.items():
+            active_operation = active_operations.get(identity)
+            if task.status is TaskStatus.RUNNING:
+                if (
+                    active_operation is None
+                    or task.current_operation_id != active_operation.operation_id
+                ):
+                    raise TaskStoreValidationError("running task lacks its active operation")
+                if active_operation.status not in {
+                    OperationStatus.ACCEPTED,
+                    OperationStatus.RUNNING,
+                }:
+                    raise TaskStoreValidationError("running task references a terminal operation")
+                if task.attempt_number != active_operation.attempt_number:
+                    raise TaskStoreValidationError("task attempt does not match active operation")
+                if task.revision != active_operation.task_revision:
+                    raise TaskStoreValidationError(
+                        "task revision does not match active operation"
+                    )
+                if (
+                    task.owner_id != active_operation.owner_id
+                    or task.fencing_generation != active_operation.fencing_generation
+                ):
+                    raise TaskStoreValidationError("task lease does not match active operation")
+                if task.lease_expires_at != active_operation.lease_expires_at:
+                    raise TaskStoreValidationError(
+                        "task lease expiry does not match active operation"
+                    )
+            elif active_operation is not None:
+                raise TaskStoreValidationError("non-running task has an active operation")
+
+    @property
+    def plan_revision_id(self) -> PlanRevisionId:
+        return self.plan.revision_id
+
+    def task(self, task_id: TaskId | str) -> TaskSnapshot:
+        requested = task_id if isinstance(task_id, TaskId) else TaskId(task_id)
+        for item in self.tasks:
+            if item.task_id == requested:
+                return item
+        raise TaskNotFoundError(f"task '{requested.value}' is not present in the plan")
+
+    def operation(self, operation_id: OperationId | str) -> OperationRecord:
+        requested = _coerce_operation_id(operation_id)
+        for item in self.operations:
+            if item.operation_id == requested:
+                return item
+        if requested in self.expired_operation_ids:
+            raise OperationHistoryExpiredError(
+                f"operation '{requested.value}' is outside the retention window"
+            )
+        raise OperationNotFoundError(f"operation '{requested.value}' is not present")
+
+    def reservation(self, reservation_id: ReservationId | str) -> BudgetReservation:
+        return self.budget.reservation(reservation_id)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "plan": self.plan.to_dict(),
+            "tasks": [item.to_dict() for item in self.tasks],
+            "operations": [item.to_dict() for item in self.operations],
+            "attempts": [item.to_dict() for item in self.attempts],
+            "budget": self.budget.to_dict(),
+            "revision": self.revision,
+            "next_operation_sequence": self.next_operation_sequence,
+            "expired_operation_ids": [item.value for item in self.expired_operation_ids],
+        }
+
+    def to_json(self, *, max_bytes: int = _MAX_SNAPSHOT_JSON_BYTES) -> str:
+        rendered = _json_dumps(self.to_dict(), "task store snapshot")
+        if len(rendered.encode("utf-8")) > max_bytes:
+            raise TaskStoreValidationError("task store snapshot exceeds serialized byte bound")
+        return rendered
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, object],
+        *,
+        limits: TaskStoreLimits | None = None,
+    ) -> TaskStoreSnapshot:
+        limits = limits or TaskStoreLimits()
+        normalized = _as_mapping(data, "task store snapshot")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "plan",
+                    "tasks",
+                    "operations",
+                    "attempts",
+                    "budget",
+                    "revision",
+                    "next_operation_sequence",
+                    "expired_operation_ids",
+                }
+            ),
+            label="task store snapshot",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        raw_tasks = normalized["tasks"]
+        raw_operations = normalized["operations"]
+        raw_attempts = normalized["attempts"]
+        raw_expired = normalized["expired_operation_ids"]
+        if (
+            not isinstance(raw_tasks, list)
+            or not isinstance(raw_operations, list)
+            or len(raw_tasks) > _MAX_TASK_SNAPSHOT_TASKS
+            or len(raw_operations) > limits.max_operation_history
+        ):
+            raise TaskStoreValidationError("task store records must be arrays")
+        if (
+            not isinstance(raw_attempts, list)
+            or not isinstance(raw_expired, list)
+            or len(raw_attempts) > limits.max_operation_history
+        ):
+            raise TaskStoreValidationError("task store history must be arrays")
+        raw_budget = _as_mapping(normalized["budget"], "budget snapshot")
+        raw_reservations = raw_budget.get("reservations")
+        if isinstance(raw_reservations, list) and len(raw_reservations) > limits.max_reservations:
+            raise TaskStoreValidationError("budget reservation history exceeds its bound")
+        snapshot = cls(
+            plan=PlanRevision.from_dict(_as_mapping(normalized["plan"], "plan revision")),
+            tasks=tuple(
+                TaskSnapshot.from_dict(_as_mapping(item, "task snapshot")) for item in raw_tasks
+            ),
+            operations=tuple(
+                OperationRecord.from_dict(_as_mapping(item, "operation record"))
+                for item in raw_operations
+            ),
+            attempts=tuple(
+                AttemptRecord.from_dict(_as_mapping(item, "attempt record"))
+                for item in raw_attempts
+            ),
+            budget=BudgetSnapshot.from_dict(raw_budget),
+            revision=cast(int, normalized["revision"]),
+            next_operation_sequence=cast(int, normalized["next_operation_sequence"]),
+            expired_operation_ids=tuple(_coerce_operation_id(item) for item in raw_expired),
+        )
+        _validate_snapshot_limits(snapshot, limits)
+        return snapshot
+
+    @classmethod
+    def from_json(
+        cls,
+        payload: str | bytes,
+        *,
+        max_bytes: int = _MAX_SNAPSHOT_JSON_BYTES,
+        limits: TaskStoreLimits | None = None,
+    ) -> TaskStoreSnapshot:
+        if isinstance(payload, bytes):
+            if len(payload) > max_bytes:
+                raise TaskStoreValidationError("task store snapshot exceeds serialized byte bound")
+            try:
+                payload = payload.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise TaskStoreValidationError(
+                    "task store snapshot must be valid UTF-8 JSON"
+                ) from exc
+        elif not isinstance(payload, str):
+            raise TaskStoreValidationError("task store snapshot must be text or bytes")
+        try:
+            payload_size = len(payload.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise TaskStoreValidationError(
+                "task store snapshot must be valid UTF-8 JSON"
+            ) from exc
+        if payload_size > max_bytes:
+            raise TaskStoreValidationError("task store snapshot exceeds serialized byte bound")
+        return cls.from_dict(
+            _json_loads(payload, "task store snapshot", maximum_bytes=max_bytes),
+            limits=limits,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskClaim:
+    """Result of the atomic ready-task claim transaction."""
+
+    snapshot: TaskStoreSnapshot
+    task: TaskSnapshot
+    operation: OperationRecord
+    attempt: AttemptRecord
+    reservation: BudgetReservation
+
+
+@dataclass(frozen=True, slots=True)
+class OperationPollingProjection:
+    """Bounded, content-free operation projection for exact polling."""
+
+    operation_id: OperationId
+    plan_revision_id: PlanRevisionId
+    task_id: TaskId
+    task_status: TaskStatus
+    operation_status: OperationStatus
+    task_revision: int
+    operation_revision: int
+    attempt_number: int
+    owner_id: str
+    fencing_generation: int
+    lease_expires_at: datetime
+    reservation_state: BudgetReservationState
+    outcome: OperationOutcome | None = None
+
+    @property
+    def terminal(self) -> bool:
+        return self.operation_status.is_terminal
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: TaskStoreSnapshot,
+        operation: OperationRecord,
+    ) -> OperationPollingProjection:
+        if not isinstance(snapshot, TaskStoreSnapshot):
+            raise TaskStoreValidationError("polling projection requires a TaskStoreSnapshot")
+        if not isinstance(operation, OperationRecord):
+            raise TaskStoreValidationError("polling projection requires an OperationRecord")
+        if operation.task_identity.plan_revision_id != snapshot.plan_revision_id:
+            raise TaskStoreIdentityError(
+                "polling operation is outside the supplied snapshot scope"
+            )
+        try:
+            retained_operation = snapshot.operation(operation.operation_id)
+        except (OperationHistoryExpiredError, OperationNotFoundError) as exc:
+            raise TaskStoreIdentityError(
+                "polling operation is not retained in the supplied snapshot"
+            ) from exc
+        if retained_operation != operation:
+            raise TaskStoreIdentityError(
+                "polling operation does not match supplied snapshot evidence"
+            )
+        task = snapshot.task(operation.task_identity.task_id)
+        if operation.reservation_id is None:
+            raise TaskStoreCorruptError("operation is missing its budget reservation")
+        return cls(
+            operation_id=operation.operation_id,
+            plan_revision_id=operation.task_identity.plan_revision_id,
+            task_id=operation.task_identity.task_id,
+            task_status=task.status,
+            operation_status=operation.status,
+            task_revision=task.revision,
+            operation_revision=operation.operation_revision,
+            attempt_number=operation.attempt_number,
+            owner_id=operation.owner_id,
+            fencing_generation=operation.fencing_generation,
+            lease_expires_at=operation.lease_expires_at,
+            reservation_state=snapshot.budget.reservation(operation.reservation_id).state,
+            outcome=operation.outcome,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "operation_id": self.operation_id.value,
+            "plan_id": self.plan_revision_id.plan_id.value,
+            "plan_revision": self.plan_revision_id.revision,
+            "task_id": self.task_id.value,
+            "task_status": self.task_status.value,
+            "operation_status": self.operation_status.value,
+            "task_revision": self.task_revision,
+            "operation_revision": self.operation_revision,
+            "attempt_number": self.attempt_number,
+            "owner_id": self.owner_id,
+            "fencing_generation": self.fencing_generation,
+            "lease_expires_at": _datetime_to_text(self.lease_expires_at),
+            "reservation_state": self.reservation_state.value,
+            "outcome": self.outcome.to_dict() if self.outcome else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StaleRecoveryDecision:
+    """Trusted explicit decision separating safe retry from reconciliation."""
+
+    action: StaleRecoveryAction
+    outcome: OperationOutcome
+    reason_code: str
+    source_operation_id: OperationId | None = None
+    source_operation_revision: int | None = None
+    source_outcome_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "action",
+            _coerce_enum(self.action, StaleRecoveryAction, "stale recovery action"),
+        )
+        if not isinstance(self.outcome, OperationOutcome):
+            raise TaskStoreValidationError("stale recovery requires an OperationOutcome")
+        object.__setattr__(
+            self,
+            "reason_code",
+            _sanitized_diagnostic(
+                "stale recovery reason code", self.reason_code, _MAX_REASON_CODE_CHARACTERS
+            ),
+        )
+        source_fields = (
+            self.source_operation_id,
+            self.source_operation_revision,
+            self.source_outcome_digest,
+        )
+        if any(item is not None for item in source_fields):
+            if not all(item is not None for item in source_fields):
+                raise TaskStoreValidationError(
+                    "stale recovery source binding must be complete"
+                )
+            object.__setattr__(
+                self,
+                "source_operation_id",
+                _coerce_operation_id(self.source_operation_id),
+            )
+            object.__setattr__(
+                self,
+                "source_operation_revision",
+                _require_int(
+                    "stale recovery source operation revision",
+                    self.source_operation_revision,
+                    minimum=1,
+                ),
+            )
+            digest = _bounded_text(
+                "stale recovery source outcome digest",
+                self.source_outcome_digest,
+                64,
+            )
+            if len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise TaskStoreValidationError(
+                    "stale recovery source outcome digest is invalid"
+                )
+            object.__setattr__(self, "source_outcome_digest", digest)
+
+    @classmethod
+    def bind(
+        cls,
+        operation: OperationRecord,
+        outcome: OperationOutcome,
+    ) -> StaleRecoveryDecision:
+        """Bind trusted recovery evidence to the persisted stale operation."""
+
+        if not isinstance(operation, OperationRecord):
+            raise TaskStoreValidationError("stale recovery binding requires an operation record")
+        if operation.status is not OperationStatus.STALE or operation.outcome is None:
+            raise TaskStoreValidationError("stale recovery binding requires a stale operation")
+        classified = classify_stale_recovery(outcome)
+        return cls(
+            action=classified.action,
+            outcome=classified.outcome,
+            reason_code=classified.reason_code,
+            source_operation_id=operation.operation_id,
+            source_operation_revision=operation.operation_revision,
+            source_outcome_digest=_operation_outcome_digest(operation.outcome),
+        )
+
+
+def classify_stale_recovery(outcome: OperationOutcome) -> StaleRecoveryDecision:
+    """Classify explicit bounded evidence without automatically changing a task."""
+
+    if not isinstance(outcome, OperationOutcome):
+        raise TaskStoreValidationError("stale recovery requires an OperationOutcome")
+    if (
+        outcome.operation_status is OperationStatus.STALE
+        and outcome.retry_safety is RetrySafety.SAFE
+        and outcome.effect_state is EffectState.NONE
+        and outcome.transport_completion
+        in {TransportCompletion.NOT_SENT, TransportCompletion.NOT_APPLICABLE}
+        and outcome.observation_completeness is ObservationCompleteness.COMPLETE
+        and outcome.state_owner_outcome
+        in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+    ):
+        return StaleRecoveryDecision(
+            StaleRecoveryAction.SAFE_RETRY,
+            outcome,
+            "safe_retry",
+        )
+    if outcome.has_possible_effect:
+        reason = "unknown_effect"
+    elif outcome.observation_completeness is not ObservationCompleteness.COMPLETE:
+        reason = "observation_incomplete"
+    elif outcome.retry_safety is not RetrySafety.SAFE:
+        reason = "retry_not_safe"
+    else:
+        reason = "recovery_required"
+    return StaleRecoveryDecision(StaleRecoveryAction.BLOCKED, outcome, reason)
+
+
+class TaskStore(Protocol):
+    """Provider-neutral exact-scope task persistence and ownership contract."""
+
+    def create_plan(
+        self,
+        plan: PlanRevision,
+        *,
+        budget: BudgetSnapshot | None = None,
+    ) -> TaskStoreSnapshot: ...
+
+    def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot: ...
+
+    def load_plan(self, plan_revision_id: PlanRevisionId) -> PlanRevision: ...
+
+    def load_task(self, identity: TaskIdentity) -> TaskSnapshot: ...
+
+    def apply_task_transition(
+        self,
+        identity: TaskIdentity,
+        status: TaskStatus,
+        *,
+        expected_revision: int,
+        reason: TaskTransitionReason,
+    ) -> TaskSnapshot: ...
+
+    def claim_ready_task(
+        self,
+        identity: TaskIdentity,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        lease_duration: timedelta,
+        operation_id: OperationId | None = None,
+        reservation_id: ReservationId | None = None,
+    ) -> TaskClaim: ...
+
+    def start_operation(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+    ) -> OperationRecord: ...
+
+    def renew_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        lease_duration: timedelta,
+    ) -> TaskSnapshot: ...
+
+    def release_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+    ) -> TaskStoreSnapshot: ...
+
+    def expire_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+    ) -> TaskStoreSnapshot: ...
+
+    def terminal_commit(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        outcome: OperationOutcome,
+        task_status: TaskStatus,
+        reason: TaskTransitionReason,
+    ) -> TaskStoreSnapshot: ...
+
+    def recover_stale_task(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        decision: StaleRecoveryDecision,
+    ) -> TaskStoreSnapshot: ...
+
+    def load_operation(
+        self,
+        plan_revision_id: PlanRevisionId,
+        operation_id: OperationId,
+    ) -> OperationRecord: ...
+
+    def poll_operation(
+        self,
+        plan_revision_id: PlanRevisionId,
+        operation_id: OperationId,
+    ) -> OperationPollingProjection: ...
+
+
+R = TypeVar("R")
+_Mutation = Callable[[TaskStoreSnapshot], tuple[TaskStoreSnapshot, R]]
+
+
+def _clock_now(clock: Clock) -> datetime:
+    try:
+        return _coerce_datetime("task store clock", clock())
+    except TaskStoreError:
+        raise
+    except Exception as exc:
+        raise TaskStoreError("task store clock failed") from exc
+
+
+def _replace_task(
+    snapshot: TaskStoreSnapshot,
+    replacement: TaskSnapshot,
+) -> tuple[TaskSnapshot, ...]:
+    return tuple(
+        replacement if item.identity == replacement.identity else item for item in snapshot.tasks
+    )
+
+
+def _replace_operation(
+    snapshot: TaskStoreSnapshot,
+    replacement: OperationRecord,
+) -> tuple[OperationRecord, ...]:
+    replaced = False
+    operations: list[OperationRecord] = []
+    for item in snapshot.operations:
+        if item.operation_id == replacement.operation_id:
+            operations.append(replacement)
+            replaced = True
+        else:
+            operations.append(item)
+    if not replaced:
+        raise TaskStoreCorruptError("operation replacement target is missing")
+    return tuple(operations)
+
+
+def _replace_attempt(
+    snapshot: TaskStoreSnapshot,
+    replacement: AttemptRecord,
+) -> tuple[AttemptRecord, ...]:
+    replaced = False
+    attempts: list[AttemptRecord] = []
+    for item in snapshot.attempts:
+        if item.operation_id == replacement.operation_id:
+            attempts.append(replacement)
+            replaced = True
+        else:
+            attempts.append(item)
+    if not replaced:
+        raise TaskStoreCorruptError("attempt replacement target is missing")
+    return tuple(attempts)
+
+
+def _prune_history(
+    snapshot: TaskStoreSnapshot,
+    operations: tuple[OperationRecord, ...],
+    attempts: tuple[AttemptRecord, ...],
+    *,
+    limits: TaskStoreLimits,
+) -> tuple[
+    tuple[OperationRecord, ...],
+    tuple[AttemptRecord, ...],
+    tuple[OperationId, ...],
+]:
+    if len(operations) <= limits.max_operation_history:
+        return operations, attempts, snapshot.expired_operation_ids
+    active = tuple(
+        item
+        for item in operations
+        if item.status in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}
+    )
+    if len(active) > limits.max_operation_history:
+        raise TaskStoreValidationError("active operation history exceeds its bound")
+    removable = sorted(
+        (
+            item
+            for item in operations
+            if item.status not in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}
+        ),
+        key=lambda item: item.submitted_sequence,
+    )
+    remove_count = len(operations) - limits.max_operation_history
+    if len(removable) < remove_count:
+        raise TaskStoreValidationError("operation history cannot retain all active records")
+    evicted = {item.operation_id for item in removable[:remove_count]}
+    retained_operations = tuple(item for item in operations if item.operation_id not in evicted)
+    retained_attempts = tuple(item for item in attempts if item.operation_id not in evicted)
+    expired = list(snapshot.expired_operation_ids)
+    for operation_id in (item.operation_id for item in removable[:remove_count]):
+        if operation_id not in expired:
+            expired.append(operation_id)
+    # Exact expiry tombstones stay bounded by the snapshot byte limit instead
+    # of being silently discarded with the retained operation records.
+    return retained_operations, retained_attempts, tuple(expired)
+
+
+def _candidate_snapshot(
+    current: TaskStoreSnapshot,
+    *,
+    tasks: tuple[TaskSnapshot, ...] | None = None,
+    operations: tuple[OperationRecord, ...] | None = None,
+    attempts: tuple[AttemptRecord, ...] | None = None,
+    budget: BudgetSnapshot | None = None,
+    next_operation_sequence: int | None = None,
+    expired_operation_ids: tuple[OperationId, ...] | None = None,
+    limits: TaskStoreLimits,
+) -> TaskStoreSnapshot:
+    retained_operations = current.operations if operations is None else operations
+    retained_attempts = current.attempts if attempts is None else attempts
+    (
+        retained_operations,
+        retained_attempts,
+        retained_expired,
+    ) = _prune_history(
+        current,
+        retained_operations,
+        retained_attempts,
+        limits=limits,
+    )
+    return TaskStoreSnapshot(
+        plan=current.plan,
+        tasks=current.tasks if tasks is None else tasks,
+        operations=retained_operations,
+        attempts=retained_attempts,
+        budget=current.budget if budget is None else budget,
+        revision=current.revision + 1,
+        next_operation_sequence=(
+            current.next_operation_sequence
+            if next_operation_sequence is None
+            else next_operation_sequence
+        ),
+        expired_operation_ids=(
+            retained_expired
+            if expired_operation_ids is None
+            else expired_operation_ids
+            + tuple(item for item in retained_expired if item not in expired_operation_ids)
+        ),
+    )
+
+
+def _find_task(snapshot: TaskStoreSnapshot, identity: TaskIdentity) -> TaskSnapshot:
+    identity = _canonical_task_identity(identity)
+    for item in snapshot.tasks:
+        if item.identity == identity:
+            return item
+    raise TaskNotFoundError(
+        f"task '{identity.task_id.value}' is not present in the requested plan revision"
+    )
+
+
+def _find_operation_for_task(
+    snapshot: TaskStoreSnapshot,
+    task: TaskSnapshot,
+    operation_id: OperationId,
+) -> OperationRecord:
+    operation_id = _coerce_operation_id(operation_id)
+    if task.current_operation_id != operation_id:
+        raise TaskStoreIdentityError("operation is not the current task operation")
+    return snapshot.operation(operation_id)
+
+
+def _require_expected_revision(task: TaskSnapshot, expected_revision: int) -> None:
+    expected_revision = _require_int(
+        "expected task revision",
+        expected_revision,
+        minimum=0,
+    )
+    if task.revision != expected_revision:
+        raise TaskStoreConflictError(
+            f"task revision conflict: expected {expected_revision}, found {task.revision}"
+        )
+
+
+def _require_owner_and_fence(
+    task: TaskSnapshot,
+    operation: OperationRecord,
+    *,
+    owner_id: str,
+    fencing_generation: int,
+) -> None:
+    owner_id = _bounded_text("owner ID", owner_id, _MAX_OWNER_ID_CHARACTERS)
+    fencing_generation = _require_int(
+        "fencing generation",
+        fencing_generation,
+        minimum=1,
+    )
+    if task.owner_id != owner_id or operation.owner_id != owner_id:
+        raise TaskFenceConflictError("task owner identity is no longer current")
+    if (
+        task.fencing_generation != fencing_generation
+        or operation.fencing_generation != fencing_generation
+    ):
+        raise TaskFenceConflictError("task fencing generation is no longer current")
+
+
+def _require_active_lease(
+    task: TaskSnapshot,
+    operation: OperationRecord,
+    *,
+    now: datetime,
+) -> None:
+    if task.status is not TaskStatus.RUNNING or operation.status not in {
+        OperationStatus.ACCEPTED,
+        OperationStatus.RUNNING,
+    }:
+        raise TaskLeaseError("task does not have an active operation lease")
+    if task.lease_expires_at is None or now >= task.lease_expires_at:
+        raise TaskLeaseExpiredError("task operation lease has expired")
+    if operation.lease_expires_at != task.lease_expires_at:
+        raise TaskStoreCorruptError("task and operation lease expiries do not match")
+
+
+def _terminal_settlement(
+    outcome: OperationOutcome,
+) -> tuple[BudgetReservationState, int | None, str | None]:
+    if outcome.has_possible_effect:
+        return BudgetReservationState.UNRESOLVED, None, outcome.reason_code or "unknown_effect"
+    return (
+        BudgetReservationState.COMMITTED,
+        outcome.observed_units if outcome.observed_units is not None else 0,
+        outcome.reason_code,
+    )
+
+
+def _validate_terminal_request(
+    outcome: OperationOutcome,
+    *,
+    task_status: TaskStatus,
+    reason: TaskTransitionReason,
+) -> None:
+    if not isinstance(outcome, OperationOutcome):
+        raise TaskStoreValidationError("terminal commit requires an OperationOutcome")
+    if not isinstance(task_status, TaskStatus):
+        try:
+            task_status = TaskStatus(str.__str__(cast(str, task_status)))
+        except (TypeError, ValueError) as exc:
+            raise TaskStoreValidationError("terminal commit task status is invalid") from exc
+    if not isinstance(reason, TaskTransitionReason):
+        try:
+            reason = TaskTransitionReason(str.__str__(cast(str, reason)))
+        except (TypeError, ValueError) as exc:
+            raise TaskStoreValidationError("terminal commit reason is invalid") from exc
+    if task_status not in {
+        TaskStatus.SUCCEEDED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+        TaskStatus.BLOCKED,
+    }:
+        raise TaskStoreValidationError("terminal commit requires a terminal task outcome")
+    if outcome.operation_status is OperationStatus.STALE:
+        raise TaskStoreValidationError("stale operation requires explicit stale recovery")
+    if task_status is TaskStatus.SUCCEEDED:
+        if outcome.operation_status is not OperationStatus.SUCCEEDED:
+            raise TaskStoreValidationError("succeeded task requires a succeeded operation")
+        if not outcome.is_clean_success:
+            raise TaskStoreValidationError("succeeded task lacks clean operation evidence")
+    if task_status is TaskStatus.FAILED and outcome.operation_status not in {
+        OperationStatus.FAILED,
+        OperationStatus.CANCELLED,
+    }:
+        raise TaskStoreValidationError("failed task requires a failed or cancelled operation")
+    if (
+        task_status is TaskStatus.CANCELLED
+        and outcome.operation_status is not OperationStatus.CANCELLED
+    ):
+        raise TaskStoreValidationError("cancelled task requires a cancelled operation")
+    if task_status is TaskStatus.CANCELLED and not _has_proven_no_effect(outcome):
+        raise TaskStoreValidationError(
+            "cancelled task requires proven no-effect evidence"
+        )
+    if task_status is TaskStatus.BLOCKED and outcome.operation_status is OperationStatus.SUCCEEDED:
+        raise TaskStoreValidationError("blocked task cannot hide a clean succeeded operation")
+    # The domain Task.transition call below remains the authority for the
+    # exact status/reason pair; this check only rejects impossible outcomes.
+
+
+def _expired_before_start_outcome() -> OperationOutcome:
+    return OperationOutcome(
+        operation_status=OperationStatus.CANCELLED,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_SENT,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+        reason_code="lease_expired_before_start",
+    )
+
+
+def _expired_running_outcome() -> OperationOutcome:
+    return OperationOutcome(
+        operation_status=OperationStatus.STALE,
+        effect_state=EffectState.UNKNOWN,
+        transport_completion=TransportCompletion.MAYBE_SENT,
+        observation_completeness=ObservationCompleteness.UNAVAILABLE,
+        retry_safety=RetrySafety.REQUIRES_RECONCILIATION,
+        state_owner_outcome=StateOwnerOutcome.UNKNOWN,
+        reason_code="lease_expired",
+    )
+
+
+def _finish_accepted_operation(
+    current: TaskStoreSnapshot,
+    task: TaskSnapshot,
+    operation: OperationRecord,
+    *,
+    now: datetime,
+    reason: TaskTransitionReason,
+    outcome: OperationOutcome,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, OperationRecord]:
+    if operation.reservation_id is None:
+        raise TaskStoreCorruptError("accepted operation is missing its reservation")
+    new_task = task.task.transition(
+        TaskStatus.CANCELLED,
+        expected_revision=task.revision,
+        reason=reason,
+    )
+    task_replacement = replace(
+        task,
+        task=new_task,
+        owner_id=None,
+        lease_expires_at=None,
+        last_reason_code=outcome.reason_code or reason.value,
+        last_error_category=outcome.error_category,
+        last_diagnostic=outcome.diagnostic,
+    )
+    operation_replacement = replace(
+        operation,
+        status=OperationStatus.CANCELLED,
+        operation_revision=operation.operation_revision + 1,
+        completed_at=now,
+        outcome=outcome,
+    )
+    attempt_replacement = AttemptRecord.from_operation(operation_replacement)
+    budget = current.budget.settle(
+        operation.reservation_id,
+        BudgetReservationState.RELEASED,
+        observed_units=0,
+        reason_code=outcome.reason_code,
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=_replace_operation(current, operation_replacement),
+        attempts=_replace_attempt(current, attempt_replacement),
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, operation_replacement
+
+
+def _finish_running_operation(
+    current: TaskStoreSnapshot,
+    task: TaskSnapshot,
+    operation: OperationRecord,
+    *,
+    now: datetime,
+    outcome: OperationOutcome,
+    task_status: TaskStatus,
+    reason: TaskTransitionReason,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, OperationRecord]:
+    if operation.reservation_id is None:
+        raise TaskStoreCorruptError("running operation is missing its reservation")
+    _validate_terminal_request(outcome, task_status=task_status, reason=reason)
+    new_task = task.task.transition(
+        task_status,
+        expected_revision=task.revision,
+        reason=reason,
+    )
+    task_replacement = replace(
+        task,
+        task=new_task,
+        owner_id=None,
+        lease_expires_at=None,
+        last_reason_code=outcome.reason_code or reason.value,
+        last_error_category=outcome.error_category,
+        last_diagnostic=outcome.diagnostic,
+    )
+    operation_replacement = replace(
+        operation,
+        status=outcome.operation_status,
+        operation_revision=operation.operation_revision + 1,
+        completed_at=now,
+        outcome=outcome,
+    )
+    attempt_replacement = AttemptRecord.from_operation(operation_replacement)
+    settlement, observed_units, settlement_reason = _terminal_settlement(outcome)
+    budget = current.budget.settle(
+        operation.reservation_id,
+        settlement,
+        observed_units=observed_units,
+        reason_code=settlement_reason,
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=_replace_operation(current, operation_replacement),
+        attempts=_replace_attempt(current, attempt_replacement),
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, operation_replacement
+
+
+def _apply_task_transition(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    status: TaskStatus,
+    *,
+    expected_revision: int,
+    reason: TaskTransitionReason,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    _require_expected_revision(task, expected_revision)
+    if task.status is TaskStatus.RUNNING:
+        raise TaskStoreValidationError("running tasks require an operation lifecycle mutation")
+    if task.current_operation_id is not None and task.status not in {
+        TaskStatus.STALE,
+        TaskStatus.BLOCKED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    }:
+        raise TaskStoreValidationError("task has an active operation lifecycle")
+    try:
+        status = TaskStatus(status.value if isinstance(status, TaskStatus) else str(status))
+        reason = TaskTransitionReason(
+            reason.value if isinstance(reason, TaskTransitionReason) else str(reason)
+        )
+    except (TypeError, ValueError) as exc:
+        raise TaskStoreValidationError("task transition status or reason is invalid") from exc
+    if (task.status, status) == (TaskStatus.PENDING, TaskStatus.READY):
+        statuses = {item.task_id: item.status for item in current.tasks}
+        readiness = evaluate_dependency_readiness(
+            current.plan,
+            cast(Mapping[TaskId | str, TaskStatus | str], statuses),
+        )[task.task_id]
+        if not readiness.ready:
+            raise TaskStoreValidationError("task dependencies are not ready")
+    elif (task.status, status) in {
+        (TaskStatus.READY, TaskStatus.CANCELLED),
+        (TaskStatus.FAILED, TaskStatus.READY),
+        (TaskStatus.BLOCKED, TaskStatus.READY),
+        (TaskStatus.CANCELLED, TaskStatus.READY),
+    }:
+        pass
+    else:
+        raise TaskStoreValidationError(
+            "this task transition requires its explicit ownership or recovery method"
+        )
+    new_task = task.task.transition(status, expected_revision=expected_revision, reason=reason)
+    replacement = replace(
+        task,
+        task=new_task,
+        current_operation_id=None if status is TaskStatus.READY else task.current_operation_id,
+        last_reason_code=reason.value,
+        last_error_category=None,
+        last_diagnostic=None,
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, replacement),
+        limits=limits,
+    )
+    return candidate, replacement
+
+
+def _claim_ready_task(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    lease_duration: timedelta,
+    operation_id: OperationId | None,
+    reservation_id: ReservationId | None,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskClaim]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    _require_expected_revision(task, expected_revision)
+    if task.status is not TaskStatus.READY:
+        raise TaskStoreConflictError("only a ready task may be claimed")
+    if task.current_operation_id is not None:
+        raise TaskStoreConflictError("ready task already has an operation identity")
+    owner_id = _bounded_text("owner ID", owner_id, limits.max_owner_id_characters)
+    lease_duration = _positive_duration(
+        lease_duration,
+        maximum_seconds=limits.max_lease_seconds,
+    )
+    operation_id = (
+        _coerce_operation_id(operation_id)
+        if operation_id is not None
+        else OperationId(f"operation-{uuid4().hex}")
+    )
+    if operation_id in {item.operation_id for item in current.operations} or operation_id in set(
+        current.expired_operation_ids
+    ):
+        raise TaskStoreConflictError("operation ID is already used in this plan scope")
+    if len(current.budget.reservations) >= limits.max_reservations:
+        raise TaskBudgetError("budget reservation history exceeds its bound")
+    reservation = BudgetReservation.for_operation(
+        operation_id,
+        attempt_number=task.attempt_number + 1,
+        reservation_id=reservation_id,
+    )
+    now = _clock_now(clock)
+    lease_expires_at = now + lease_duration
+    new_task = task.task.transition(
+        TaskStatus.RUNNING,
+        expected_revision=task.revision,
+        reason=TaskTransitionReason.OWNER_CLAIMED,
+    )
+    fence = task.fencing_generation + 1
+    attempt_number = task.attempt_number + 1
+    task_replacement = replace(
+        task,
+        task=new_task,
+        attempt_number=attempt_number,
+        current_operation_id=operation_id,
+        owner_id=owner_id,
+        lease_expires_at=lease_expires_at,
+        fencing_generation=fence,
+        last_reason_code=TaskTransitionReason.OWNER_CLAIMED.value,
+        last_error_category=None,
+        last_diagnostic=None,
+    )
+    operation = OperationRecord(
+        operation_id=operation_id,
+        task_identity=identity,
+        attempt_number=attempt_number,
+        task_revision=new_task.revision,
+        status=OperationStatus.ACCEPTED,
+        operation_revision=0,
+        owner_id=owner_id,
+        fencing_generation=fence,
+        accepted_at=now,
+        lease_expires_at=lease_expires_at,
+        reservation_id=reservation.reservation_id,
+        submitted_sequence=current.next_operation_sequence,
+    )
+    attempt = AttemptRecord.from_operation(operation)
+    budget = current.budget.reserve(reservation)
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=current.operations + (operation,),
+        attempts=current.attempts + (attempt,),
+        budget=budget,
+        next_operation_sequence=current.next_operation_sequence + 1,
+        limits=limits,
+    )
+    committed_reservation = candidate.budget.reservation(reservation.reservation_id)
+    claim = TaskClaim(
+        snapshot=candidate,
+        task=candidate.task(identity.task_id),
+        operation=candidate.operation(operation_id),
+        attempt=next(item for item in candidate.attempts if item.operation_id == operation_id),
+        reservation=committed_reservation,
+    )
+    return candidate, claim
+
+
+def _start_operation(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    fencing_generation: int,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, OperationRecord]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    _require_expected_revision(task, expected_revision)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    if operation.status is not OperationStatus.ACCEPTED:
+        raise TaskStoreConflictError("only an accepted operation may be started")
+    now = _clock_now(clock)
+    _require_active_lease(task, operation, now=now)
+    replacement = replace(
+        operation,
+        status=OperationStatus.RUNNING,
+        operation_revision=operation.operation_revision + 1,
+        started_at=now,
+    )
+    attempt = AttemptRecord.from_operation(replacement)
+    candidate = _candidate_snapshot(
+        current,
+        operations=_replace_operation(current, replacement),
+        attempts=_replace_attempt(current, attempt),
+        limits=limits,
+    )
+    return candidate, replacement
+
+
+def _renew_lease(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    fencing_generation: int,
+    lease_duration: timedelta,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    _require_expected_revision(task, expected_revision)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    lease_duration = _positive_duration(
+        lease_duration,
+        maximum_seconds=limits.max_lease_seconds,
+    )
+    now = _clock_now(clock)
+    _require_active_lease(task, operation, now=now)
+    expiry = now + lease_duration
+    new_task = replace(task.task, revision=task.revision + 1)
+    task_replacement = replace(task, task=new_task, lease_expires_at=expiry)
+    operation_replacement = replace(
+        operation,
+        task_revision=new_task.revision,
+        operation_revision=operation.operation_revision + 1,
+        lease_expires_at=expiry,
+    )
+    attempt_replacement = AttemptRecord.from_operation(operation_replacement)
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=_replace_operation(current, operation_replacement),
+        attempts=_replace_attempt(current, attempt_replacement),
+        limits=limits,
+    )
+    return candidate, candidate.task(identity.task_id)
+
+
+def _release_lease(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    fencing_generation: int,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    _require_expected_revision(task, expected_revision)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    now = _clock_now(clock)
+    _require_active_lease(task, operation, now=now)
+    if operation.status is not OperationStatus.ACCEPTED:
+        raise TaskStoreValidationError(
+            "a running operation must use terminal_commit instead of releasing its lease"
+        )
+    candidate, _ = _finish_accepted_operation(
+        current,
+        task,
+        operation,
+        now=now,
+        reason=TaskTransitionReason.CANCELLATION_OBSERVED,
+        outcome=OperationOutcome(
+            operation_status=OperationStatus.CANCELLED,
+            effect_state=EffectState.NONE,
+            transport_completion=TransportCompletion.NOT_SENT,
+            observation_completeness=ObservationCompleteness.COMPLETE,
+            retry_safety=RetrySafety.SAFE,
+            state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+            reason_code="lease_released",
+        ),
+        limits=limits,
+    )
+    return candidate, candidate
+
+
+def _expire_lease(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    _require_expected_revision(task, expected_revision)
+    now = _clock_now(clock)
+    if task.lease_expires_at is None or now < task.lease_expires_at:
+        raise TaskLeaseNotExpiredError("task operation lease has not expired")
+    if operation.status is OperationStatus.ACCEPTED:
+        candidate, _ = _finish_accepted_operation(
+            current,
+            task,
+            operation,
+            now=now,
+            reason=TaskTransitionReason.LEASE_EXPIRED_BEFORE_START,
+            outcome=_expired_before_start_outcome(),
+            limits=limits,
+        )
+        return candidate, candidate
+    if operation.status is not OperationStatus.RUNNING:
+        raise TaskStoreConflictError("operation is no longer eligible for expiry detection")
+    stale_task = task.task.transition(
+        TaskStatus.STALE,
+        expected_revision=task.revision,
+        reason=TaskTransitionReason.LEASE_EXPIRED,
+    )
+    task_replacement = replace(
+        task,
+        task=stale_task,
+        owner_id=None,
+        lease_expires_at=None,
+        fencing_generation=task.fencing_generation + 1,
+        last_reason_code="lease_expired",
+        last_error_category=None,
+        last_diagnostic=None,
+    )
+    operation_replacement = replace(
+        operation,
+        status=OperationStatus.STALE,
+        operation_revision=operation.operation_revision + 1,
+        completed_at=now,
+        outcome=_expired_running_outcome(),
+    )
+    if operation.reservation_id is None:
+        raise TaskStoreCorruptError("running operation is missing its reservation")
+    budget = current.budget.settle(
+        operation.reservation_id,
+        BudgetReservationState.UNRESOLVED,
+        reason_code="lease_expired",
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=_replace_operation(current, operation_replacement),
+        attempts=_replace_attempt(current, AttemptRecord.from_operation(operation_replacement)),
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, candidate
+
+
+def _terminal_commit(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    fencing_generation: int,
+    outcome: OperationOutcome,
+    task_status: TaskStatus,
+    reason: TaskTransitionReason,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    _require_expected_revision(task, expected_revision)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    now = _clock_now(clock)
+    _require_active_lease(task, operation, now=now)
+    if operation.status is not OperationStatus.RUNNING:
+        raise TaskStoreConflictError("only a running operation may be terminally committed")
+    candidate, _ = _finish_running_operation(
+        current,
+        task,
+        operation,
+        now=now,
+        outcome=outcome,
+        task_status=task_status,
+        reason=reason,
+        limits=limits,
+    )
+    return candidate, candidate
+
+
+def _require_bound_recovery_decision(
+    operation_id: OperationId,
+    operation: OperationRecord,
+    decision: StaleRecoveryDecision,
+) -> None:
+    if (
+        decision.source_operation_id != operation_id
+        or decision.source_operation_revision != operation.operation_revision
+        or operation.outcome is None
+        or decision.source_outcome_digest != _operation_outcome_digest(operation.outcome)
+    ):
+        raise TaskStoreValidationError(
+            "safe stale recovery requires a decision bound to the persisted operation"
+        )
+
+
+def _recover_stale_task(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    decision: StaleRecoveryDecision,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    if not isinstance(decision, StaleRecoveryDecision):
+        raise TaskStoreValidationError("stale recovery requires a StaleRecoveryDecision")
+    _require_expected_revision(task, expected_revision)
+    if task.status is not TaskStatus.STALE or operation.status is not OperationStatus.STALE:
+        raise TaskStoreConflictError("task is not awaiting stale recovery")
+    expected = classify_stale_recovery(decision.outcome)
+    if (
+        expected.action is not decision.action
+        or expected.reason_code != decision.reason_code
+        or expected.outcome != decision.outcome
+    ):
+        raise TaskStoreValidationError("stale recovery decision does not match its evidence")
+    if operation.reservation_id is None:
+        raise TaskStoreCorruptError("stale operation is missing its reservation")
+    budget = current.budget
+    if decision.action is StaleRecoveryAction.SAFE_RETRY:
+        _require_bound_recovery_decision(operation_id, operation, decision)
+        budget = budget.settle(
+            operation.reservation_id,
+            BudgetReservationState.COMMITTED,
+            observed_units=(
+                decision.outcome.observed_units
+                if decision.outcome.observed_units is not None
+                else 0
+            ),
+            reason_code=decision.reason_code,
+        )
+        target = TaskStatus.READY
+        reason = TaskTransitionReason.RECOVERY_PERMITTED
+    else:
+        if operation.outcome != decision.outcome:
+            raise TaskStoreValidationError(
+                "stale recovery cannot replace persisted operation evidence"
+            )
+        target = TaskStatus.BLOCKED
+        reason = TaskTransitionReason.RECONCILIATION_REQUIRED
+    new_task = task.task.transition(
+        target,
+        expected_revision=task.revision,
+        reason=reason,
+    )
+    task_replacement = replace(
+        task,
+        task=new_task,
+        current_operation_id=(None if target is TaskStatus.READY else task.current_operation_id),
+        last_reason_code=decision.reason_code,
+        last_error_category=decision.outcome.error_category,
+        last_diagnostic=decision.outcome.diagnostic,
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, candidate
+
+
+def _validate_snapshot_limits(
+    snapshot: TaskStoreSnapshot,
+    limits: TaskStoreLimits,
+) -> None:
+    if len(snapshot.operations) > limits.max_operation_history:
+        raise TaskStoreValidationError("operation history exceeds its bound")
+    if len(snapshot.attempts) > limits.max_operation_history:
+        raise TaskStoreValidationError("attempt history exceeds its bound")
+    if len(snapshot.budget.reservations) > limits.max_reservations:
+        raise TaskStoreValidationError("budget reservation history exceeds its bound")
+
+    def validate_optional_text(label: str, value: str | None, maximum: int) -> None:
+        if value is not None:
+            _bounded_text(label, value, maximum)
+
+    def validate_safe_code(label: str, value: str | None, maximum: int) -> None:
+        if value is not None:
+            _sanitized_diagnostic(label, value, maximum)
+
+    def validate_outcome(label: str, outcome: OperationOutcome | None) -> None:
+        if outcome is None:
+            return
+        validate_safe_code(
+            f"{label} reason code",
+            outcome.reason_code,
+            limits.max_reason_code_characters,
+        )
+        validate_safe_code(
+            f"{label} error category",
+            outcome.error_category,
+            limits.max_error_category_characters,
+        )
+        _sanitized_diagnostic(
+            f"{label} diagnostic",
+            outcome.diagnostic,
+            limits.max_diagnostic_characters,
+        )
+
+    for task in snapshot.tasks:
+        if task.current_operation_id is not None:
+            _bounded_text(
+                "task current operation ID",
+                task.current_operation_id.value,
+                limits.max_operation_id_characters,
+            )
+        validate_optional_text("task owner ID", task.owner_id, limits.max_owner_id_characters)
+        validate_safe_code(
+            "task reason code",
+            task.last_reason_code,
+            limits.max_reason_code_characters,
+        )
+        validate_safe_code(
+            "task error category",
+            task.last_error_category,
+            limits.max_error_category_characters,
+        )
+        _sanitized_diagnostic(
+            "task diagnostic",
+            task.last_diagnostic,
+            limits.max_diagnostic_characters,
+        )
+
+    for operation in snapshot.operations:
+        _bounded_text(
+            "operation ID",
+            operation.operation_id.value,
+            limits.max_operation_id_characters,
+        )
+        _bounded_text("operation owner ID", operation.owner_id, limits.max_owner_id_characters)
+        if operation.reservation_id is not None:
+            _bounded_text(
+                "operation reservation ID",
+                operation.reservation_id.value,
+                limits.max_reservation_id_characters,
+            )
+        validate_outcome("operation outcome", operation.outcome)
+
+    for attempt in snapshot.attempts:
+        _bounded_text(
+            "attempt operation ID",
+            attempt.operation_id.value,
+            limits.max_operation_id_characters,
+        )
+        _bounded_text("attempt owner ID", attempt.owner_id, limits.max_owner_id_characters)
+        validate_outcome("attempt outcome", attempt.outcome)
+
+    for reservation in snapshot.budget.reservations:
+        _bounded_text(
+            "budget reservation ID",
+            reservation.reservation_id.value,
+            limits.max_reservation_id_characters,
+        )
+        _bounded_text(
+            "budget consumer kind",
+            reservation.consumer_kind,
+            limits.max_consumer_kind_characters,
+        )
+        _bounded_text(
+            "budget consumer ID",
+            reservation.consumer_id,
+            limits.max_consumer_id_characters,
+        )
+        if reservation.operation_id is not None:
+            _bounded_text(
+                "budget operation ID",
+                reservation.operation_id.value,
+                limits.max_operation_id_characters,
+            )
+        validate_safe_code(
+            "reservation reason code",
+            reservation.reason_code,
+            limits.max_reason_code_characters,
+        )
+
+    for operation_id in snapshot.expired_operation_ids:
+        _bounded_text(
+            "expired operation ID",
+            operation_id.value,
+            limits.max_operation_id_characters,
+        )
+    snapshot.to_json(max_bytes=limits.max_snapshot_json_bytes)
+
+
+class _TaskStoreOperations:
+    """Shared validation and mutation API for both concrete adapters."""
+
+    _limits: TaskStoreLimits
+    _clock: Clock
+
+    def _mutate(self, scope: PlanRevisionId, mutation: _Mutation[R]) -> R:
+        raise NotImplementedError
+
+    def create_plan(
+        self,
+        plan: PlanRevision,
+        *,
+        budget: BudgetSnapshot | None = None,
+    ) -> TaskStoreSnapshot:
+        canonical_plan = _canonical_plan(plan)
+        initial_budget = budget if budget is not None else BudgetSnapshot()
+        if not isinstance(initial_budget, BudgetSnapshot):
+            raise TaskStoreValidationError("task store budget must be a BudgetSnapshot")
+        initial = TaskStoreSnapshot(
+            plan=canonical_plan,
+            tasks=tuple(TaskSnapshot(task) for task in canonical_plan.initial_tasks()),
+            budget=initial_budget,
+        )
+        _validate_snapshot_limits(initial, self._limits)
+        return self._create(initial)
+
+    def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
+        raise NotImplementedError
+
+    def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
+        raise NotImplementedError
+
+    def load_plan(self, plan_revision_id: PlanRevisionId) -> PlanRevision:
+        return self.load_snapshot(plan_revision_id).plan
+
+    def load_task(self, identity: TaskIdentity) -> TaskSnapshot:
+        identity = _canonical_task_identity(identity)
+        return _find_task(self.load_snapshot(identity.plan_revision_id), identity)
+
+    def apply_task_transition(
+        self,
+        identity: TaskIdentity,
+        status: TaskStatus,
+        *,
+        expected_revision: int,
+        reason: TaskTransitionReason,
+    ) -> TaskSnapshot:
+        identity = _canonical_task_identity(identity)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _apply_task_transition(
+                current,
+                identity,
+                status,
+                expected_revision=expected_revision,
+                reason=reason,
+                limits=self._limits,
+            ),
+        )
+
+    def claim_ready_task(
+        self,
+        identity: TaskIdentity,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        lease_duration: timedelta,
+        operation_id: OperationId | None = None,
+        reservation_id: ReservationId | None = None,
+    ) -> TaskClaim:
+        identity = _canonical_task_identity(identity)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _claim_ready_task(
+                current,
+                identity,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                lease_duration=lease_duration,
+                operation_id=operation_id,
+                reservation_id=reservation_id,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def start_operation(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+    ) -> OperationRecord:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _start_operation(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def renew_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        lease_duration: timedelta,
+    ) -> TaskSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _renew_lease(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                lease_duration=lease_duration,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def release_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+    ) -> TaskStoreSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _release_lease(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def expire_lease(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+    ) -> TaskStoreSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _expire_lease(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def terminal_commit(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        outcome: OperationOutcome,
+        task_status: TaskStatus,
+        reason: TaskTransitionReason,
+    ) -> TaskStoreSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _terminal_commit(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                outcome=outcome,
+                task_status=task_status,
+                reason=reason,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def recover_stale_task(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        decision: StaleRecoveryDecision,
+    ) -> TaskStoreSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _recover_stale_task(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                decision=decision,
+                limits=self._limits,
+            ),
+        )
+
+    def load_operation(
+        self,
+        plan_revision_id: PlanRevisionId,
+        operation_id: OperationId,
+    ) -> OperationRecord:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        return self.load_snapshot(scope).operation(operation_id)
+
+    def poll_operation(
+        self,
+        plan_revision_id: PlanRevisionId,
+        operation_id: OperationId,
+    ) -> OperationPollingProjection:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        snapshot = self.load_snapshot(scope)
+        return OperationPollingProjection.from_snapshot(snapshot, snapshot.operation(operation_id))
+
+
+class InMemoryTaskStore(_TaskStoreOperations):
+    """Thread-safe process-local adapter proving the TaskStore contract."""
+
+    def __init__(
+        self,
+        *,
+        limits: TaskStoreLimits | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._limits = limits or TaskStoreLimits()
+        self._clock = clock or _utc_now
+        self._snapshots: dict[PlanRevisionId, TaskStoreSnapshot] = {}
+        self._lock = Lock()
+
+    def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
+        _validate_snapshot_limits(snapshot, self._limits)
+        with self._lock:
+            scope = snapshot.plan_revision_id
+            if scope in self._snapshots:
+                raise TaskStoreConflictError("plan revision identity already exists")
+            self._snapshots[scope] = snapshot
+            return snapshot
+
+    def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        with self._lock:
+            snapshot = self._snapshots.get(scope)
+            if snapshot is None:
+                raise TaskPlanNotFoundError("requested plan revision is not present")
+            return snapshot
+
+    def _mutate(self, scope: PlanRevisionId, mutation: _Mutation[R]) -> R:
+        scope = _canonical_plan_revision_id(scope)
+        with self._lock:
+            current = self._snapshots.get(scope)
+            if current is None:
+                raise TaskPlanNotFoundError("requested plan revision is not present")
+            try:
+                candidate, result = mutation(current)
+                _validate_snapshot_limits(candidate, self._limits)
+            except TaskStoreError:
+                raise
+            except (TypeError, ValueError) as exc:
+                raise TaskStoreValidationError("task store mutation was rejected") from exc
+            self._snapshots[scope] = candidate
+            return result
+
+
+class SqliteTaskStore(_TaskStoreOperations):
+    """SQLite-backed local store with cross-connection transactional CAS."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout_seconds: float = 5.0,
+        limits: TaskStoreLimits | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        if not isinstance(path, Path):
+            raise TaskStoreValidationError("task database path must be a Path")
+        if path == Path(":memory:"):
+            raise TaskStoreValidationError(
+                "task database path must identify a durable filesystem database"
+            )
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+            or timeout_seconds > 60
+        ):
+            raise TaskStoreValidationError("task database timeout is outside its bounded range")
+        self._path = path
+        self._timeout_seconds = float(timeout_seconds)
+        self._limits = limits or TaskStoreLimits()
+        self._clock = clock or _utc_now
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _initialize_sqlite_schema(connection)
+                    _verify_sqlite_schema(connection)
+                    connection.commit()
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot initialize task database") from exc
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self._path,
+            timeout=self._timeout_seconds,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA secure_delete = ON")
+        connection.execute(f"PRAGMA busy_timeout = {max(1, int(self._timeout_seconds * 1000))}")
+        return connection
+
+    def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
+        _validate_snapshot_limits(snapshot, self._limits)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    existing = connection.execute(
+                        """
+                        SELECT 1 FROM task_plans
+                        WHERE plan_id = ? AND plan_revision = ?
+                        """,
+                        (
+                            snapshot.plan.plan_id.value,
+                            snapshot.plan.revision,
+                        ),
+                    ).fetchone()
+                    if existing is not None:
+                        raise TaskStoreConflictError("plan revision identity already exists")
+                    _write_sqlite_snapshot(
+                        connection,
+                        snapshot,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return snapshot
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreCorruptError("task database constraints are inconsistent") from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot create task plan") from exc
+
+    def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN")
+                try:
+                    _verify_sqlite_schema(connection)
+                    snapshot = _load_sqlite_snapshot(
+                        connection,
+                        scope,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return snapshot
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot load task snapshot") from exc
+
+    def _mutate(self, scope: PlanRevisionId, mutation: _Mutation[R]) -> R:
+        scope = _canonical_plan_revision_id(scope)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    current = _load_sqlite_snapshot(
+                        connection,
+                        scope,
+                        limits=self._limits,
+                    )
+                    try:
+                        candidate, result = mutation(current)
+                        _validate_snapshot_limits(candidate, self._limits)
+                    except TaskStoreError:
+                        raise
+                    except (TypeError, ValueError) as exc:
+                        raise TaskStoreValidationError("task store mutation was rejected") from exc
+                    _write_sqlite_snapshot(
+                        connection,
+                        candidate,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return result
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreCorruptError("task database constraints are inconsistent") from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot mutate task snapshot") from exc
+
+
+_SQLITE_TABLE_SHAPES: Final[
+    tuple[tuple[str, tuple[tuple[str, str, int, int], ...]], ...]
+] = (
+    (
+        "task_store_metadata",
+        (
+            ("key", "TEXT", 0, 1),
+            ("value", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_plans",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("snapshot_revision", "INTEGER", 1, 0),
+            ("next_operation_sequence", "INTEGER", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+            ("plan_json", "TEXT", 1, 0),
+        ),
+    ),
+    (
+        "task_tasks",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("task_id", "TEXT", 1, 3),
+            ("task_revision", "INTEGER", 1, 0),
+            ("status", "TEXT", 1, 0),
+            ("task_json", "TEXT", 1, 0),
+            ("attempt_number", "INTEGER", 1, 0),
+            ("current_operation_id", "TEXT", 0, 0),
+            ("owner_id", "TEXT", 0, 0),
+            ("lease_expires_at", "TEXT", 0, 0),
+            ("fencing_generation", "INTEGER", 1, 0),
+            ("last_reason_code", "TEXT", 0, 0),
+            ("last_error_category", "TEXT", 0, 0),
+            ("last_diagnostic", "TEXT", 0, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_operations",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("operation_id", "TEXT", 1, 3),
+            ("task_id", "TEXT", 1, 0),
+            ("status", "TEXT", 1, 0),
+            ("operation_revision", "INTEGER", 1, 0),
+            ("submitted_sequence", "INTEGER", 1, 0),
+            ("operation_json", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_attempts",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("attempt_number", "INTEGER", 1, 3),
+            ("operation_id", "TEXT", 1, 4),
+            ("task_id", "TEXT", 1, 0),
+            ("status", "TEXT", 1, 0),
+            ("attempt_json", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_budgets",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("budget_json", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_expired_operations",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("operation_id", "TEXT", 1, 3),
+            ("expired_at", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+)
+
+
+def _initialize_sqlite_schema(connection: sqlite3.Connection) -> None:
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS task_store_metadata (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_plans (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL CHECK (plan_revision >= 1),
+            snapshot_revision INTEGER NOT NULL CHECK (snapshot_revision >= 0),
+            next_operation_sequence INTEGER NOT NULL CHECK (next_operation_sequence >= 1),
+            schema_version INTEGER NOT NULL,
+            plan_json TEXT NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_tasks (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            task_revision INTEGER NOT NULL CHECK (task_revision >= 0),
+            status TEXT NOT NULL,
+            task_json TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK (attempt_number >= 0),
+            current_operation_id TEXT,
+            owner_id TEXT,
+            lease_expires_at TEXT,
+            fencing_generation INTEGER NOT NULL CHECK (fencing_generation >= 0),
+            last_reason_code TEXT,
+            last_error_category TEXT,
+            last_diagnostic TEXT,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision, task_id),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_operations (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            operation_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            operation_revision INTEGER NOT NULL CHECK (operation_revision >= 0),
+            submitted_sequence INTEGER NOT NULL CHECK (submitted_sequence >= 1),
+            operation_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision, operation_id),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_attempts (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+            operation_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision, attempt_number, operation_id),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_budgets (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            budget_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_expired_operations (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            operation_id TEXT NOT NULL,
+            expired_at TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision, operation_id),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+    )
+    for statement in statements:
+        connection.execute(statement)
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO task_store_metadata(key, value)
+        VALUES (?, ?)
+        """,
+        ("schema_version", TASK_STORE_SCHEMA_VERSION),
+    )
+
+
+def _verify_sqlite_schema(connection: sqlite3.Connection) -> None:
+    for table_name, expected_columns in _SQLITE_TABLE_SHAPES:
+        expected = {
+            name: (declared_type, not_null, primary_key)
+            for name, declared_type, not_null, primary_key in expected_columns
+        }
+        try:
+            rows = connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+            actual = {
+                row["name"]: (row["type"], row["notnull"], row["pk"])
+                for row in rows
+            }
+        except (IndexError, KeyError, TypeError) as exc:
+            raise TaskStoreCorruptError(
+                f"{table_name} schema metadata is malformed"
+            ) from exc
+        except sqlite3.DatabaseError as exc:
+            raise TaskStoreCorruptError(
+                f"{table_name} schema metadata is unreadable"
+            ) from exc
+        if actual != expected:
+            raise TaskStoreSchemaError(
+                f"unsupported task database schema shape for {table_name}"
+            )
+
+    try:
+        row = connection.execute(
+            """
+            SELECT value FROM task_store_metadata
+            WHERE key = ?
+            """,
+            ("schema_version",),
+        ).fetchone()
+    except sqlite3.DatabaseError as exc:
+        raise TaskStoreCorruptError("task database metadata is unreadable") from exc
+    if row is None:
+        raise TaskStoreSchemaError("unsupported task database schema version")
+    try:
+        value = row["value"]
+    except (IndexError, KeyError) as exc:
+        raise TaskStoreCorruptError("task database metadata is malformed") from exc
+    if type(value) is not int or value != TASK_STORE_SCHEMA_VERSION:
+        raise TaskStoreSchemaError("unsupported task database schema version")
+
+
+def _row_schema_version(row: sqlite3.Row, label: str) -> None:
+    try:
+        value = row["schema_version"]
+    except (IndexError, KeyError) as exc:
+        raise TaskStoreCorruptError(f"{label} row is missing schema metadata") from exc
+    if type(value) is not int or value != TASK_SNAPSHOT_SCHEMA_VERSION:
+        raise TaskStoreSchemaError(f"unsupported {label} row schema version")
+
+
+def _row_scope_matches(
+    row: sqlite3.Row,
+    scope: PlanRevisionId,
+    *,
+    label: str,
+) -> None:
+    try:
+        row_plan_id = row["plan_id"]
+        row_revision = row["plan_revision"]
+    except (IndexError, KeyError) as exc:
+        raise TaskStoreCorruptError(f"{label} row is missing identity columns") from exc
+    if (
+        row_plan_id != scope.plan_id.value
+        or type(row_revision) is not int
+        or row_revision != scope.revision
+    ):
+        raise TaskStoreIdentityError(f"{label} row is outside the requested plan scope")
+
+
+def _load_sqlite_snapshot(
+    connection: sqlite3.Connection,
+    scope: PlanRevisionId,
+    *,
+    limits: TaskStoreLimits,
+) -> TaskStoreSnapshot:
+    scope = _canonical_plan_revision_id(scope)
+    plan_row = connection.execute(
+        """
+        SELECT * FROM task_plans
+        WHERE plan_id = ? AND plan_revision = ?
+        """,
+        (scope.plan_id.value, scope.revision),
+    ).fetchone()
+    if plan_row is None:
+        raise TaskPlanNotFoundError("requested plan revision is not present")
+    _row_schema_version(plan_row, "plan")
+    try:
+        plan = PlanRevision.from_dict(
+            _json_loads(
+                plan_row["plan_json"],
+                "plan",
+                maximum_bytes=limits.max_snapshot_json_bytes,
+            )
+        )
+    except TaskStoreIdentityError:
+        raise
+    except TaskStoreError:
+        raise
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise TaskStoreCorruptError("plan row is invalid") from exc
+    if plan.plan_id != scope.plan_id or plan.revision != scope.revision:
+        raise TaskStoreIdentityError("plan row identity does not match its primary key")
+    try:
+        snapshot_revision = plan_row["snapshot_revision"]
+        next_operation_sequence = plan_row["next_operation_sequence"]
+    except (IndexError, KeyError) as exc:
+        raise TaskStoreCorruptError("plan row columns are malformed") from exc
+    if type(snapshot_revision) is not int or snapshot_revision < 0:
+        raise TaskStoreCorruptError("plan row revision is malformed")
+    if (
+        type(next_operation_sequence) is not int
+        or next_operation_sequence < 1
+    ):
+        raise TaskStoreCorruptError("plan operation sequence is malformed")
+
+    task_rows = connection.execute(
+        """
+        SELECT * FROM task_tasks
+        WHERE plan_id = ? AND plan_revision = ?
+        ORDER BY rowid
+        LIMIT ?
+        """,
+        (scope.plan_id.value, scope.revision, len(plan.tasks) + 1),
+    ).fetchall()
+    if len(task_rows) != len(plan.tasks):
+        raise TaskStoreCorruptError("task rows do not match the admitted plan")
+    tasks: list[TaskSnapshot] = []
+    for row in task_rows:
+        _row_schema_version(row, "task")
+        _row_scope_matches(row, scope, label="task")
+        try:
+            task_data = _json_loads(
+                row["task_json"],
+                "task",
+                maximum_bytes=limits.max_snapshot_json_bytes,
+            )
+            task = TaskSnapshot.from_dict(task_data)
+        except TaskStoreIdentityError:
+            raise
+        except TaskStoreError:
+            raise
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("task row is invalid") from exc
+        try:
+            row_task_id = row["task_id"]
+            if task.plan_revision_id != scope or task.task_id.value != row_task_id:
+                raise TaskStoreIdentityError("task row identity does not match its primary key")
+            if (
+                type(row["task_revision"]) is not int
+                or row["task_revision"] != task.revision
+                or row["status"] != task.status.value
+                or row["attempt_number"] != task.attempt_number
+                or row["current_operation_id"]
+                != (task.current_operation_id.value if task.current_operation_id else None)
+                or row["owner_id"] != task.owner_id
+                or row["fencing_generation"] != task.fencing_generation
+                or row["last_reason_code"] != task.last_reason_code
+                or row["last_error_category"] != task.last_error_category
+                or row["last_diagnostic"] != task.last_diagnostic
+            ):
+                raise TaskStoreCorruptError("task row columns do not match its snapshot")
+            expected_expiry = (
+                _datetime_to_text(task.lease_expires_at)
+                if task.lease_expires_at is not None
+                else None
+            )
+            if row["lease_expires_at"] != expected_expiry:
+                raise TaskStoreCorruptError("task lease row does not match its snapshot")
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("task row columns are malformed") from exc
+        tasks.append(task)
+
+    operation_rows = connection.execute(
+        """
+        SELECT * FROM task_operations
+        WHERE plan_id = ? AND plan_revision = ?
+        ORDER BY submitted_sequence
+        LIMIT ?
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            limits.max_operation_history + 1,
+        ),
+    ).fetchall()
+    if len(operation_rows) > limits.max_operation_history:
+        raise TaskStoreCorruptError("operation history exceeds its configured bound")
+    operations: list[OperationRecord] = []
+    for row in operation_rows:
+        _row_schema_version(row, "operation")
+        _row_scope_matches(row, scope, label="operation")
+        try:
+            operation = OperationRecord.from_dict(
+                _json_loads(
+                    row["operation_json"],
+                    "operation",
+                    maximum_bytes=limits.max_snapshot_json_bytes,
+                )
+            )
+        except TaskStoreIdentityError:
+            raise
+        except TaskStoreError:
+            raise
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("operation row is invalid") from exc
+        try:
+            if (
+                operation.task_identity.plan_revision_id != scope
+                or operation.operation_id.value != row["operation_id"]
+                or operation.task_id.value != row["task_id"]
+                or operation.status.value != row["status"]
+                or operation.operation_revision != row["operation_revision"]
+                or operation.submitted_sequence != row["submitted_sequence"]
+            ):
+                raise TaskStoreIdentityError("operation row does not match its primary key")
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("operation row columns are malformed") from exc
+        operations.append(operation)
+
+    attempt_rows = connection.execute(
+        """
+        SELECT * FROM task_attempts
+        WHERE plan_id = ? AND plan_revision = ?
+        ORDER BY attempt_number, operation_id
+        LIMIT ?
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            limits.max_operation_history + 1,
+        ),
+    ).fetchall()
+    if len(attempt_rows) > limits.max_operation_history:
+        raise TaskStoreCorruptError("attempt history exceeds its configured bound")
+    attempts: list[AttemptRecord] = []
+    for row in attempt_rows:
+        _row_schema_version(row, "attempt")
+        _row_scope_matches(row, scope, label="attempt")
+        try:
+            attempt = AttemptRecord.from_dict(
+                _json_loads(
+                    row["attempt_json"],
+                    "attempt",
+                    maximum_bytes=limits.max_snapshot_json_bytes,
+                )
+            )
+        except TaskStoreIdentityError:
+            raise
+        except TaskStoreError:
+            raise
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("attempt row is invalid") from exc
+        try:
+            if (
+                attempt.task_identity.plan_revision_id != scope
+                or attempt.operation_id.value != row["operation_id"]
+                or attempt.task_identity.task_id.value != row["task_id"]
+                or attempt.attempt_number != row["attempt_number"]
+                or attempt.status.value != row["status"]
+            ):
+                raise TaskStoreIdentityError("attempt row does not match its primary key")
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("attempt row columns are malformed") from exc
+        attempts.append(attempt)
+
+    budget_rows = connection.execute(
+        """
+        SELECT * FROM task_budgets
+        WHERE plan_id = ? AND plan_revision = ?
+        """,
+        (scope.plan_id.value, scope.revision),
+    ).fetchall()
+    if len(budget_rows) != 1:
+        raise TaskStoreCorruptError("task plan must have exactly one budget snapshot")
+    budget_row = budget_rows[0]
+    _row_schema_version(budget_row, "budget")
+    _row_scope_matches(budget_row, scope, label="budget")
+    try:
+        budget = BudgetSnapshot.from_dict(
+            _json_loads(
+                budget_row["budget_json"],
+                "budget",
+                maximum_bytes=limits.max_snapshot_json_bytes,
+            )
+        )
+    except TaskStoreError:
+        raise
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise TaskStoreCorruptError("budget row is invalid") from exc
+
+    expired_rows = connection.execute(
+        """
+        SELECT * FROM task_expired_operations
+        WHERE plan_id = ? AND plan_revision = ?
+        ORDER BY rowid
+        LIMIT ?
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            limits.max_snapshot_json_bytes + 1,
+        ),
+    ).fetchall()
+    if len(expired_rows) > limits.max_snapshot_json_bytes:
+        raise TaskStoreCorruptError("expired operation history exceeds its serialized bound")
+    expired_ids: list[OperationId] = []
+    for row in expired_rows:
+        _row_schema_version(row, "expired operation")
+        _row_scope_matches(row, scope, label="expired operation")
+        try:
+            operation_id = _coerce_operation_id(row["operation_id"])
+            _datetime_from_text("expired operation timestamp", row["expired_at"])
+        except TaskStoreError:
+            raise
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError("expired operation row is invalid") from exc
+        expired_ids.append(operation_id)
+
+    try:
+        snapshot = TaskStoreSnapshot(
+            plan=plan,
+            tasks=tuple(tasks),
+            operations=tuple(operations),
+            attempts=tuple(attempts),
+            budget=budget,
+            revision=snapshot_revision,
+            next_operation_sequence=next_operation_sequence,
+            expired_operation_ids=tuple(expired_ids),
+        )
+        _validate_snapshot_limits(snapshot, limits)
+        return snapshot
+    except TaskStoreError:
+        raise
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise TaskStoreCorruptError("task database snapshot is invalid") from exc
+
+
+def _write_sqlite_snapshot(
+    connection: sqlite3.Connection,
+    snapshot: TaskStoreSnapshot,
+    *,
+    limits: TaskStoreLimits,
+) -> None:
+    _validate_snapshot_limits(snapshot, limits)
+    scope = snapshot.plan_revision_id
+    plan_json = _json_dumps(snapshot.plan.to_dict(), "plan revision")
+    connection.execute(
+        """
+        INSERT INTO task_plans(
+            plan_id, plan_revision, snapshot_revision, next_operation_sequence,
+            schema_version, plan_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(plan_id, plan_revision) DO UPDATE SET
+            snapshot_revision = excluded.snapshot_revision,
+            next_operation_sequence = excluded.next_operation_sequence,
+            schema_version = excluded.schema_version,
+            plan_json = excluded.plan_json
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            snapshot.revision,
+            snapshot.next_operation_sequence,
+            TASK_SNAPSHOT_SCHEMA_VERSION,
+            plan_json,
+        ),
+    )
+    connection.execute(
+        "DELETE FROM task_attempts WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    connection.execute(
+        "DELETE FROM task_operations WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    connection.execute(
+        "DELETE FROM task_tasks WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    connection.execute(
+        "DELETE FROM task_budgets WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    connection.execute(
+        "DELETE FROM task_expired_operations WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    for task_item in snapshot.tasks:
+        connection.execute(
+            """
+            INSERT INTO task_tasks(
+                plan_id, plan_revision, task_id, task_revision, status, task_json,
+                attempt_number, current_operation_id, owner_id, lease_expires_at,
+                fencing_generation, last_reason_code, last_error_category,
+                last_diagnostic, schema_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope.plan_id.value,
+                scope.revision,
+                task_item.task_id.value,
+                task_item.revision,
+                task_item.status.value,
+                _json_dumps(task_item.to_dict(), "task snapshot"),
+                task_item.attempt_number,
+                task_item.current_operation_id.value if task_item.current_operation_id else None,
+                task_item.owner_id,
+                _datetime_to_text(task_item.lease_expires_at)
+                if task_item.lease_expires_at
+                else None,
+                task_item.fencing_generation,
+                task_item.last_reason_code,
+                task_item.last_error_category,
+                task_item.last_diagnostic,
+                TASK_SNAPSHOT_SCHEMA_VERSION,
+            ),
+        )
+    for operation_item in snapshot.operations:
+        connection.execute(
+            """
+            INSERT INTO task_operations(
+                plan_id, plan_revision, operation_id, task_id, status,
+                operation_revision, submitted_sequence, operation_json, schema_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope.plan_id.value,
+                scope.revision,
+                operation_item.operation_id.value,
+                operation_item.task_id.value,
+                operation_item.status.value,
+                operation_item.operation_revision,
+                operation_item.submitted_sequence,
+                _json_dumps(operation_item.to_dict(), "operation record"),
+                TASK_SNAPSHOT_SCHEMA_VERSION,
+            ),
+        )
+    for attempt_item in snapshot.attempts:
+        connection.execute(
+            """
+            INSERT INTO task_attempts(
+                plan_id, plan_revision, attempt_number, operation_id, task_id,
+                status, attempt_json, schema_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope.plan_id.value,
+                scope.revision,
+                attempt_item.attempt_number,
+                attempt_item.operation_id.value,
+                attempt_item.task_identity.task_id.value,
+                attempt_item.status.value,
+                _json_dumps(attempt_item.to_dict(), "attempt record"),
+                TASK_SNAPSHOT_SCHEMA_VERSION,
+            ),
+        )
+    connection.execute(
+        """
+        INSERT INTO task_budgets(
+            plan_id, plan_revision, budget_json, schema_version
+        )
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            _json_dumps(snapshot.budget.to_dict(), "budget snapshot"),
+            TASK_SNAPSHOT_SCHEMA_VERSION,
+        ),
+    )
+    for operation_id in snapshot.expired_operation_ids:
+        connection.execute(
+            """
+            INSERT INTO task_expired_operations(
+                plan_id, plan_revision, operation_id, expired_at, schema_version
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                scope.plan_id.value,
+                scope.revision,
+                operation_id.value,
+                _datetime_to_text(_utc_now()),
+                TASK_SNAPSHOT_SCHEMA_VERSION,
+            ),
+        )
+
+
+__all__ = [
+    "AttemptRecord",
+    "BudgetReservation",
+    "BudgetReservationState",
+    "BudgetSnapshot",
+    "Clock",
+    "InMemoryTaskStore",
+    "ObservationCompleteness",
+    "OperationId",
+    "OperationOutcome",
+    "OperationPollingProjection",
+    "OperationRecord",
+    "OperationStatus",
+    "ReservationId",
+    "RetrySafety",
+    "SqliteTaskStore",
+    "StaleRecoveryAction",
+    "StaleRecoveryDecision",
+    "StateOwnerOutcome",
+    "TASK_SNAPSHOT_SCHEMA_VERSION",
+    "TASK_STORE_SCHEMA_VERSION",
+    "TaskClaim",
+    "TaskSnapshot",
+    "TaskStore",
+    "TaskStoreLimits",
+    "TaskStoreSnapshot",
+    "TransportCompletion",
+    "classify_stale_recovery",
+]

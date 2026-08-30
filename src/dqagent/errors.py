@@ -106,6 +106,77 @@ class TaskTransitionError(TaskValidationError):
     """Raised when a task status transition is invalid or stale."""
 
 
+class TaskStoreError(TaskError):
+    """Base error for task snapshot and ownership persistence failures."""
+
+    category = ErrorCategory.UNAVAILABLE
+
+
+class TaskStoreValidationError(TaskStoreError, ValueError):
+    """Raised when a store request violates a bounded storage contract."""
+
+    category = ErrorCategory.CONFIGURATION
+
+
+class TaskStoreConflictError(TaskStoreError):
+    """Raised when an expected revision or ownership fence is stale."""
+
+    category = ErrorCategory.INTERNAL
+    retryable = True
+
+
+class TaskStoreNotFoundError(TaskStoreError):
+    """Raised when an exact task-store identity is not present."""
+
+
+class TaskStoreSchemaError(TaskStoreError):
+    """Raised when a task database uses an unsupported schema version."""
+
+
+class TaskStoreCorruptError(TaskStoreError):
+    """Raised when durable task data cannot be decoded or validated."""
+
+
+class TaskStoreIdentityError(TaskStoreCorruptError):
+    """Raised when a durable row does not match its primary-key identity."""
+
+
+class TaskPlanNotFoundError(TaskStoreNotFoundError):
+    """Raised when an exact plan revision is not present."""
+
+
+class TaskNotFoundError(TaskStoreNotFoundError):
+    """Raised when an exact task identity is not present."""
+
+
+class OperationNotFoundError(TaskStoreNotFoundError):
+    """Raised when an operation identity is not present."""
+
+
+class OperationHistoryExpiredError(OperationNotFoundError):
+    """Raised when a bounded operation handle was evicted from history."""
+
+
+class TaskLeaseError(TaskStoreError):
+    """Raised when an ownership lease cannot be used or changed."""
+
+
+class TaskLeaseExpiredError(TaskLeaseError, TaskStoreConflictError):
+    """Raised when an owner attempts a mutation after its lease expired."""
+
+
+class TaskLeaseNotExpiredError(TaskLeaseError):
+    """Raised when stale detection is requested before lease expiry."""
+
+
+class TaskFenceConflictError(TaskStoreConflictError):
+    """Raised when an owner uses a superseded fencing generation."""
+
+
+class TaskBudgetError(TaskStoreError):
+    """Raised when a bounded task reservation cannot be changed."""
+
+
 class CheckpointError(DQAgentError):
     """Raised when durable workflow state cannot be loaded or saved."""
 

@@ -1170,6 +1170,7 @@ class TaskTransitionReason(StrEnum):
     OPERATION_SUCCEEDED = "operation_succeeded"
     OPERATION_FAILED = "operation_failed"
     CANCELLATION_OBSERVED = "cancellation_observed"
+    LEASE_EXPIRED_BEFORE_START = "lease_expired_before_start"
     RECOVERY_REQUIRED = "recovery_required"
     LEASE_EXPIRED = "lease_expired"
     RECOVERY_PERMITTED = "recovery_permitted"
@@ -1200,7 +1201,10 @@ _LEGAL_TRANSITIONS: Final[
                 {TaskTransitionReason.OPERATION_FAILED}
             ),
             (TaskStatus.RUNNING, TaskStatus.CANCELLED): frozenset(
-                {TaskTransitionReason.CANCELLATION_OBSERVED}
+                {
+                    TaskTransitionReason.CANCELLATION_OBSERVED,
+                    TaskTransitionReason.LEASE_EXPIRED_BEFORE_START,
+                }
             ),
             (TaskStatus.RUNNING, TaskStatus.BLOCKED): frozenset(
                 {TaskTransitionReason.RECOVERY_REQUIRED}
