@@ -177,6 +177,28 @@ class TaskBudgetError(TaskStoreError):
     """Raised when a bounded task reservation cannot be changed."""
 
 
+class TaskNotReadyError(TaskStoreConflictError):
+    """Raised when a task cannot yet be submitted for execution."""
+
+
+class OperationError(TaskError):
+    """Base error for operation submission and execution boundaries."""
+
+    category = ErrorCategory.UNAVAILABLE
+
+
+class OperationSubmissionError(OperationError):
+    """Raised when an accepted operation cannot be scheduled safely."""
+
+
+class OperationTerminalCommitError(OperationError):
+    """Raised when an operation outcome cannot be atomically committed."""
+
+
+class OperationUnavailableError(OperationError):
+    """Raised when an operation handle cannot be controlled by this scheduler."""
+
+
 class CheckpointError(DQAgentError):
     """Raised when durable workflow state cannot be loaded or saved."""
 

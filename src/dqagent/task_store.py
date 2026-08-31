@@ -482,6 +482,33 @@ class OperationStatus(StrEnum):
         }
 
 
+def allowed_operation_transitions(status: OperationStatus | str) -> frozenset[OperationStatus]:
+    """Return legal next states for one independent operation lifecycle."""
+
+    if isinstance(status, OperationStatus):
+        current = status
+    elif isinstance(status, str):
+        try:
+            current = OperationStatus(str.__str__(status))
+        except ValueError as exc:
+            raise TaskStoreValidationError("unknown operation status") from exc
+    else:
+        raise TaskStoreValidationError("operation status must be an OperationStatus or string")
+    if current is OperationStatus.ACCEPTED:
+        return frozenset({OperationStatus.RUNNING, OperationStatus.CANCELLED})
+    if current is OperationStatus.RUNNING:
+        return frozenset(
+            {
+                OperationStatus.SUCCEEDED,
+                OperationStatus.FAILED,
+                OperationStatus.CANCELLED,
+                OperationStatus.BLOCKED,
+                OperationStatus.STALE,
+            }
+        )
+    return frozenset()
+
+
 class RetrySafety(StrEnum):
     """Trusted declaration about whether an operation may be re-executed."""
 
@@ -1747,6 +1774,8 @@ class TaskStoreSnapshot:
             TaskStatus.BLOCKED: {
                 OperationStatus.FAILED,
                 OperationStatus.CANCELLED,
+                OperationStatus.BLOCKED,
+                OperationStatus.SUCCEEDED,
                 OperationStatus.STALE,
             },
             TaskStatus.STALE: {OperationStatus.STALE},
@@ -2288,6 +2317,17 @@ class TaskStore(Protocol):
         decision: StaleRecoveryDecision,
     ) -> TaskStoreSnapshot: ...
 
+    def recover_uncertain_operation(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        outcome: OperationOutcome,
+    ) -> TaskStoreSnapshot: ...
+
     def load_operation(
         self,
         plan_revision_id: PlanRevisionId,
@@ -2574,7 +2614,11 @@ def _validate_terminal_request(
         raise TaskStoreValidationError(
             "cancelled task requires proven no-effect evidence"
         )
-    if task_status is TaskStatus.BLOCKED and outcome.operation_status is OperationStatus.SUCCEEDED:
+    if (
+        task_status is TaskStatus.BLOCKED
+        and outcome.operation_status is OperationStatus.SUCCEEDED
+        and outcome.is_clean_success
+    ):
         raise TaskStoreValidationError("blocked task cannot hide a clean succeeded operation")
     # The domain Task.transition call below remains the authority for the
     # exact status/reason pair; this check only rejects impossible outcomes.
@@ -3116,6 +3160,132 @@ def _terminal_commit(
     return candidate, candidate
 
 
+def _recover_uncertain_operation(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    operation_id: OperationId,
+    *,
+    expected_revision: int,
+    owner_id: str,
+    fencing_generation: int,
+    outcome: OperationOutcome,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    identity = _canonical_task_identity(identity)
+    task = _find_task(current, identity)
+    operation = _find_operation_for_task(current, task, operation_id)
+    if not isinstance(outcome, OperationOutcome) or (
+        outcome.effect_state is EffectState.NONE
+        and outcome.transport_completion is not TransportCompletion.MAYBE_SENT
+        and outcome.observation_completeness is ObservationCompleteness.COMPLETE
+        and outcome.retry_safety is RetrySafety.SAFE
+    ):
+        raise TaskStoreValidationError(
+            "uncertain operation recovery requires possible-effect evidence"
+        )
+    _require_expected_revision(task, expected_revision)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    if task.status is not TaskStatus.RUNNING:
+        raise TaskStoreConflictError("uncertain operation recovery requires a running task")
+    if operation.reservation_id is None:
+        raise TaskStoreCorruptError("uncertain operation is missing its reservation")
+    if operation.status is OperationStatus.ACCEPTED:
+        if outcome.operation_status is not OperationStatus.STALE:
+            raise TaskStoreValidationError(
+                "accepted uncertain operation requires a stale outcome"
+            )
+        now = _clock_now(clock)
+        blocked_task = task.task.transition(
+            TaskStatus.BLOCKED,
+            expected_revision=task.revision,
+            reason=TaskTransitionReason.RECOVERY_REQUIRED,
+        )
+        task_replacement = replace(
+            task,
+            task=blocked_task,
+            owner_id=None,
+            lease_expires_at=None,
+            fencing_generation=task.fencing_generation + 1,
+            last_reason_code=outcome.reason_code or "operation_start_uncertain",
+            last_error_category=outcome.error_category,
+            last_diagnostic=outcome.diagnostic,
+        )
+        operation_replacement = replace(
+            operation,
+            status=outcome.operation_status,
+            operation_revision=operation.operation_revision + 1,
+            completed_at=now,
+            outcome=outcome,
+        )
+        budget = current.budget.settle(
+            operation.reservation_id,
+            BudgetReservationState.UNRESOLVED,
+            reason_code=outcome.reason_code or "operation_start_uncertain",
+        )
+        candidate = _candidate_snapshot(
+            current,
+            tasks=_replace_task(current, task_replacement),
+            operations=_replace_operation(current, operation_replacement),
+            attempts=_replace_attempt(
+                current,
+                AttemptRecord.from_operation(operation_replacement),
+            ),
+            budget=budget,
+            limits=limits,
+        )
+        return candidate, candidate
+    if operation.status is not OperationStatus.RUNNING:
+        raise TaskStoreConflictError("operation is no longer eligible for uncertainty recovery")
+    if outcome.operation_status is not OperationStatus.STALE:
+        raise TaskStoreValidationError(
+            "running uncertain operation requires a stale outcome"
+        )
+    now = _clock_now(clock)
+    blocked_task = task.task.transition(
+        TaskStatus.BLOCKED,
+        expected_revision=task.revision,
+        reason=TaskTransitionReason.RECOVERY_REQUIRED,
+    )
+    task_replacement = replace(
+        task,
+        task=blocked_task,
+        owner_id=None,
+        lease_expires_at=None,
+        fencing_generation=task.fencing_generation + 1,
+        last_reason_code=outcome.reason_code or "unknown_effect",
+        last_error_category=outcome.error_category,
+        last_diagnostic=outcome.diagnostic,
+    )
+    operation_replacement = replace(
+        operation,
+        status=OperationStatus.STALE,
+        operation_revision=operation.operation_revision + 1,
+        completed_at=now,
+        outcome=outcome,
+    )
+    attempt_replacement = AttemptRecord.from_operation(operation_replacement)
+    budget = current.budget.settle(
+        operation.reservation_id,
+        BudgetReservationState.UNRESOLVED,
+        reason_code=outcome.reason_code or "unknown_effect",
+    )
+    candidate = _candidate_snapshot(
+        current,
+        tasks=_replace_task(current, task_replacement),
+        operations=_replace_operation(current, operation_replacement),
+        attempts=_replace_attempt(current, attempt_replacement),
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, candidate
+
+
 def _require_bound_recovery_decision(
     operation_id: OperationId,
     operation: OperationRecord,
@@ -3559,6 +3729,33 @@ class _TaskStoreOperations:
                 operation_id,
                 expected_revision=expected_revision,
                 decision=decision,
+                limits=self._limits,
+            ),
+        )
+
+    def recover_uncertain_operation(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        expected_revision: int,
+        owner_id: str,
+        fencing_generation: int,
+        outcome: OperationOutcome,
+    ) -> TaskStoreSnapshot:
+        identity = _canonical_task_identity(identity)
+        operation_id = _coerce_operation_id(operation_id)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _recover_uncertain_operation(
+                current,
+                identity,
+                operation_id,
+                expected_revision=expected_revision,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                outcome=outcome,
+                clock=self._clock,
                 limits=self._limits,
             ),
         )
@@ -4476,6 +4673,7 @@ def _write_sqlite_snapshot(
 
 __all__ = [
     "AttemptRecord",
+    "allowed_operation_transitions",
     "BudgetReservation",
     "BudgetReservationState",
     "BudgetSnapshot",

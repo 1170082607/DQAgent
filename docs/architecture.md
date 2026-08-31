@@ -22,6 +22,10 @@ T11 closes the final audit findings with bounded parser, evaluator-intake, clean
 catalog-representation, and catalog-evidence regressions, then completes the release-state review.
 The local subprocess isolation ceiling, MCP transport limitations, and live-model quality
 limitations remain explicit.
+The current worktree also contains the bounded Phase 11 T4-T5 task operation path: a local
+operation scheduler, opaque polling handles, atomic task terminal settlement, workflow checkpoint
+resume, and explicit durable-session adapters. Aggregate budgets, planning, notifications,
+evaluation, and later Phase 11 checkpoints remain outside this implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -55,6 +59,15 @@ Session ID -> SessionAgentApplication -> RunCoordinator -> Retriever
                        |                        +-> AgentRuntime
                        |
                        +-> SessionStore (full transcript + CAS revision after run success)
+
+Task submission -> TaskApplication -> TaskService -> TaskStore
+                                      |
+                                      +-> LocalBoundedScheduler -> OperationExecutor
+                                                    |                 |
+                                                    |                 +-> WorkflowRunner + CheckpointStore
+                                                    |                 +-> SessionAgentApplication + SessionStore
+                                                    |                 +-> DeterministicOperationExecutor
+                                                    +-> bounded OperationHandle polling
 
 Context case -> ContextEvaluationRunner -> production ContextBuilder -> context report
 
@@ -321,6 +334,18 @@ separate no-result correctness value for empty-result semantics; no LLM judge is
 `WorkflowRunner` owns graph traversal, node-boundary commits, conditional selection, bounded branch
 execution, interruption, recovery, and workflow events. `CheckpointStore` owns compare-and-swap
 persistence but does not execute nodes or infer retry safety.
+
+`TaskApplication` is the task composition root for the implemented T4-T5 path. `TaskService` owns
+readiness and normalized operation-outcome-to-task policy; `TaskStore` remains the authority for
+exact identity, lease/fence, reservation, and atomic persistence. `LocalBoundedScheduler` owns
+only local worker submission, fresh operation contexts, lease renewal, adapter invocation, and
+post-commit notification hints. It does not contain a model loop or task-state machine.
+
+`OperationHandle` identifies one exact operation record and is not a serialized run context,
+workflow checkpoint, session transcript, or capability grant. Polling reads the task store, so
+lost notifications do not change correctness. `WorkflowOperationExecutor` retains only workflow
+identity and uses the existing checkpoint store; `SessionOperationExecutor` creates a fresh
+application around an explicit durable session owner. T4-T5 do not compose coding or MCP paths.
 
 `ContextEvaluationRunner` measures the production context projection directly. It does not generate
 answers or implement an alternate context algorithm.
@@ -763,6 +788,11 @@ source linkage, not semantic entailment.
 CLI -> AgentApplication -> RunCoordinator + AgentRuntime
 CLI -> CodingAgentApplication -> RunCoordinator + WorkspaceObserver + RepositoryContextLoader + ContextBuilder + AgentRuntime + ValidatorRunner
 CLI -> SessionAgentApplication -> RunCoordinator + Retriever + MemoryService + ContextBuilder + SessionStore + AgentRuntime
+TaskApplication -> TaskService + TaskStore + LocalBoundedScheduler
+TaskService -> task domain + TaskStore
+LocalBoundedScheduler -> TaskStore + RunCoordinator + OperationExecutor + NotificationSink
+WorkflowOperationExecutor -> WorkflowRunner + CheckpointStore
+SessionOperationExecutor -> fresh SessionAgentApplication + SessionStore
 RunCoordinator -> RunContext + RunEventEmitter + EventSink
 AgentRuntime -> RunScope + LLMClient + ToolRegistry + neutral models
 ToolRegistry -> RunContext + neutral models + jsonschema
@@ -917,6 +947,9 @@ the runtime's model-attempt budget and defaults to three. All values are validat
   cancellation, checkpoint conflicts, interruption, resume, replay, and idempotency-key stability.
 - Session tests assert item round-trips, atomic JSON persistence, resume, rollback, CAS conflicts, and
   separation of transient summaries from durable history.
+- Phase 11 T4-T5 tests assert atomic operation claim/start/terminal windows, local active-operation
+  bounds, opaque handle polling, notification ordering, stale fencing, workflow checkpoint resume,
+  fresh session applications, session CAS conflicts, and state-owner-unavailable mapping.
 - Context tests assert prompt ownership, allowlisted on-demand knowledge, whole-turn trimming, tool
   pairing, structural/model summary provenance, overflow errors, deterministic context reports,
   lower-authority memory projection, atomic memory omission, RAG separation, and disabled-path
@@ -989,6 +1022,10 @@ nondeterminism make it an unsuitable correctness gate.
   behavior. The store is unencrypted, logical forget is not forensic erase, corrected superseded
   history is not recursively erased, direct service calls do not prove human authorization, and the
   deterministic PII defense is not a complete classifier.
+- Phase 11 T4-T5 uses one local thread scheduler and cooperative cancellation. Process crashes can
+  leave an operation stale, and a lease fence cannot undo an external effect. Aggregate
+  token/cost budgets, durable notifications, planning/replanning/reflection, distributed workers,
+  isolation, rollback, and Phase 11 production-path evaluation remain unimplemented.
 - Encrypted sensitive-memory storage, forensic erase, persistent memory vector indexing, unconfirmed
   or automatic writes, distributed tenancy/leases, background consolidation, bulk deletion, and
   unsupported capabilities remain deferred. No current test or evaluation justifies claiming them.

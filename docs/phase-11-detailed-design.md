@@ -1,7 +1,7 @@
 # Phase 11 Detailed Design: Durable Planning and Long-Running Task Control
 
-- Status: Proposed implementation-readiness contract; no Phase 11 source implementation in the
-  current `HEAD`
+- Status: Proposed implementation contract; T4-T5 source implementation is present in the current
+  worktree, while T6-T11 remain unimplemented
 - Date: 2026-08-28
 - Roadmap status: Phase 11 `Planned`
 - Scope: bounded Phase 11 v1 only
@@ -12,7 +12,9 @@
 This document turns the Phase 11 roadmap outcome and ADR-0015 into the smallest coherent
 implementation contract. The roadmap remains the source of truth for project direction. ADR-0015
 is the durable architecture decision. This document defines the behavioral boundary that a future
-implementation must prove; it is not evidence that the capability already exists.
+implementation must prove. The T4-T5 implementation and tests are task-local evidence only; they
+do not establish Phase 11 completion, release readiness, production readiness, or later checkpoint
+capabilities.
 
 The design must add a task control plane without turning `AgentRuntime` into a scheduler, merging
 task state with workflow checkpoints, or making a model-generated plan an authority source.

@@ -283,6 +283,12 @@ class WorkflowRunner:
         self._default_timeout_seconds = default_timeout_seconds
         self._event_sinks = tuple(event_sinks)
 
+    @property
+    def checkpoint_store(self) -> CheckpointStore:
+        """Expose the existing state owner to a composed operation adapter."""
+
+        return self._store
+
     def start(
         self,
         definition: WorkflowDefinition,

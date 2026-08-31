@@ -9,7 +9,9 @@ within its bounded v1 coding-harness scope, and Phase 10 is complete within its 
 scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
 deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
-host/process isolation readiness.
+host/process isolation readiness. Phase 11 T4-T5 is implemented in the current worktree as a
+bounded local operation and state-owner resume path; T6 and later Phase 11 work remains planned
+and this implementation is not a Phase 11 release or production-readiness claim.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -88,6 +90,10 @@ workspace actions, bounded diffs, trusted validators, and deterministic regressi
 - `CONTEXT_ASSEMBLED` events with budget, retained/omitted turn, knowledge, and summary metadata.
 - A deterministic context evaluation suite for constraint retention, overflow recovery, and known
   compaction loss.
+- A provider-neutral bounded task operation port with local scheduling, opaque handles, polling,
+  fresh operation contexts, lease/fence crash-window handling, and atomic terminal settlement.
+- Workflow checkpoint resume and explicit durable-session operation adapters that preserve task,
+  operation, effect, observation, retry, and state-owner outcomes without copying owner state.
 - Document identity, metadata, whitespace-aware chunking, exact duplicate folding, and explicit
   replace/delete indexing behavior.
 - Provider-neutral document/query embedding, vector-store, and retriever contracts with deterministic
@@ -471,6 +477,8 @@ src/dqagent/memory_service.py Explicit memory management application service
 src/dqagent/memory_store.py Exact-scope transactional memory stores
 src/dqagent/memory_extraction.py Source-to-transient-candidate extraction boundary
 src/dqagent/memory_cli.py Independent model-free memory management CLI
+src/dqagent/task_application.py TaskService and TaskApplication composition root
+src/dqagent/task_operations.py Operation port, local scheduler, handles, polling, and state-owner adapters
 src/dqagent/memory_evaluation.py Production-path Phase 8 memory evaluation runner and metrics
 src/dqagent/memory_evaluation_cli.py Credential-free Phase 8 memory evaluation CLI
 src/dqagent/workflow.py Deterministic workflow definition and runner
