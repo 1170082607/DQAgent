@@ -21,6 +21,7 @@ from weakref import WeakSet
 from dqagent.application import SessionAgentApplication
 from dqagent.checkpoint import CheckpointStore
 from dqagent.errors import (
+    BudgetExceededError,
     CheckpointError,
     DQAgentError,
     OperationSubmissionError,
@@ -31,6 +32,7 @@ from dqagent.errors import (
     SessionConflictError,
     SessionError,
     SessionNotFoundError,
+    TaskBudgetError,
     TaskLeaseExpiredError,
     TaskStoreConflictError,
     TaskStoreError,
@@ -47,14 +49,17 @@ from dqagent.task_store import (
     OperationPollingProjection,
     OperationRecord,
     OperationStatus,
+    ProviderReportedUsageMeter,
     ReservationId,
     RetrySafety,
     StateOwnerOutcome,
+    TaskBudgetController,
     TaskClaim,
     TaskSnapshot,
     TaskStore,
     TaskStoreSnapshot,
     TransportCompletion,
+    UsageMeter,
 )
 from dqagent.tasks import (
     PlanId,
@@ -435,6 +440,10 @@ class LocalBoundedScheduler:
             if not callable(getattr(executor, "execute", None)):
                 raise TypeError(f"executor '{key}' must provide execute")
             copied_executors[key] = executor
+        for executor in copied_executors.values():
+            bind_task_store = getattr(executor, "bind_task_store", None)
+            if callable(bind_task_store):
+                bind_task_store(store)
         if not isinstance(owner_id, str) or not owner_id.strip():
             raise ValueError("scheduler owner ID must not be empty")
         if lease_duration.total_seconds() <= 0 or not math.isfinite(
@@ -707,6 +716,12 @@ class LocalBoundedScheduler:
                     )
                 return self.poll(handle)
             except TaskStoreConflictError:
+                return self._recover_start_failure(
+                    handle,
+                    attempt,
+                    allow_pre_start_release=True,
+                )
+            except TaskBudgetError:
                 return self._recover_start_failure(
                     handle,
                     attempt,
@@ -1388,12 +1403,24 @@ class SessionOperationExecutor:
     def __init__(
         self,
         application_factory: Callable[[str], SessionAgentApplication],
+        *,
+        usage_meter: UsageMeter | None = None,
     ) -> None:
         if not callable(application_factory):
             raise TypeError("session application factory must be callable")
+        if usage_meter is not None and not callable(getattr(usage_meter, "measure", None)):
+            raise TypeError("usage meter must provide measure")
         self._application_factory = application_factory
+        self._task_store: TaskStore | None = None
+        self._usage_meter = usage_meter or ProviderReportedUsageMeter()
         self._issued_applications: WeakSet[SessionAgentApplication] = WeakSet()
         self._lock = Lock()
+
+    def bind_task_store(self, store: TaskStore) -> None:
+        """Bind the trusted task store used to compose budgeted session runs."""
+        if not callable(getattr(store, "load_snapshot", None)):
+            raise TypeError("session operation task store must provide load_snapshot")
+        self._task_store = store
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         try:
@@ -1411,6 +1438,26 @@ class SessionOperationExecutor:
                 if application in self._issued_applications:
                     return _session_unavailable("session_application_not_fresh")
                 self._issued_applications.add(application)
+            if self._task_store is not None:
+                budget = self._task_store.load_snapshot(attempt.identity.plan_revision_id).budget
+                if (
+                    budget.limits.max_model_requests is not None
+                    or budget.limits.measured_limits_configured
+                ):
+                    bind_budget = getattr(application, "bind_model_request_budget", None)
+                    if not callable(bind_budget):
+                        return _session_unavailable("session_budget_binding_unavailable")
+                    bind_budget(
+                        TaskBudgetController(
+                            self._task_store,
+                            attempt.identity.plan_revision_id,
+                            operation_id=attempt.operation.operation_id,
+                            attempt_number=attempt.operation.attempt_number,
+                            owner_id=attempt.operation.owner_id,
+                            fencing_generation=attempt.operation.fencing_generation,
+                        ),
+                        usage_meter=self._usage_meter,
+                    )
             execution_started = True
             result = application.run(
                 reference.user_input,
@@ -1453,6 +1500,8 @@ class SessionOperationExecutor:
                     error_category=exc.category.value,
                 )
             return _session_unavailable("session_state_owner_unavailable")
+        except (TaskBudgetError, BudgetExceededError) as exc:
+            return _session_budget_exceeded(error_category=exc.category.value)
         except (RunCancelledError, RunDeadlineExceededError) as exc:
             return OperationOutcome(
                 operation_status=OperationStatus.BLOCKED,
@@ -1519,6 +1568,20 @@ def _session_execution_failed(
         state_owner_outcome=StateOwnerOutcome.UNKNOWN,
         reason_code=reason,
         error_category=error_category,
+    )
+
+
+def _session_budget_exceeded(*, error_category: str | None = None) -> OperationOutcome:
+    return OperationOutcome(
+        operation_status=OperationStatus.BLOCKED,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_APPLICABLE,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+        reason_code="model_request_budget_exhausted",
+        error_category=error_category,
+        budget_exceeded=True,
     )
 
 

@@ -1,7 +1,7 @@
 # Phase 11 Detailed Design: Durable Planning and Long-Running Task Control
 
-- Status: Proposed implementation contract; T4-T5 source implementation is present in the current
-  worktree, while T6-T11 remain unimplemented
+- Status: Proposed implementation contract; T4-T6 source implementation is present in the current
+  worktree, while T7-T11 remain unimplemented
 - Date: 2026-08-28
 - Roadmap status: Phase 11 `Planned`
 - Scope: bounded Phase 11 v1 only
@@ -12,7 +12,7 @@
 This document turns the Phase 11 roadmap outcome and ADR-0015 into the smallest coherent
 implementation contract. The roadmap remains the source of truth for project direction. ADR-0015
 is the durable architecture decision. This document defines the behavioral boundary that a future
-implementation must prove. The T4-T5 implementation and tests are task-local evidence only; they
+implementation must prove. The T4-T6 implementation and tests are task-local evidence only; they
 do not establish Phase 11 completion, release readiness, production readiness, or later checkpoint
 capabilities.
 
@@ -99,8 +99,9 @@ Phase 11 extends the current boundaries instead of replacing them:
 | Operation scheduling and handles | new local scheduler/application | New Phase 11 responsibility |
 | Evaluation and strategy comparison | evaluation layer above production execution | New Phase 11 cases and reports |
 
-The current `HEAD` does not have a task module, task store, operation handle, planner boundary,
-lease/fencing contract, or cross-operation budget ledger. The existing word "task" in coding
+The design baseline did not have a task module, task store, operation handle, planner boundary,
+lease/fencing contract, or cross-operation budget ledger. The current T4-T6 implementation now
+provides those bounded task-store and budget boundaries. The existing word "task" in coding
 observation and validator APIs describes a bounded coding request, not a durable task aggregate.
 
 ### 2.1 TaskService and TaskStore authority split
@@ -1132,9 +1133,12 @@ through Phase 10 behavior remains unchanged.
 
 ### T6: Aggregate budgets
 
-Add task-level hard-count reservations and usage accounting for task attempts, model requests,
-replans, reflection, time, and active operations. Add measured token/cost behavior and
-`budget_unmeasured` evidence. Do not add provider-specific pricing to the runtime.
+Implemented in the current worktree. T6 adds task-level hard-count reservations and usage
+accounting for task attempts, model requests, replans, reflection, time, active operations, and
+plan admission. It preserves provider-reported observed token/cost values through a
+provider-neutral meter port, records bounded `budget_unmeasured` evidence, and keeps unknown
+usage unresolved. It does not add provider-specific pricing, planner execution, or Phase 13
+operations-platform behavior.
 
 ### T7: Planning strategies and bounded replan/reflection
 

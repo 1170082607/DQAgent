@@ -9,9 +9,10 @@ within its bounded v1 coding-harness scope, and Phase 10 is complete within its 
 scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
 deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
-host/process isolation readiness. Phase 11 T4-T5 is implemented in the current worktree as a
-bounded local operation and state-owner resume path; T6 and later Phase 11 work remains planned
-and this implementation is not a Phase 11 release or production-readiness claim.
+host/process isolation readiness. Phase 11 T4-T5 and T6 are implemented in the current worktree:
+the bounded local operation/state-owner path now includes aggregate hard-count reservations,
+provider-neutral observed usage, and fail-closed unmeasured evidence. Planning, notifications,
+later evaluation checkpoints, and Phase 11 release/production-readiness claims remain out of scope.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed

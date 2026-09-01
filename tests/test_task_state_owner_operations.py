@@ -4,10 +4,15 @@ from dataclasses import replace
 from dqagent.application import SessionAgentApplication
 from dqagent.checkpoint import InMemoryCheckpointStore, WorkflowCheckpoint
 from dqagent.context import ContextBudget, ContextBuilder, PromptAssembler, PromptSection
-from dqagent.errors import SessionError, SessionNotFoundError
+from dqagent.errors import (
+    ErrorCategory,
+    LLMProviderError,
+    SessionError,
+    SessionNotFoundError,
+)
 from dqagent.events import RunState
 from dqagent.execution import RunContext
-from dqagent.models import Completion, ConversationItem, Message, Role, ToolDefinition
+from dqagent.models import Completion, ConversationItem, Message, Role, TokenUsage, ToolDefinition
 from dqagent.runtime import AgentRuntime, RetryPolicy
 from dqagent.session import InMemorySessionStore
 from dqagent.task_application import TaskApplication
@@ -16,6 +21,8 @@ from dqagent.task_operations import (
     WorkflowOperationExecutor,
 )
 from dqagent.task_store import (
+    BudgetLimits,
+    BudgetReservationState,
     BudgetSnapshot,
     InMemoryTaskStore,
     ObservationCompleteness,
@@ -76,7 +83,7 @@ def make_builder() -> ContextBuilder:
 
 
 class StubLLM:
-    def __init__(self, completions: Sequence[Completion]) -> None:
+    def __init__(self, completions: Sequence[Completion | Exception]) -> None:
         self._completions = iter(completions)
         self.contexts: list[RunContext | None] = []
 
@@ -89,7 +96,10 @@ class StubLLM:
     ) -> Completion:
         del messages, tools
         self.contexts.append(context)
-        return next(self._completions)
+        completion = next(self._completions)
+        if isinstance(completion, Exception):
+            raise completion
+        return completion
 
 
 class EffectThenSessionFailureApplication:
@@ -595,5 +605,127 @@ def test_t5_session_state_owner_unavailable_maps_to_bounded_recovery() -> None:
         assert projection.outcome.state_owner_outcome is StateOwnerOutcome.UNAVAILABLE
         assert projection.outcome.observation_completeness is ObservationCompleteness.UNAVAILABLE
         assert not projection.outcome.is_clean_success
+    finally:
+        app.close()
+
+
+def test_t6_task_application_binds_session_model_budget_before_provider_call() -> None:
+    session_store = InMemorySessionStore()
+    builder = make_builder()
+    SessionAgentApplication.create(
+        make_runtime(StubLLM([])),
+        session_store,
+        builder,
+        session_id="budgeted-session",
+    )
+    llm = StubLLM([Completion("must-not-call")])
+
+    def factory(session_id: str) -> SessionAgentApplication:
+        return SessionAgentApplication.resume(
+            make_runtime(llm),
+            session_store,
+            builder,
+            session_id,
+        )
+
+    task_store = InMemoryTaskStore()
+    app = TaskApplication(
+        task_store,
+        executors={"session": SessionOperationExecutor(factory)},
+    )
+    plan = make_plan(
+        "budgeted-session-plan",
+        (
+            "session-task",
+            "session",
+            {"session_id": "budgeted-session", "user_input": "blocked"},
+        ),
+    )
+
+    try:
+        app.create_plan(
+            plan,
+            budget=BudgetSnapshot(
+                limits=BudgetLimits(max_model_requests=0),
+            ),
+        )
+        projection = app.wait(app.submit(plan.revision_id, "session-task"), timeout=2)
+
+        assert llm.contexts == []
+        assert projection.task_status is TaskStatus.BLOCKED
+        assert projection.outcome is not None
+        assert projection.outcome.reason_code == "model_request_budget_exhausted"
+        assert projection.reservation_state is BudgetReservationState.COMMITTED
+        snapshot = task_store.load_snapshot(plan.revision_id)
+        assert snapshot.budget.reserved_dimensions.model_requests == 0
+        assert snapshot.budget.unresolved_dimensions.model_requests == 0
+        assert snapshot.budget.committed_dimensions.model_requests == 0
+    finally:
+        app.close()
+
+
+def test_t6_task_application_binds_retry_budget_before_second_provider_call() -> None:
+    session_store = InMemorySessionStore()
+    builder = make_builder()
+    SessionAgentApplication.create(
+        make_runtime(StubLLM([])),
+        session_store,
+        builder,
+        session_id="retry-budgeted-session",
+    )
+    llm = StubLLM(
+        [
+            LLMProviderError(
+                "temporary provider failure",
+                category=ErrorCategory.UNAVAILABLE,
+                retryable=True,
+            ),
+            Completion("must-not-call", usage=TokenUsage(1, 1, 2)),
+        ]
+    )
+
+    def factory(session_id: str) -> SessionAgentApplication:
+        return SessionAgentApplication.resume(
+            AgentRuntime(
+                llm,
+                ToolRegistry(),
+                retry_policy=RetryPolicy(max_attempts=2, initial_delay_seconds=0),
+            ),
+            session_store,
+            builder,
+            session_id,
+        )
+
+    task_store = InMemoryTaskStore()
+    app = TaskApplication(
+        task_store,
+        executors={"session": SessionOperationExecutor(factory)},
+    )
+    plan = make_plan(
+        "retry-budgeted-session-plan",
+        (
+            "session-task",
+            "session",
+            {"session_id": "retry-budgeted-session", "user_input": "retry"},
+        ),
+    )
+
+    try:
+        app.create_plan(
+            plan,
+            budget=BudgetSnapshot(
+                limits=BudgetLimits(max_model_requests=1),
+            ),
+        )
+        projection = app.wait(app.submit(plan.revision_id, "session-task"), timeout=2)
+
+        assert llm.contexts and len(llm.contexts) == 1
+        assert projection.task_status is TaskStatus.BLOCKED
+        assert projection.outcome is not None
+        assert projection.outcome.reason_code == "model_request_budget_exhausted"
+        snapshot = task_store.load_snapshot(plan.revision_id)
+        assert snapshot.budget.reserved_dimensions.model_requests == 0
+        assert snapshot.budget.unresolved_dimensions.model_requests == 1
+        assert snapshot.budget.committed_dimensions.model_requests == 0
     finally:
         app.close()

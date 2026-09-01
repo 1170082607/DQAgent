@@ -111,10 +111,15 @@ class TaskApplication:
     ) -> None:
         self._store = store
         self._service = TaskService(store)
+        resolved_executors = dict(executors or {})
+        for executor in resolved_executors.values():
+            bind_task_store = getattr(executor, "bind_task_store", None)
+            if callable(bind_task_store):
+                bind_task_store(store)
         self._owns_scheduler = scheduler is None
         self._scheduler = scheduler or LocalBoundedScheduler(
             store,
-            executors or {},
+            resolved_executors,
             owner_id=owner_id,
             lease_duration=lease_duration,
             max_active_operations=max_active_operations,

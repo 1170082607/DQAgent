@@ -17,6 +17,7 @@ class ErrorCategory(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"
     LOOP_LIMIT = "loop_limit"
     CONTEXT_LIMIT = "context_limit"
+    BUDGET = "budget"
     INTERNAL = "internal"
 
 
@@ -141,6 +142,16 @@ class TaskStoreIdentityError(TaskStoreCorruptError):
     """Raised when a durable row does not match its primary-key identity."""
 
 
+class BudgetSettlementUncertainError(TaskStoreError):
+    """Raised when a budget settlement cannot be durably observed or recovered."""
+
+    category = ErrorCategory.BUDGET
+
+    def __init__(self, message: str, *, reservation_id: str) -> None:
+        super().__init__(message)
+        self.reservation_id = reservation_id
+
+
 class TaskPlanNotFoundError(TaskStoreNotFoundError):
     """Raised when an exact plan revision is not present."""
 
@@ -175,6 +186,22 @@ class TaskFenceConflictError(TaskStoreConflictError):
 
 class TaskBudgetError(TaskStoreError):
     """Raised when a bounded task reservation cannot be changed."""
+
+    category = ErrorCategory.BUDGET
+
+
+class BudgetError(TaskError):
+    """Raised when a trusted aggregate budget prevents or invalidates work."""
+
+    category = ErrorCategory.BUDGET
+
+
+class BudgetExceededError(BudgetError):
+    """Raised when observed usage exceeds a configured hard measured limit."""
+
+
+class BudgetUnmeasuredError(BudgetError):
+    """Raised when hard measured usage cannot be established."""
 
 
 class TaskNotReadyError(TaskStoreConflictError):

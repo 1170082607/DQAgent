@@ -29,8 +29,14 @@ from dqagent.retrieval import (
     Retriever,
     resolve_answer_citations,
 )
-from dqagent.runtime import AgentExecutionResult, AgentRunResult, AgentRuntime
+from dqagent.runtime import (
+    AgentExecutionResult,
+    AgentRunResult,
+    AgentRuntime,
+    ModelRequestBudget,
+)
 from dqagent.session import SessionSnapshot, SessionStore
+from dqagent.task_store import UsageMeter
 
 
 class ChatApplication:
@@ -254,6 +260,18 @@ class SessionAgentApplication:
     @property
     def messages(self) -> tuple[ConversationItem, ...]:
         return self.snapshot.transcript
+
+    def bind_model_request_budget(
+        self,
+        model_request_budget: ModelRequestBudget,
+        *,
+        usage_meter: UsageMeter | None = None,
+    ) -> None:
+        """Bind a trusted task-scoped model budget to this fresh application."""
+        self._runtime.bind_model_request_budget(
+            model_request_budget,
+            usage_meter=usage_meter,
+        )
 
     def send(
         self,

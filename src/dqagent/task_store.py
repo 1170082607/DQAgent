@@ -12,10 +12,11 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from threading import Lock
@@ -39,6 +40,7 @@ from dqagent.errors import (
     TaskStoreSchemaError,
     TaskStoreValidationError,
 )
+from dqagent.models import Completion
 from dqagent.tasks import (
     PlanId,
     PlanRevision,
@@ -65,6 +67,8 @@ _MAX_ERROR_CATEGORY_CHARACTERS: Final[int] = 128
 _MAX_DIAGNOSTIC_CHARACTERS: Final[int] = 512
 _MAX_OPERATION_HISTORY: Final[int] = 128
 _MAX_RESERVATIONS: Final[int] = 256
+_MAX_BUDGET_COUNTER: Final[int] = 1_000_000_000
+_MAX_BUDGET_COST: Final[Decimal] = Decimal("1000000000000000000")
 _MAX_TASK_SNAPSHOT_TASKS: Final[int] = 128
 _MAX_SNAPSHOT_JSON_BYTES: Final[int] = 1_000_000
 _MAX_LEASE_SECONDS: Final[float] = 7 * 24 * 60 * 60
@@ -113,6 +117,30 @@ def _optional_text(label: str, value: object, maximum: int) -> str | None:
     if value is None:
         return None
     return _bounded_text(label, value, maximum)
+
+
+def _coerce_decimal(
+    label: str,
+    value: object,
+    *,
+    maximum: Decimal = _MAX_BUDGET_COST,
+) -> Decimal:
+    if isinstance(value, bool):
+        raise TaskStoreValidationError(f"{label} must be a non-negative decimal")
+    try:
+        normalized = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise TaskStoreValidationError(f"{label} must be a non-negative decimal") from exc
+    if not normalized.is_finite() or normalized < 0 or normalized > maximum:
+        raise TaskStoreValidationError(f"{label} is outside its bounded range")
+    return normalized
+
+
+def _sum_optional_int(values: Iterable[int | None]) -> int | None:
+    items = tuple(values)
+    if not items or any(item is None for item in items):
+        return None
+    return sum(cast(int, item) for item in items)
 
 
 def _coerce_datetime(label: str, value: object) -> datetime:
@@ -576,6 +604,9 @@ class OperationOutcome:
     error_category: str | None = None
     diagnostic: str | None = None
     observed_units: int | None = None
+    observed_usage: UsageMeasurement | None = None
+    budget_unmeasured: bool = False
+    budget_exceeded: bool = False
 
     def __post_init__(self) -> None:
         status = _coerce_enum(self.operation_status, OperationStatus, "operation status")
@@ -654,6 +685,19 @@ class OperationOutcome:
                 "observed_units",
                 _require_int("observed units", self.observed_units, minimum=0),
             )
+        if self.observed_usage is not None and type(self.observed_usage) is not UsageMeasurement:
+            if isinstance(self.observed_usage, Mapping):
+                object.__setattr__(
+                    self,
+                    "observed_usage",
+                    UsageMeasurement.from_dict(self.observed_usage),
+                )
+            else:
+                raise TaskStoreValidationError("operation observed usage is invalid")
+        if not isinstance(self.budget_unmeasured, bool):
+            raise TaskStoreValidationError("operation budget_unmeasured must be boolean")
+        if not isinstance(self.budget_exceeded, bool):
+            raise TaskStoreValidationError("operation budget_exceeded must be boolean")
 
     @property
     def is_clean_success(self) -> bool:
@@ -666,6 +710,8 @@ class OperationOutcome:
             not in {RetrySafety.REQUIRES_RECONCILIATION, RetrySafety.UNDECLARED}
             and self.state_owner_outcome
             in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+            and not self.budget_unmeasured
+            and not self.budget_exceeded
         )
 
     @property
@@ -687,6 +733,11 @@ class OperationOutcome:
             "error_category": self.error_category,
             "diagnostic": self.diagnostic,
             "observed_units": self.observed_units,
+            "observed_usage": (
+                self.observed_usage.to_dict() if self.observed_usage is not None else None
+            ),
+            "budget_unmeasured": self.budget_unmeasured,
+            "budget_exceeded": self.budget_exceeded,
         }
 
     @classmethod
@@ -709,6 +760,7 @@ class OperationOutcome:
                     "observed_units",
                 }
             ),
+            optional=frozenset({"observed_usage", "budget_unmeasured", "budget_exceeded"}),
             label="operation outcome",
         )
         if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
@@ -727,6 +779,15 @@ class OperationOutcome:
             error_category=cast(str | None, normalized["error_category"]),
             diagnostic=cast(str | None, normalized["diagnostic"]),
             observed_units=cast(int | None, normalized["observed_units"]),
+            observed_usage=(
+                UsageMeasurement.from_dict(
+                    _as_mapping(normalized["observed_usage"], "operation observed usage")
+                )
+                if normalized.get("observed_usage") is not None
+                else None
+            ),
+            budget_unmeasured=cast(bool, normalized.get("budget_unmeasured", False)),
+            budget_exceeded=cast(bool, normalized.get("budget_exceeded", False)),
         )
 
 
@@ -748,9 +809,585 @@ def _operation_outcome_digest(outcome: OperationOutcome) -> str:
     ).hexdigest()
 
 
+class BudgetMode(StrEnum):
+    """Trusted composition mode for measured token and cost limits."""
+
+    HARD = "hard"
+    OBSERVATIONAL = "observational"
+
+
+class BudgetDimension(StrEnum):
+    """Provider-neutral aggregate budget dimensions."""
+
+    PLAN_TASKS = "plan_tasks"
+    DEPENDENCY_EDGES = "dependency_edges"
+    ACTIVE_OPERATIONS = "active_operations"
+    ATTEMPTS = "attempts"
+    MODEL_REQUESTS = "model_requests"
+    REPLANS = "replans"
+    REFLECTIONS = "reflections"
+    INPUT_TOKENS = "input_tokens"
+    OUTPUT_TOKENS = "output_tokens"
+    TOTAL_TOKENS = "total_tokens"
+    COST = "cost"
+
+    @classmethod
+    def measured(cls) -> frozenset[BudgetDimension]:
+        return frozenset(
+            {
+                cls.INPUT_TOKENS,
+                cls.OUTPUT_TOKENS,
+                cls.TOTAL_TOKENS,
+                cls.COST,
+            }
+        )
+
+    @classmethod
+    def hard_counts(cls) -> frozenset[BudgetDimension]:
+        return frozenset(
+            {
+                cls.PLAN_TASKS,
+                cls.DEPENDENCY_EDGES,
+                cls.ACTIVE_OPERATIONS,
+                cls.ATTEMPTS,
+                cls.MODEL_REQUESTS,
+                cls.REPLANS,
+                cls.REFLECTIONS,
+            }
+        )
+
+
+class BudgetConsumerKind(StrEnum):
+    """Known consumer categories; custom bounded kinds remain store-compatible."""
+
+    OPERATION_ATTEMPT = "operation_attempt"
+    MODEL_REQUEST = "model_request"
+    PLANNER = "planner"
+    REFLECTION = "reflection"
+    REPLAN = "replan"
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetVector:
+    """Non-negative aggregate counters for hard and measured dimensions."""
+
+    plan_tasks: int = 0
+    dependency_edges: int = 0
+    active_operations: int = 0
+    attempts: int = 0
+    model_requests: int = 0
+    replans: int = 0
+    reflections: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cost: Decimal = Decimal("0")
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("plan task budget", self.plan_tasks),
+            ("dependency edge budget", self.dependency_edges),
+            ("active operation budget", self.active_operations),
+            ("attempt budget", self.attempts),
+            ("model request budget", self.model_requests),
+            ("replan budget", self.replans),
+            ("reflection budget", self.reflections),
+            ("input token budget", self.input_tokens),
+            ("output token budget", self.output_tokens),
+            ("total token budget", self.total_tokens),
+        ):
+            object.__setattr__(
+                self,
+                _vector_field_for_label(label),
+                _require_int(label, value, minimum=0, maximum=_MAX_BUDGET_COUNTER),
+            )
+        object.__setattr__(self, "cost", _coerce_decimal("budget cost", self.cost))
+
+    def get(self, dimension: BudgetDimension | str) -> int | Decimal:
+        dimension = _coerce_enum(dimension, BudgetDimension, "budget dimension")
+        values: dict[BudgetDimension, int | Decimal] = {
+            BudgetDimension.PLAN_TASKS: self.plan_tasks,
+            BudgetDimension.DEPENDENCY_EDGES: self.dependency_edges,
+            BudgetDimension.ACTIVE_OPERATIONS: self.active_operations,
+            BudgetDimension.ATTEMPTS: self.attempts,
+            BudgetDimension.MODEL_REQUESTS: self.model_requests,
+            BudgetDimension.REPLANS: self.replans,
+            BudgetDimension.REFLECTIONS: self.reflections,
+            BudgetDimension.INPUT_TOKENS: self.input_tokens,
+            BudgetDimension.OUTPUT_TOKENS: self.output_tokens,
+            BudgetDimension.TOTAL_TOKENS: self.total_tokens,
+            BudgetDimension.COST: self.cost,
+        }
+        return values[dimension]
+
+    def add(self, other: BudgetVector) -> BudgetVector:
+        if not isinstance(other, BudgetVector):
+            raise TaskStoreValidationError("budget vector addition requires a BudgetVector")
+        return BudgetVector(
+            plan_tasks=self.plan_tasks + other.plan_tasks,
+            dependency_edges=self.dependency_edges + other.dependency_edges,
+            active_operations=self.active_operations + other.active_operations,
+            attempts=self.attempts + other.attempts,
+            model_requests=self.model_requests + other.model_requests,
+            replans=self.replans + other.replans,
+            reflections=self.reflections + other.reflections,
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+            cost=self.cost + other.cost,
+        )
+
+    def with_measurement(
+        self,
+        usage: UsageMeasurement | None,
+        *,
+        fallback_to_reserved: bool,
+    ) -> BudgetVector:
+        if usage is not None and not isinstance(usage, UsageMeasurement):
+            raise TaskStoreValidationError("budget usage must be a UsageMeasurement")
+
+        def measured(
+            value: int | None,
+            reserved: int,
+        ) -> int:
+            if value is not None:
+                return value
+            return reserved if fallback_to_reserved else 0
+
+        return BudgetVector(
+            plan_tasks=self.plan_tasks,
+            dependency_edges=self.dependency_edges,
+            active_operations=self.active_operations,
+            attempts=self.attempts,
+            model_requests=self.model_requests,
+            replans=self.replans,
+            reflections=self.reflections,
+            input_tokens=measured(
+                usage.input_tokens if usage is not None else None,
+                self.input_tokens,
+            ),
+            output_tokens=measured(
+                usage.output_tokens if usage is not None else None,
+                self.output_tokens,
+            ),
+            total_tokens=measured(
+                usage.total_tokens if usage is not None else None,
+                self.total_tokens,
+            ),
+            cost=(
+                usage.cost
+                if usage is not None and usage.cost is not None
+                else self.cost
+                if fallback_to_reserved
+                else Decimal("0")
+            ),
+        )
+
+    def without_active_operations(self) -> BudgetVector:
+        return replace(self, active_operations=0)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plan_tasks": self.plan_tasks,
+            "dependency_edges": self.dependency_edges,
+            "active_operations": self.active_operations,
+            "attempts": self.attempts,
+            "model_requests": self.model_requests,
+            "replans": self.replans,
+            "reflections": self.reflections,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "cost": str(self.cost),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> BudgetVector:
+        normalized = _as_mapping(data, "budget vector")
+        _check_fields(
+            normalized,
+            required=frozenset(),
+            optional=frozenset(
+                {
+                    "plan_tasks",
+                    "dependency_edges",
+                    "active_operations",
+                    "attempts",
+                    "model_requests",
+                    "replans",
+                    "reflections",
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "cost",
+                }
+            ),
+            label="budget vector",
+        )
+        return cls(
+            plan_tasks=cast(int, normalized.get("plan_tasks", 0)),
+            dependency_edges=cast(int, normalized.get("dependency_edges", 0)),
+            active_operations=cast(int, normalized.get("active_operations", 0)),
+            attempts=cast(int, normalized.get("attempts", 0)),
+            model_requests=cast(int, normalized.get("model_requests", 0)),
+            replans=cast(int, normalized.get("replans", 0)),
+            reflections=cast(int, normalized.get("reflections", 0)),
+            input_tokens=cast(int, normalized.get("input_tokens", 0)),
+            output_tokens=cast(int, normalized.get("output_tokens", 0)),
+            total_tokens=cast(int, normalized.get("total_tokens", 0)),
+            cost=_coerce_decimal(
+                "budget vector cost",
+                normalized.get("cost", Decimal("0")),
+            ),
+        )
+
+
+def _vector_field_for_label(label: str) -> str:
+    return {
+        "plan task budget": "plan_tasks",
+        "dependency edge budget": "dependency_edges",
+        "active operation budget": "active_operations",
+        "attempt budget": "attempts",
+        "model request budget": "model_requests",
+        "replan budget": "replans",
+        "reflection budget": "reflections",
+        "input token budget": "input_tokens",
+        "output token budget": "output_tokens",
+        "total token budget": "total_tokens",
+    }[label]
+
+
+@dataclass(frozen=True, slots=True)
+class UsageMeasurement:
+    """Provider-neutral observed token/cost values; missing values stay unknown."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    cost: Decimal | None = None
+    meter_identity: str | None = None
+    pricing_identity: str | None = None
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("measured input tokens", self.input_tokens),
+            ("measured output tokens", self.output_tokens),
+            ("measured total tokens", self.total_tokens),
+        ):
+            if value is not None:
+                object.__setattr__(
+                    self,
+                    {
+                        "measured input tokens": "input_tokens",
+                        "measured output tokens": "output_tokens",
+                        "measured total tokens": "total_tokens",
+                    }[label],
+                    _require_int(label, value, minimum=0, maximum=_MAX_BUDGET_COUNTER),
+                )
+        if self.cost is not None:
+            object.__setattr__(
+                self,
+                "cost",
+                _coerce_decimal("measured cost", self.cost),
+            )
+        object.__setattr__(
+            self,
+            "meter_identity",
+            _optional_text(
+                "usage meter identity",
+                self.meter_identity,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "pricing_identity",
+            _optional_text(
+                "usage pricing identity",
+                self.pricing_identity,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+        )
+
+    @property
+    def complete_tokens(self) -> bool:
+        return (
+            self.input_tokens is not None
+            and self.output_tokens is not None
+            and self.total_tokens is not None
+        )
+
+    @property
+    def has_any_value(self) -> bool:
+        return any(
+            value is not None
+            for value in (
+                self.input_tokens,
+                self.output_tokens,
+                self.total_tokens,
+                self.cost,
+            )
+        )
+
+    @classmethod
+    def from_completion(cls, completion: Completion) -> UsageMeasurement:
+        if not isinstance(completion, Completion):
+            raise TaskStoreValidationError("usage measurement requires a Completion")
+        usage = completion.usage
+        if usage is None:
+            return cls(meter_identity="unavailable", pricing_identity="unavailable")
+        return cls(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            total_tokens=usage.total_tokens,
+            meter_identity="provider_reported",
+            pricing_identity="unavailable",
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "cost": str(self.cost) if self.cost is not None else None,
+            "meter_identity": self.meter_identity,
+            "pricing_identity": self.pricing_identity,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> UsageMeasurement:
+        normalized = _as_mapping(data, "usage measurement")
+        _check_fields(
+            normalized,
+            required=frozenset(),
+            optional=frozenset(
+                {
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "cost",
+                    "meter_identity",
+                    "pricing_identity",
+                }
+            ),
+            label="usage measurement",
+        )
+        raw_cost = normalized.get("cost")
+        return cls(
+            input_tokens=cast(int | None, normalized.get("input_tokens")),
+            output_tokens=cast(int | None, normalized.get("output_tokens")),
+            total_tokens=cast(int | None, normalized.get("total_tokens")),
+            cost=(
+                _coerce_decimal("measured cost", raw_cost)
+                if raw_cost is not None
+                else None
+            ),
+            meter_identity=cast(str | None, normalized.get("meter_identity")),
+            pricing_identity=cast(str | None, normalized.get("pricing_identity")),
+        )
+
+
+class UsageMeter(Protocol):
+    """Trusted provider-neutral port for token/cost measurement."""
+
+    @property
+    def identity(self) -> str:
+        ...
+
+    @property
+    def pricing_identity(self) -> str | None:
+        ...
+
+    def measure(self, completion: Completion) -> UsageMeasurement:
+        """Return bounded observed usage without exposing provider SDK types."""
+        ...
+
+
+class ProviderReportedUsageMeter:
+    """Meter that exposes only usage reported by the provider-neutral completion."""
+
+    @property
+    def identity(self) -> str:
+        return "provider_reported"
+
+    @property
+    def pricing_identity(self) -> str | None:
+        return None
+
+    def measure(self, completion: Completion) -> UsageMeasurement:
+        return UsageMeasurement.from_completion(completion)
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetLimits:
+    """Trusted task-budget limits selected by application composition."""
+
+    max_plan_tasks: int | None = None
+    max_dependency_edges: int | None = None
+    max_active_operations: int | None = None
+    max_attempts: int | None = None
+    max_wall_clock_seconds: float | None = None
+    max_model_requests: int | None = None
+    max_replans: int | None = None
+    max_reflections: int | None = None
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    max_total_tokens: int | None = None
+    max_cost: Decimal | None = None
+    mode: BudgetMode = BudgetMode.HARD
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("max plan tasks", self.max_plan_tasks),
+            ("max dependency edges", self.max_dependency_edges),
+            ("max active operations", self.max_active_operations),
+            ("max attempts", self.max_attempts),
+            ("max model requests", self.max_model_requests),
+            ("max replans", self.max_replans),
+            ("max reflections", self.max_reflections),
+            ("max input tokens", self.max_input_tokens),
+            ("max output tokens", self.max_output_tokens),
+            ("max total tokens", self.max_total_tokens),
+        ):
+            if value is not None:
+                object.__setattr__(
+                    self,
+                    {
+                        "max plan tasks": "max_plan_tasks",
+                        "max dependency edges": "max_dependency_edges",
+                        "max active operations": "max_active_operations",
+                        "max attempts": "max_attempts",
+                        "max model requests": "max_model_requests",
+                        "max replans": "max_replans",
+                        "max reflections": "max_reflections",
+                        "max input tokens": "max_input_tokens",
+                        "max output tokens": "max_output_tokens",
+                        "max total tokens": "max_total_tokens",
+                    }[label],
+                    _require_int(label, value, minimum=0, maximum=_MAX_BUDGET_COUNTER),
+                )
+        if (
+            self.max_wall_clock_seconds is not None
+            and (
+                isinstance(self.max_wall_clock_seconds, bool)
+                or not isinstance(self.max_wall_clock_seconds, (int, float))
+                or not math.isfinite(self.max_wall_clock_seconds)
+                or self.max_wall_clock_seconds <= 0
+                or self.max_wall_clock_seconds > _MAX_LEASE_SECONDS
+            )
+        ):
+            raise TaskStoreValidationError(
+                "max wall-clock seconds is outside its bounded range"
+            )
+        if self.max_cost is not None:
+            object.__setattr__(
+                self,
+                "max_cost",
+                _coerce_decimal("max cost", self.max_cost),
+            )
+        object.__setattr__(self, "mode", _coerce_enum(self.mode, BudgetMode, "budget mode"))
+
+    @property
+    def max_task_attempts(self) -> int | None:
+        return self.max_attempts
+
+    @property
+    def measured_limits_configured(self) -> bool:
+        return any(
+            value is not None
+            for value in (
+                self.max_input_tokens,
+                self.max_output_tokens,
+                self.max_total_tokens,
+                self.max_cost,
+            )
+        )
+
+    def limit_for(self, dimension: BudgetDimension | str) -> int | Decimal | None:
+        dimension = _coerce_enum(dimension, BudgetDimension, "budget dimension")
+        return {
+            BudgetDimension.PLAN_TASKS: self.max_plan_tasks,
+            BudgetDimension.DEPENDENCY_EDGES: self.max_dependency_edges,
+            BudgetDimension.ACTIVE_OPERATIONS: self.max_active_operations,
+            BudgetDimension.ATTEMPTS: self.max_attempts,
+            BudgetDimension.MODEL_REQUESTS: self.max_model_requests,
+            BudgetDimension.REPLANS: self.max_replans,
+            BudgetDimension.REFLECTIONS: self.max_reflections,
+            BudgetDimension.INPUT_TOKENS: self.max_input_tokens,
+            BudgetDimension.OUTPUT_TOKENS: self.max_output_tokens,
+            BudgetDimension.TOTAL_TOKENS: self.max_total_tokens,
+            BudgetDimension.COST: self.max_cost,
+        }[dimension]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "max_plan_tasks": self.max_plan_tasks,
+            "max_dependency_edges": self.max_dependency_edges,
+            "max_active_operations": self.max_active_operations,
+            "max_attempts": self.max_attempts,
+            "max_wall_clock_seconds": self.max_wall_clock_seconds,
+            "max_model_requests": self.max_model_requests,
+            "max_replans": self.max_replans,
+            "max_reflections": self.max_reflections,
+            "max_input_tokens": self.max_input_tokens,
+            "max_output_tokens": self.max_output_tokens,
+            "max_total_tokens": self.max_total_tokens,
+            "max_cost": str(self.max_cost) if self.max_cost is not None else None,
+            "mode": self.mode.value,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> BudgetLimits:
+        normalized = _as_mapping(data, "budget limits")
+        _check_fields(
+            normalized,
+            required=frozenset(),
+            optional=frozenset(
+                {
+                    "max_plan_tasks",
+                    "max_dependency_edges",
+                    "max_active_operations",
+                    "max_attempts",
+                    "max_wall_clock_seconds",
+                    "max_model_requests",
+                    "max_replans",
+                    "max_reflections",
+                    "max_input_tokens",
+                    "max_output_tokens",
+                    "max_total_tokens",
+                    "max_cost",
+                    "mode",
+                }
+            ),
+            label="budget limits",
+        )
+        raw_cost = normalized.get("max_cost")
+        max_cost = (
+            _coerce_decimal("max cost", raw_cost) if raw_cost is not None else None
+        )
+        return cls(
+            max_plan_tasks=cast(int | None, normalized.get("max_plan_tasks")),
+            max_dependency_edges=cast(int | None, normalized.get("max_dependency_edges")),
+            max_active_operations=cast(int | None, normalized.get("max_active_operations")),
+            max_attempts=cast(int | None, normalized.get("max_attempts")),
+            max_wall_clock_seconds=cast(
+                float | None,
+                normalized.get("max_wall_clock_seconds"),
+            ),
+            max_model_requests=cast(int | None, normalized.get("max_model_requests")),
+            max_replans=cast(int | None, normalized.get("max_replans")),
+            max_reflections=cast(int | None, normalized.get("max_reflections")),
+            max_input_tokens=cast(int | None, normalized.get("max_input_tokens")),
+            max_output_tokens=cast(int | None, normalized.get("max_output_tokens")),
+            max_total_tokens=cast(int | None, normalized.get("max_total_tokens")),
+            max_cost=max_cost,
+            mode=cast(BudgetMode, normalized.get("mode", BudgetMode.HARD.value)),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetReservation:
-    """One bounded reservation record shared by a task operation."""
+    """One bounded reservation record for any task-control-plane consumer."""
 
     reservation_id: ReservationId
     consumer_kind: str
@@ -761,6 +1398,14 @@ class BudgetReservation:
     operation_id: OperationId | None = None
     attempt_number: int | None = None
     reason_code: str | None = None
+    reserved_dimensions: BudgetVector = BudgetVector()
+    observed_usage: UsageMeasurement | None = None
+    meter_identity: str | None = None
+    pricing_identity: str | None = None
+    unmeasured_dimensions: tuple[BudgetDimension, ...] = ()
+    requires_usage: bool = False
+    budget_unmeasured: bool = False
+    budget_exceeded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reservation_id", _coerce_reservation_id(self.reservation_id))
@@ -786,7 +1431,7 @@ class BudgetReservation:
         object.__setattr__(
             self,
             "reserved_units",
-            _require_int("reserved units", self.reserved_units, minimum=1),
+            _require_int("reserved units", self.reserved_units, minimum=0),
         )
         if self.observed_units is not None:
             object.__setattr__(
@@ -802,6 +1447,24 @@ class BudgetReservation:
                 "attempt_number",
                 _require_int("reservation attempt number", self.attempt_number, minimum=1),
             )
+        if type(self.reserved_dimensions) is not BudgetVector:
+            if isinstance(self.reserved_dimensions, Mapping):
+                object.__setattr__(
+                    self,
+                    "reserved_dimensions",
+                    BudgetVector.from_dict(self.reserved_dimensions),
+                )
+            else:
+                raise TaskStoreValidationError("reserved dimensions must be a BudgetVector")
+        if self.observed_usage is not None and type(self.observed_usage) is not UsageMeasurement:
+            if isinstance(self.observed_usage, Mapping):
+                object.__setattr__(
+                    self,
+                    "observed_usage",
+                    UsageMeasurement.from_dict(self.observed_usage),
+                )
+            else:
+                raise TaskStoreValidationError("observed usage must be a UsageMeasurement")
         object.__setattr__(
             self,
             "reason_code",
@@ -809,7 +1472,59 @@ class BudgetReservation:
                 "reservation reason code", self.reason_code, _MAX_REASON_CODE_CHARACTERS
             ),
         )
+        object.__setattr__(
+            self,
+            "meter_identity",
+            _optional_text(
+                "reservation meter identity",
+                self.meter_identity,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "pricing_identity",
+            _optional_text(
+                "reservation pricing identity",
+                self.pricing_identity,
+                _MAX_CONSUMER_KIND_CHARACTERS,
+            ),
+        )
+        if not isinstance(self.unmeasured_dimensions, tuple):
+            raise TaskStoreValidationError("unmeasured dimensions must be a tuple")
+        dimensions = tuple(
+            _coerce_enum(item, BudgetDimension, "budget dimension")
+            for item in self.unmeasured_dimensions
+        )
+        if len(dimensions) != len(set(dimensions)):
+            raise TaskStoreValidationError("unmeasured dimensions must be unique")
+        object.__setattr__(self, "unmeasured_dimensions", dimensions)
+        if not isinstance(self.requires_usage, bool):
+            raise TaskStoreValidationError("reservation usage requirement must be boolean")
+        if not isinstance(self.budget_unmeasured, bool):
+            raise TaskStoreValidationError("reservation unmeasured flag must be boolean")
+        if not isinstance(self.budget_exceeded, bool):
+            raise TaskStoreValidationError("reservation exceeded flag must be boolean")
+        if self.reserved_units == 0 and not any(
+            value != 0
+            for value in (
+                self.reserved_dimensions.plan_tasks,
+                self.reserved_dimensions.dependency_edges,
+                self.reserved_dimensions.active_operations,
+                self.reserved_dimensions.attempts,
+                self.reserved_dimensions.model_requests,
+                self.reserved_dimensions.replans,
+                self.reserved_dimensions.reflections,
+                self.reserved_dimensions.input_tokens,
+                self.reserved_dimensions.output_tokens,
+                self.reserved_dimensions.total_tokens,
+                self.reserved_dimensions.cost,
+            )
+        ):
+            raise TaskStoreValidationError("budget reservation must reserve at least one dimension")
         if self.state is BudgetReservationState.RELEASED and self.observed_units not in {None, 0}:
+            raise TaskStoreValidationError("released reservation cannot report usage")
+        if self.state is BudgetReservationState.RELEASED and self.observed_usage is not None:
             raise TaskStoreValidationError("released reservation cannot report usage")
         if self.state is BudgetReservationState.UNRESOLVED and self.observed_units is not None:
             raise TaskStoreValidationError("unresolved reservation cannot report usage")
@@ -822,6 +1537,7 @@ class BudgetReservation:
         attempt_number: int,
         reservation_id: ReservationId | None = None,
         reserved_units: int = 1,
+        requires_usage: bool = False,
     ) -> BudgetReservation:
         operation_id = _coerce_operation_id(operation_id)
         return cls(
@@ -831,6 +1547,71 @@ class BudgetReservation:
             reserved_units=reserved_units,
             operation_id=operation_id,
             attempt_number=attempt_number,
+            reserved_dimensions=BudgetVector(active_operations=1, attempts=1),
+            requires_usage=requires_usage,
+        )
+
+    @classmethod
+    def for_consumer(
+        cls,
+        consumer_kind: str | BudgetConsumerKind,
+        consumer_id: str,
+        *,
+        reserved_dimensions: BudgetVector,
+        reservation_id: ReservationId | None = None,
+        reserved_units: int = 0,
+        operation_id: OperationId | None = None,
+        attempt_number: int | None = None,
+        requires_usage: bool = False,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+    ) -> BudgetReservation:
+        kind = (
+            consumer_kind.value
+            if isinstance(consumer_kind, BudgetConsumerKind)
+            else consumer_kind
+        )
+        bounded_consumer_id = _bounded_text(
+            "budget consumer ID",
+            consumer_id,
+            _MAX_CONSUMER_ID_CHARACTERS,
+        )
+        return cls(
+            reservation_id=reservation_id
+            or ReservationId(f"reservation-{bounded_consumer_id}"),
+            consumer_kind=kind,
+            consumer_id=bounded_consumer_id,
+            reserved_units=reserved_units,
+            operation_id=operation_id,
+            attempt_number=attempt_number,
+            reserved_dimensions=reserved_dimensions,
+            requires_usage=requires_usage,
+            meter_identity=meter_identity,
+            pricing_identity=pricing_identity,
+        )
+
+    @classmethod
+    def for_model_request(
+        cls,
+        consumer_id: str,
+        *,
+        reservation_id: ReservationId | None = None,
+        operation_id: OperationId | None = None,
+        attempt_number: int | None = None,
+        reserved_dimensions: BudgetVector | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+    ) -> BudgetReservation:
+        return cls.for_consumer(
+            BudgetConsumerKind.MODEL_REQUEST,
+            consumer_id,
+            reserved_dimensions=reserved_dimensions or BudgetVector(model_requests=1),
+            reservation_id=reservation_id,
+            operation_id=operation_id,
+            attempt_number=attempt_number,
+            requires_usage=True,
+            meter_identity=meter_identity,
+            pricing_identity=pricing_identity,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -845,6 +1626,14 @@ class BudgetReservation:
             "operation_id": self.operation_id.value if self.operation_id else None,
             "attempt_number": self.attempt_number,
             "reason_code": self.reason_code,
+            "reserved_dimensions": self.reserved_dimensions.to_dict(),
+            "observed_usage": self.observed_usage.to_dict() if self.observed_usage else None,
+            "meter_identity": self.meter_identity,
+            "pricing_identity": self.pricing_identity,
+            "unmeasured_dimensions": [item.value for item in self.unmeasured_dimensions],
+            "requires_usage": self.requires_usage,
+            "budget_unmeasured": self.budget_unmeasured,
+            "budget_exceeded": self.budget_exceeded,
         }
 
     @classmethod
@@ -866,11 +1655,32 @@ class BudgetReservation:
                     "reason_code",
                 }
             ),
+            optional=frozenset(
+                {
+                    "reserved_dimensions",
+                    "observed_usage",
+                    "meter_identity",
+                    "pricing_identity",
+                    "unmeasured_dimensions",
+                    "requires_usage",
+                    "budget_unmeasured",
+                    "budget_exceeded",
+                }
+            ),
             label="budget reservation",
         )
         if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
             raise TaskStoreValidationError("unsupported task snapshot schema version")
         operation_id = normalized["operation_id"]
+        raw_dimensions = normalized.get("reserved_dimensions")
+        raw_usage = normalized.get("observed_usage")
+        raw_unmeasured = normalized.get("unmeasured_dimensions", [])
+        if raw_dimensions is not None and not isinstance(raw_dimensions, Mapping):
+            raise TaskStoreValidationError("reserved dimensions must be an object")
+        if raw_usage is not None and not isinstance(raw_usage, Mapping):
+            raise TaskStoreValidationError("observed usage must be an object")
+        if not isinstance(raw_unmeasured, list):
+            raise TaskStoreValidationError("unmeasured dimensions must be an array")
         return cls(
             reservation_id=_coerce_reservation_id(normalized["reservation_id"]),
             consumer_kind=cast(str, normalized["consumer_kind"]),
@@ -881,12 +1691,30 @@ class BudgetReservation:
             operation_id=(_coerce_operation_id(operation_id) if operation_id is not None else None),
             attempt_number=cast(int | None, normalized["attempt_number"]),
             reason_code=cast(str | None, normalized["reason_code"]),
+            reserved_dimensions=(
+                BudgetVector.from_dict(raw_dimensions)
+                if raw_dimensions is not None
+                else BudgetVector()
+            ),
+            observed_usage=(
+                UsageMeasurement.from_dict(raw_usage)
+                if raw_usage is not None
+                else None
+            ),
+            meter_identity=cast(str | None, normalized.get("meter_identity")),
+            pricing_identity=cast(str | None, normalized.get("pricing_identity")),
+            unmeasured_dimensions=tuple(
+                cast(BudgetDimension, item) for item in raw_unmeasured
+            ),
+            requires_usage=cast(bool, normalized.get("requires_usage", False)),
+            budget_unmeasured=cast(bool, normalized.get("budget_unmeasured", False)),
+            budget_exceeded=cast(bool, normalized.get("budget_exceeded", False)),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetSnapshot:
-    """Minimal bounded reservation counters; full aggregate policy is deferred to T6."""
+    """Aggregate hard-count and observed-usage ledger for one plan revision."""
 
     capacity_units: int | None = None
     committed_units: int = 0
@@ -894,6 +1722,13 @@ class BudgetSnapshot:
     unresolved_units: int = 0
     reservations: tuple[BudgetReservation, ...] = ()
     revision: int = 0
+    limits: BudgetLimits = BudgetLimits()
+    committed_dimensions: BudgetVector = BudgetVector()
+    reserved_dimensions: BudgetVector = BudgetVector()
+    unresolved_dimensions: BudgetVector = BudgetVector()
+    unmeasured_dimensions: tuple[BudgetDimension, ...] = ()
+    started_at: datetime | None = None
+    admitted_dimensions: BudgetVector = BudgetVector()
 
     def __post_init__(self) -> None:
         if self.capacity_units is not None:
@@ -922,6 +1757,43 @@ class BudgetSnapshot:
             "revision",
             _require_int("budget revision", self.revision, minimum=0),
         )
+        if type(self.limits) is not BudgetLimits:
+            if isinstance(self.limits, Mapping):
+                object.__setattr__(self, "limits", BudgetLimits.from_dict(self.limits))
+            else:
+                raise TaskStoreValidationError("budget limits must be a BudgetLimits")
+        if self.started_at is not None:
+            object.__setattr__(
+                self,
+                "started_at",
+                _coerce_datetime("budget start timestamp", self.started_at),
+            )
+        if type(self.admitted_dimensions) is not BudgetVector:
+            if isinstance(self.admitted_dimensions, Mapping):
+                object.__setattr__(
+                    self,
+                    "admitted_dimensions",
+                    BudgetVector.from_dict(self.admitted_dimensions),
+                )
+            else:
+                raise TaskStoreValidationError("admitted budget dimensions must be a BudgetVector")
+        if any(
+            value != 0
+            for value in (
+                self.admitted_dimensions.active_operations,
+                self.admitted_dimensions.attempts,
+                self.admitted_dimensions.model_requests,
+                self.admitted_dimensions.replans,
+                self.admitted_dimensions.reflections,
+                self.admitted_dimensions.input_tokens,
+                self.admitted_dimensions.output_tokens,
+                self.admitted_dimensions.total_tokens,
+                self.admitted_dimensions.cost,
+            )
+        ):
+            raise TaskStoreValidationError(
+                "admitted budget dimensions may only contain plan counters"
+            )
         if not isinstance(self.reservations, tuple):
             raise TaskStoreValidationError("budget reservations must be a tuple")
         normalized = tuple(
@@ -943,6 +1815,51 @@ class BudgetSnapshot:
             and committed + reserved + unresolved > self.capacity_units
         ):
             raise TaskStoreValidationError("budget counters exceed capacity")
+        (
+            reservation_committed_dimensions,
+            reserved_dimensions,
+            unresolved_dimensions,
+            unmeasured_dimensions,
+        ) = self._calculate_dimension_totals(normalized)
+        committed_dimensions = self.admitted_dimensions.add(reservation_committed_dimensions)
+        for label, supplied, calculated in (
+            ("committed", self.committed_dimensions, committed_dimensions),
+            ("reserved", self.reserved_dimensions, reserved_dimensions),
+            ("unresolved", self.unresolved_dimensions, unresolved_dimensions),
+        ):
+            if type(supplied) is not BudgetVector:
+                if isinstance(supplied, Mapping):
+                    supplied = BudgetVector.from_dict(supplied)
+                    object.__setattr__(self, f"{label}_dimensions", supplied)
+                else:
+                    raise TaskStoreValidationError(
+                        f"{label} budget dimensions must be a BudgetVector"
+                    )
+            if supplied != BudgetVector() and supplied != calculated:
+                raise TaskStoreValidationError(
+                    f"{label} budget dimensions do not match reservations"
+                )
+        object.__setattr__(self, "committed_dimensions", committed_dimensions)
+        object.__setattr__(self, "reserved_dimensions", reserved_dimensions)
+        object.__setattr__(self, "unresolved_dimensions", unresolved_dimensions)
+        if not isinstance(self.unmeasured_dimensions, tuple):
+            raise TaskStoreValidationError("budget unmeasured dimensions must be a tuple")
+        supplied_unmeasured = tuple(
+            _coerce_enum(item, BudgetDimension, "budget dimension")
+            for item in self.unmeasured_dimensions
+        )
+        if (
+            len(supplied_unmeasured) != len(set(supplied_unmeasured))
+            or (supplied_unmeasured and set(supplied_unmeasured) != unmeasured_dimensions)
+        ):
+            raise TaskStoreValidationError(
+                "budget unmeasured dimensions do not match reservations"
+            )
+        object.__setattr__(
+            self,
+            "unmeasured_dimensions",
+            tuple(sorted(unmeasured_dimensions, key=lambda dimension: dimension.value)),
+        )
 
     @staticmethod
     def _calculate_totals(
@@ -964,6 +1881,50 @@ class BudgetSnapshot:
                 unresolved += reservation.reserved_units
         return committed, reserved, unresolved
 
+    @staticmethod
+    def _calculate_dimension_totals(
+        reservations: tuple[BudgetReservation, ...],
+    ) -> tuple[BudgetVector, BudgetVector, BudgetVector, set[BudgetDimension]]:
+        committed = BudgetVector()
+        reserved = BudgetVector()
+        unresolved = BudgetVector()
+        unmeasured: set[BudgetDimension] = set()
+        for reservation in reservations:
+            if reservation.state is BudgetReservationState.RESERVED:
+                reserved = reserved.add(reservation.reserved_dimensions)
+            elif reservation.state is BudgetReservationState.COMMITTED:
+                committed = committed.add(
+                    reservation.reserved_dimensions.with_measurement(
+                        reservation.observed_usage,
+                        fallback_to_reserved=not reservation.requires_usage,
+                    ).without_active_operations()
+                )
+            elif reservation.state is BudgetReservationState.UNRESOLVED:
+                unresolved_usage = reservation.reserved_dimensions
+                observed = reservation.observed_usage
+                if observed is not None:
+                    unresolved_usage = replace(
+                        unresolved_usage,
+                        input_tokens=max(
+                            unresolved_usage.input_tokens,
+                            observed.input_tokens or 0,
+                        ),
+                        output_tokens=max(
+                            unresolved_usage.output_tokens,
+                            observed.output_tokens or 0,
+                        ),
+                        total_tokens=max(
+                            unresolved_usage.total_tokens,
+                            observed.total_tokens or 0,
+                        ),
+                        cost=max(unresolved_usage.cost, observed.cost or Decimal("0")),
+                    )
+                unresolved = unresolved.add(unresolved_usage)
+                unmeasured.update(reservation.unmeasured_dimensions)
+                if reservation.budget_unmeasured and reservation.requires_usage:
+                    unmeasured.update(BudgetDimension.measured())
+        return committed, reserved, unresolved, unmeasured
+
     @property
     def available_units(self) -> int | None:
         if self.capacity_units is None:
@@ -972,25 +1933,313 @@ class BudgetSnapshot:
             self.capacity_units - self.committed_units - self.reserved_units - self.unresolved_units
         )
 
-    def reserve(self, reservation: BudgetReservation) -> BudgetSnapshot:
+    @property
+    def active_operations(self) -> int:
+        return (
+            self.reserved_dimensions.active_operations
+            + self.unresolved_dimensions.active_operations
+        )
+
+    @property
+    def budget_unmeasured(self) -> bool:
+        return bool(self.unmeasured_dimensions)
+
+    @property
+    def budget_exceeded(self) -> bool:
+        return bool(self.over_budget_dimensions) or any(
+            item.budget_exceeded for item in self.reservations
+        )
+
+    @property
+    def over_budget_dimensions(self) -> tuple[BudgetDimension, ...]:
+        over: list[BudgetDimension] = []
+        for dimension in BudgetDimension:
+            limit = self.limits.limit_for(dimension)
+            if (
+                limit is None
+                or dimension in self.unmeasured_dimensions
+                or (
+                    dimension in BudgetDimension.measured()
+                    and self.limits.mode is BudgetMode.OBSERVATIONAL
+                )
+            ):
+                continue
+            if dimension is BudgetDimension.ACTIVE_OPERATIONS:
+                used: int | Decimal = (
+                    self.reserved_dimensions.active_operations
+                    + self.unresolved_dimensions.active_operations
+                )
+            else:
+                used = self.committed_dimensions.get(dimension)
+                used += self.reserved_dimensions.get(dimension)
+                used += self.unresolved_dimensions.get(dimension)
+            if used > limit:
+                over.append(dimension)
+        return tuple(over)
+
+    @property
+    def observed_usage(self) -> UsageMeasurement | None:
+        measurements = [
+            item.observed_usage
+            for item in self.reservations
+            if item.observed_usage is not None
+        ]
+        if not measurements:
+            return None
+
+        def aggregate_identity(values: Iterable[str | None]) -> str | None:
+            identities = tuple(values)
+            if not identities:
+                return None
+            if all(value is not None for value in identities):
+                if len(set(cast(tuple[str, ...], identities))) == 1:
+                    return cast(str, identities[0])
+                return "mixed"
+            if all(value == "unavailable" for value in identities):
+                return "unavailable"
+            return None
+
+        return UsageMeasurement(
+            input_tokens=_sum_optional_int(item.input_tokens for item in measurements),
+            output_tokens=_sum_optional_int(item.output_tokens for item in measurements),
+            total_tokens=_sum_optional_int(item.total_tokens for item in measurements),
+            cost=(
+                sum((cast(Decimal, item.cost) for item in measurements), Decimal("0"))
+                if all(item.cost is not None for item in measurements)
+                else None
+            ),
+            meter_identity=aggregate_identity(item.meter_identity for item in measurements),
+            pricing_identity=aggregate_identity(
+                item.pricing_identity for item in measurements
+            ),
+        )
+
+    @property
+    def wall_clock_deadline(self) -> datetime | None:
+        if self.started_at is None or self.limits.max_wall_clock_seconds is None:
+            return None
+        return self.started_at + timedelta(seconds=self.limits.max_wall_clock_seconds)
+
+    def wall_clock_elapsed_seconds(self, now: datetime) -> float:
+        now = _coerce_datetime("budget clock", now)
+        if self.started_at is None:
+            return 0.0
+        return max(0.0, (now - self.started_at).total_seconds())
+
+    def available_for(
+        self,
+        dimension: BudgetDimension | str,
+    ) -> int | Decimal | None:
+        dimension = _coerce_enum(dimension, BudgetDimension, "budget dimension")
+        limit = self.limits.limit_for(dimension)
+        if limit is None or dimension in self.unmeasured_dimensions:
+            return None
+        if dimension is BudgetDimension.ACTIVE_OPERATIONS:
+            used: int | Decimal = (
+                self.reserved_dimensions.active_operations
+                + self.unresolved_dimensions.active_operations
+            )
+        else:
+            used = self.committed_dimensions.get(dimension)
+            used += self.reserved_dimensions.get(dimension)
+            used += self.unresolved_dimensions.get(dimension)
+        return max(0, limit - used)
+
+    def _check_capacity(self, candidate: BudgetSnapshot) -> None:
+        if (
+            self.capacity_units is not None
+            and candidate.committed_units
+            + candidate.reserved_units
+            + candidate.unresolved_units
+            > self.capacity_units
+        ):
+            raise TaskBudgetError("budget reservation exceeds available capacity")
+        for dimension in BudgetDimension:
+            limit = self.limits.limit_for(dimension)
+            if limit is None:
+                continue
+            if (
+                dimension in BudgetDimension.measured()
+                and self.limits.mode is BudgetMode.HARD
+                and candidate.budget_unmeasured
+            ):
+                raise TaskBudgetError("budget usage is unmeasured")
+            if (
+                dimension in BudgetDimension.measured()
+                and self.limits.mode is BudgetMode.HARD
+                and candidate.reserved_dimensions.get(dimension) == 0
+                and any(
+                    item.requires_usage
+                    and item.state is BudgetReservationState.RESERVED
+                    and item.reserved_dimensions.get(dimension) == 0
+                    for item in candidate.reservations
+                )
+            ):
+                raise TaskBudgetError(
+                    f"budget reservation lacks {dimension.value} capacity"
+                )
+            if (
+                dimension in BudgetDimension.measured()
+                and self.limits.mode is BudgetMode.OBSERVATIONAL
+            ):
+                continue
+            if dimension is BudgetDimension.ACTIVE_OPERATIONS:
+                used: int | Decimal = (
+                    candidate.reserved_dimensions.active_operations
+                    + candidate.unresolved_dimensions.active_operations
+                )
+            else:
+                used = candidate.committed_dimensions.get(dimension)
+                used += candidate.reserved_dimensions.get(dimension)
+                used += candidate.unresolved_dimensions.get(dimension)
+            if used > limit:
+                raise TaskBudgetError(
+                    f"budget reservation exceeds available {dimension.value} capacity"
+                )
+
+    def _requires_unknown_usage_rejection(self, reservation: BudgetReservation) -> bool:
+        return (
+            self.limits.mode is BudgetMode.HARD
+            and reservation.requires_usage
+            and self.limits.measured_limits_configured
+            and self.budget_unmeasured
+        )
+
+    def _usage_complete_for_limits(
+        self,
+        usage: UsageMeasurement | None,
+        *,
+        requires_usage: bool = False,
+    ) -> bool:
+        if usage is None:
+            return False
+        if requires_usage and not usage.complete_tokens:
+            return False
+        if self.limits.max_input_tokens is not None and usage.input_tokens is None:
+            return False
+        if self.limits.max_output_tokens is not None and usage.output_tokens is None:
+            return False
+        if self.limits.max_total_tokens is not None and usage.total_tokens is None:
+            return False
+        if self.limits.max_cost is not None and usage.cost is None:
+            return False
+        return usage.has_any_value
+
+    def _provenance_unmeasured_for_usage(
+        self,
+        reservation: BudgetReservation,
+        usage: UsageMeasurement | None,
+    ) -> tuple[BudgetDimension, ...]:
+        if self.limits.mode is not BudgetMode.HARD or usage is None or not usage.has_any_value:
+            return ()
+
+        missing: set[BudgetDimension] = set()
+        expected_meter = reservation.meter_identity
+        if (
+            usage.meter_identity in {None, "unavailable", "mixed"}
+            or (
+                expected_meter is not None
+                and usage.meter_identity != expected_meter
+            )
+        ):
+            missing.update(BudgetDimension.measured())
+
+        if self.limits.max_cost is not None and reservation.requires_usage:
+            expected_pricing = reservation.pricing_identity
+            if (
+                expected_meter is None
+                or usage.meter_identity in {None, "unavailable", "mixed"}
+                or (
+                    expected_meter is not None
+                    and usage.meter_identity != expected_meter
+                )
+            ):
+                missing.add(BudgetDimension.COST)
+            if (
+                expected_pricing is None
+                or
+                usage.pricing_identity in {None, "unavailable", "mixed"}
+                or (
+                    expected_pricing is not None
+                    and usage.pricing_identity != expected_pricing
+                )
+            ):
+                missing.add(BudgetDimension.COST)
+        return tuple(sorted(missing, key=lambda dimension: dimension.value))
+
+    def _unmeasured_for_usage(
+        self,
+        reservation: BudgetReservation,
+        usage: UsageMeasurement | None,
+    ) -> tuple[BudgetDimension, ...]:
+        missing: set[BudgetDimension] = set()
+        if self.limits.max_input_tokens is not None and (
+            usage is None or usage.input_tokens is None
+        ):
+            missing.add(BudgetDimension.INPUT_TOKENS)
+        if self.limits.max_output_tokens is not None and (
+            usage is None or usage.output_tokens is None
+        ):
+            missing.add(BudgetDimension.OUTPUT_TOKENS)
+        if self.limits.max_total_tokens is not None and (
+            usage is None or usage.total_tokens is None
+        ):
+            missing.add(BudgetDimension.TOTAL_TOKENS)
+        if self.limits.max_cost is not None and (usage is None or usage.cost is None):
+            missing.add(BudgetDimension.COST)
+        if reservation.requires_usage and (
+            usage is None or not usage.complete_tokens
+        ) and not missing:
+            missing.update(BudgetDimension.measured())
+        return tuple(sorted(missing, key=lambda dimension: dimension.value))
+
+    def reserve(
+        self,
+        reservation: BudgetReservation,
+        *,
+        now: datetime | None = None,
+    ) -> BudgetSnapshot:
         if not isinstance(reservation, BudgetReservation):
             raise TaskBudgetError("budget reservation must be a BudgetReservation")
         if any(item.reservation_id == reservation.reservation_id for item in self.reservations):
             raise TaskBudgetError("budget reservation ID already exists")
+        if any(
+            item.consumer_kind == reservation.consumer_kind
+            and item.consumer_id == reservation.consumer_id
+            for item in self.reservations
+        ):
+            raise TaskBudgetError("budget consumer identity already exists")
+        if (
+            self.capacity_units is not None
+            and self.committed_units
+            + self.reserved_units
+            + self.unresolved_units
+            + reservation.reserved_units
+            > self.capacity_units
+        ):
+            raise TaskBudgetError("budget reservation exceeds available capacity")
+        if now is not None and self.wall_clock_deadline is not None:
+            now = _coerce_datetime("budget clock", now)
+            if now >= self.wall_clock_deadline:
+                raise TaskBudgetError("wall-clock budget is exhausted")
+        if self._requires_unknown_usage_rejection(reservation):
+            raise TaskBudgetError("budget usage is unmeasured")
         candidate_reservations = self.reservations + (reservation,)
-        if self.capacity_units is not None:
-            _, reserved, _ = self._calculate_totals(candidate_reservations)
-            if self.committed_units + reserved + self.unresolved_units > self.capacity_units:
-                raise TaskBudgetError("budget reservation exceeds available capacity")
         committed, reserved, unresolved = self._calculate_totals(candidate_reservations)
-        return replace(
+        candidate = replace(
             self,
             committed_units=committed,
             reserved_units=reserved,
             unresolved_units=unresolved,
             reservations=candidate_reservations,
             revision=self.revision + 1,
+            committed_dimensions=BudgetVector(),
+            reserved_dimensions=BudgetVector(),
+            unresolved_dimensions=BudgetVector(),
+            unmeasured_dimensions=(),
         )
+        self._check_capacity(candidate)
+        return candidate
 
     def settle(
         self,
@@ -999,6 +2248,14 @@ class BudgetSnapshot:
         *,
         observed_units: int | None = None,
         reason_code: str | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        budget_exceeded: bool = False,
+        proven_no_effect: bool = False,
+        now: datetime | None = None,
     ) -> BudgetSnapshot:
         reservation_id = _coerce_reservation_id(reservation_id)
         state = _coerce_enum(state, BudgetReservationState, "budget reservation state")
@@ -1023,17 +2280,112 @@ class BudgetSnapshot:
             and current.state is not BudgetReservationState.RESERVED
         ):
             raise TaskBudgetError("only a reserved pre-start budget may be released")
+        if state is BudgetReservationState.RELEASED and not proven_no_effect:
+            raise TaskBudgetError("released budget requires proven pre-start no-effect evidence")
+        if observed_usage is not None and type(observed_usage) is not UsageMeasurement:
+            if isinstance(observed_usage, Mapping):
+                observed_usage = UsageMeasurement.from_dict(observed_usage)
+            else:
+                raise TaskBudgetError("observed usage must be a UsageMeasurement")
+        resolved_unmeasured = tuple(
+            _coerce_enum(item, BudgetDimension, "budget dimension")
+            for item in unmeasured_dimensions
+        )
+        if len(resolved_unmeasured) != len(set(resolved_unmeasured)):
+            raise TaskBudgetError("unmeasured dimensions must be unique")
+        requires_measurement = current.requires_usage or self.limits.measured_limits_configured
+        usage_unmeasured = (
+            requires_measurement
+            and not self._usage_complete_for_limits(
+                observed_usage,
+                requires_usage=current.requires_usage,
+            )
+        )
+        provenance_unmeasured = self._provenance_unmeasured_for_usage(
+            current,
+            observed_usage,
+        )
+        if state is BudgetReservationState.COMMITTED and (
+            usage_unmeasured or provenance_unmeasured
+        ):
+            state = BudgetReservationState.UNRESOLVED
+            budget_unmeasured = True
+            resolved_unmeasured = tuple(
+                sorted(
+                    set(self._unmeasured_for_usage(current, observed_usage))
+                    | set(provenance_unmeasured),
+                    key=lambda dimension: dimension.value,
+                )
+            )
+        elif state is BudgetReservationState.UNRESOLVED and (
+            usage_unmeasured or provenance_unmeasured
+        ):
+            budget_unmeasured = True
+            resolved_unmeasured = tuple(
+                sorted(
+                    set(resolved_unmeasured)
+                    | set(self._unmeasured_for_usage(current, observed_usage))
+                    | set(provenance_unmeasured),
+                    key=lambda dimension: dimension.value,
+                )
+            )
+        if state is BudgetReservationState.UNRESOLVED:
+            if budget_unmeasured and not resolved_unmeasured:
+                resolved_unmeasured = self._unmeasured_for_usage(current, observed_usage)
+            if budget_unmeasured and meter_identity is None:
+                meter_identity = "unavailable"
+            if budget_unmeasured and pricing_identity is None:
+                pricing_identity = "unavailable"
+            if (
+                provenance_unmeasured
+                and BudgetDimension.COST in provenance_unmeasured
+                and current.meter_identity is None
+            ):
+                meter_identity = "unavailable"
+            if (
+                provenance_unmeasured
+                and BudgetDimension.COST in provenance_unmeasured
+                and current.pricing_identity is None
+            ):
+                pricing_identity = "unavailable"
+        if current.meter_identity is not None:
+            meter_identity = current.meter_identity
+        elif meter_identity is None and observed_usage is not None:
+            meter_identity = observed_usage.meter_identity
+        if current.pricing_identity is not None:
+            pricing_identity = current.pricing_identity
+        elif pricing_identity is None and observed_usage is not None:
+            pricing_identity = observed_usage.pricing_identity
+        if now is not None and self.wall_clock_deadline is not None:
+            now = _coerce_datetime("budget clock", now)
+            if now >= self.wall_clock_deadline:
+                budget_exceeded = True
+                if reason_code is None:
+                    reason_code = "budget_exceeded_wall_clock"
         if state is BudgetReservationState.UNRESOLVED:
             observed_units = None
         elif state is BudgetReservationState.RELEASED:
             observed_units = 0
         elif observed_units is None:
             observed_units = current.reserved_units
+        if state is BudgetReservationState.RELEASED:
+            observed_usage = None
+            resolved_unmeasured = ()
+            budget_unmeasured = False
+            budget_exceeded = False
+        if budget_unmeasured and reason_code is None:
+            reason_code = "budget_unmeasured"
         replacement = replace(
             current,
             state=state,
             observed_units=observed_units,
             reason_code=reason_code,
+            observed_usage=observed_usage,
+            meter_identity=meter_identity,
+            pricing_identity=pricing_identity,
+            unmeasured_dimensions=resolved_unmeasured,
+            budget_unmeasured=budget_unmeasured,
+            budget_exceeded=budget_exceeded,
         )
         reservations = self.reservations[:index] + (replacement,) + self.reservations[index + 1 :]
         committed, reserved, unresolved = self._calculate_totals(reservations)
@@ -1044,6 +2396,10 @@ class BudgetSnapshot:
             unresolved_units=unresolved,
             reservations=reservations,
             revision=self.revision + 1,
+            committed_dimensions=BudgetVector(),
+            reserved_dimensions=BudgetVector(),
+            unresolved_dimensions=BudgetVector(),
+            unmeasured_dimensions=(),
         )
 
     def reservation(self, reservation_id: ReservationId | str) -> BudgetReservation:
@@ -1062,6 +2418,13 @@ class BudgetSnapshot:
             "unresolved_units": self.unresolved_units,
             "reservations": [item.to_dict() for item in self.reservations],
             "revision": self.revision,
+            "limits": self.limits.to_dict(),
+            "committed_dimensions": self.committed_dimensions.to_dict(),
+            "reserved_dimensions": self.reserved_dimensions.to_dict(),
+            "unresolved_dimensions": self.unresolved_dimensions.to_dict(),
+            "unmeasured_dimensions": [item.value for item in self.unmeasured_dimensions],
+            "started_at": _datetime_to_text(self.started_at) if self.started_at else None,
+            "admitted_dimensions": self.admitted_dimensions.to_dict(),
         }
 
     @classmethod
@@ -1080,6 +2443,17 @@ class BudgetSnapshot:
                     "revision",
                 }
             ),
+            optional=frozenset(
+                {
+                    "limits",
+                    "committed_dimensions",
+                    "reserved_dimensions",
+                    "unresolved_dimensions",
+                    "unmeasured_dimensions",
+                    "started_at",
+                    "admitted_dimensions",
+                }
+            ),
             label="budget snapshot",
         )
         if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
@@ -1087,6 +2461,26 @@ class BudgetSnapshot:
         raw_reservations = normalized["reservations"]
         if not isinstance(raw_reservations, list):
             raise TaskStoreValidationError("budget reservations must be an array")
+        raw_limits = normalized.get("limits")
+        raw_committed = normalized.get("committed_dimensions")
+        raw_reserved = normalized.get("reserved_dimensions")
+        raw_unresolved = normalized.get("unresolved_dimensions")
+        raw_unmeasured = normalized.get("unmeasured_dimensions")
+        if raw_limits is not None and not isinstance(raw_limits, Mapping):
+            raise TaskStoreValidationError("budget limits must be an object")
+        for label, value in (
+            ("committed dimensions", raw_committed),
+            ("reserved dimensions", raw_reserved),
+            ("unresolved dimensions", raw_unresolved),
+        ):
+            if value is not None and not isinstance(value, Mapping):
+                raise TaskStoreValidationError(f"{label} must be an object")
+        if raw_unmeasured is not None and not isinstance(raw_unmeasured, list):
+            raise TaskStoreValidationError("budget unmeasured dimensions must be an array")
+        raw_started = normalized.get("started_at")
+        raw_admitted = normalized.get("admitted_dimensions")
+        if raw_admitted is not None and not isinstance(raw_admitted, Mapping):
+            raise TaskStoreValidationError("admitted budget dimensions must be an object")
         return cls(
             capacity_units=cast(int | None, normalized["capacity_units"]),
             committed_units=cast(int, normalized["committed_units"]),
@@ -1097,6 +2491,41 @@ class BudgetSnapshot:
                 for item in raw_reservations
             ),
             revision=cast(int, normalized["revision"]),
+            limits=(
+                BudgetLimits.from_dict(cast(Mapping[str, object], raw_limits))
+                if raw_limits is not None
+                else BudgetLimits()
+            ),
+            committed_dimensions=(
+                BudgetVector.from_dict(cast(Mapping[str, object], raw_committed))
+                if raw_committed is not None
+                else BudgetVector()
+            ),
+            reserved_dimensions=(
+                BudgetVector.from_dict(cast(Mapping[str, object], raw_reserved))
+                if raw_reserved is not None
+                else BudgetVector()
+            ),
+            unresolved_dimensions=(
+                BudgetVector.from_dict(cast(Mapping[str, object], raw_unresolved))
+                if raw_unresolved is not None
+                else BudgetVector()
+            ),
+            unmeasured_dimensions=(
+                tuple(cast(BudgetDimension, item) for item in raw_unmeasured)
+                if raw_unmeasured is not None
+                else ()
+            ),
+            started_at=(
+                _datetime_from_text("budget start timestamp", raw_started)
+                if raw_started is not None
+                else None
+            ),
+            admitted_dimensions=(
+                BudgetVector.from_dict(cast(Mapping[str, object], raw_admitted))
+                if raw_admitted is not None
+                else BudgetVector()
+            ),
         )
 
 
@@ -1817,6 +3246,22 @@ class TaskStoreSnapshot:
                 raise TaskStoreCorruptError(
                     "succeeded task lacks clean retained operation evidence"
                 )
+            if task.status is TaskStatus.SUCCEEDED and any(
+                reservation.operation_id == operation.operation_id
+                and (
+                    reservation.state
+                    in {
+                        BudgetReservationState.RESERVED,
+                        BudgetReservationState.UNRESOLVED,
+                    }
+                    or reservation.budget_unmeasured
+                    or bool(reservation.unmeasured_dimensions)
+                )
+                for reservation in self.budget.reservations
+            ):
+                raise TaskStoreCorruptError(
+                    "succeeded task has unresolved linked budget consumers"
+                )
             if task.status is TaskStatus.CANCELLED and (
                 operation.outcome is None or not _has_proven_no_effect(operation.outcome)
             ):
@@ -2328,6 +3773,35 @@ class TaskStore(Protocol):
         outcome: OperationOutcome,
     ) -> TaskStoreSnapshot: ...
 
+    def reserve_budget(
+        self,
+        plan_revision_id: PlanRevisionId,
+        reservation: BudgetReservation,
+        *,
+        expected_budget_revision: int | None = None,
+        owner_id: str | None = None,
+        fencing_generation: int | None = None,
+    ) -> TaskStoreSnapshot: ...
+
+    def settle_budget(
+        self,
+        plan_revision_id: PlanRevisionId,
+        reservation_id: ReservationId,
+        state: BudgetReservationState,
+        *,
+        expected_budget_revision: int | None = None,
+        observed_units: int | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        reason_code: str | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        proven_no_effect: bool = False,
+        owner_id: str | None = None,
+        fencing_generation: int | None = None,
+    ) -> TaskStoreSnapshot: ...
+
     def load_operation(
         self,
         plan_revision_id: PlanRevisionId,
@@ -2343,6 +3817,172 @@ class TaskStore(Protocol):
 
 R = TypeVar("R")
 _Mutation = Callable[[TaskStoreSnapshot], tuple[TaskStoreSnapshot, R]]
+
+
+def _require_expected_budget_revision(
+    budget: BudgetSnapshot,
+    expected_budget_revision: int | None,
+) -> None:
+    if expected_budget_revision is None:
+        return
+    expected = _require_int(
+        "expected budget revision",
+        expected_budget_revision,
+        minimum=0,
+    )
+    if budget.revision != expected:
+        raise TaskStoreConflictError(
+            f"budget revision conflict: expected {expected}, found {budget.revision}"
+        )
+
+
+def _validate_budget_operation_link(
+    current: TaskStoreSnapshot,
+    reservation: BudgetReservation,
+) -> None:
+    if reservation.operation_id is None:
+        return
+    operation = current.operation(reservation.operation_id)
+    if reservation.attempt_number is None:
+        raise TaskStoreValidationError(
+            "operation-linked budget reservation requires an attempt identity"
+        )
+    if reservation.attempt_number != operation.attempt_number:
+        raise TaskStoreIdentityError("budget reservation attempt does not match operation")
+    if reservation.consumer_kind == BudgetConsumerKind.OPERATION_ATTEMPT.value and (
+        reservation.consumer_id != operation.operation_id.value
+    ):
+        raise TaskStoreIdentityError("operation budget consumer identity does not match operation")
+
+
+def _validate_budget_owner(
+    current: TaskStoreSnapshot,
+    reservation: BudgetReservation,
+    *,
+    owner_id: str | None,
+    fencing_generation: int | None,
+    clock: Clock,
+) -> None:
+    if reservation.operation_id is not None and (
+        owner_id is None or fencing_generation is None
+    ):
+        raise TaskStoreValidationError(
+            "operation-linked budget mutation requires owner and fencing identity"
+        )
+    if owner_id is None and fencing_generation is None:
+        return
+    if owner_id is None or fencing_generation is None:
+        raise TaskStoreValidationError(
+            "budget owner and fencing identity must be supplied together"
+        )
+    if reservation.operation_id is None:
+        raise TaskStoreValidationError("budget owner identity requires an operation reservation")
+    operation = current.operation(reservation.operation_id)
+    task = current.task(operation.task_id)
+    _require_owner_and_fence(
+        task,
+        operation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+    )
+    _require_active_lease(task, operation, now=_clock_now(clock))
+
+
+def _reserve_budget(
+    current: TaskStoreSnapshot,
+    reservation: BudgetReservation,
+    *,
+    expected_budget_revision: int | None,
+    now: datetime,
+    owner_id: str | None,
+    fencing_generation: int | None,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    if not isinstance(reservation, BudgetReservation):
+        raise TaskStoreValidationError("budget reservation must be a BudgetReservation")
+    _require_expected_budget_revision(current.budget, expected_budget_revision)
+    _validate_budget_operation_link(current, reservation)
+    if reservation.operation_id is not None:
+        operation = current.operation(reservation.operation_id)
+        if operation.status not in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}:
+            raise TaskStoreConflictError(
+                "operation-linked budget admission requires a nonterminal operation"
+            )
+    _validate_budget_owner(
+        current,
+        reservation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+        clock=clock,
+    )
+    if len(current.budget.reservations) >= limits.max_reservations:
+        raise TaskBudgetError("budget reservation history exceeds its bound")
+    budget = current.budget.reserve(reservation, now=now)
+    candidate = _candidate_snapshot(
+        current,
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, candidate
+
+
+def _settle_budget(
+    current: TaskStoreSnapshot,
+    reservation_id: ReservationId,
+    state: BudgetReservationState,
+    *,
+    expected_budget_revision: int | None,
+    observed_units: int | None,
+    observed_usage: UsageMeasurement | None,
+    reason_code: str | None,
+    meter_identity: str | None,
+    pricing_identity: str | None,
+    unmeasured_dimensions: tuple[BudgetDimension, ...],
+    budget_unmeasured: bool,
+    proven_no_effect: bool,
+    owner_id: str | None,
+    fencing_generation: int | None,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
+    reservation_id = _coerce_reservation_id(reservation_id)
+    reservation = current.budget.reservation(reservation_id)
+    now = _clock_now(clock)
+    _require_expected_budget_revision(current.budget, expected_budget_revision)
+    _validate_budget_operation_link(current, reservation)
+    _validate_budget_owner(
+        current,
+        reservation,
+        owner_id=owner_id,
+        fencing_generation=fencing_generation,
+        clock=clock,
+    )
+    if reservation.operation_id is not None:
+        operation = current.operation(reservation.operation_id)
+        if operation.status is not OperationStatus.RUNNING:
+            raise TaskStoreConflictError(
+                "operation-linked budget settlement requires a running operation"
+            )
+    budget = current.budget.settle(
+        reservation_id,
+        state,
+        observed_units=observed_units,
+        observed_usage=observed_usage,
+        reason_code=reason_code,
+        meter_identity=meter_identity,
+        pricing_identity=pricing_identity,
+        unmeasured_dimensions=unmeasured_dimensions,
+        budget_unmeasured=budget_unmeasured,
+        proven_no_effect=proven_no_effect,
+        now=now,
+    )
+    candidate = _candidate_snapshot(
+        current,
+        budget=budget,
+        limits=limits,
+    )
+    return candidate, candidate
 
 
 def _clock_now(clock: Clock) -> datetime:
@@ -2558,14 +4198,52 @@ def _require_active_lease(
 
 def _terminal_settlement(
     outcome: OperationOutcome,
-) -> tuple[BudgetReservationState, int | None, str | None]:
+) -> tuple[BudgetReservationState, int | None, str | None, UsageMeasurement | None]:
     if outcome.has_possible_effect:
-        return BudgetReservationState.UNRESOLVED, None, outcome.reason_code or "unknown_effect"
+        return (
+            BudgetReservationState.UNRESOLVED,
+            None,
+            outcome.reason_code or "unknown_effect",
+            outcome.observed_usage,
+        )
+    if outcome.budget_unmeasured:
+        return (
+            BudgetReservationState.UNRESOLVED,
+            None,
+            outcome.reason_code or "budget_unmeasured",
+            outcome.observed_usage,
+        )
     return (
         BudgetReservationState.COMMITTED,
         outcome.observed_units if outcome.observed_units is not None else 0,
         outcome.reason_code,
+        outcome.observed_usage,
     )
+
+
+def _unresolve_linked_reserved_consumers(
+    budget: BudgetSnapshot,
+    operation_id: OperationId,
+    *,
+    parent_reservation_id: ReservationId,
+    reason_code: str,
+    now: datetime,
+) -> BudgetSnapshot:
+    for reservation in budget.reservations:
+        if (
+            reservation.reservation_id == parent_reservation_id
+            or reservation.operation_id != operation_id
+            or reservation.state is not BudgetReservationState.RESERVED
+        ):
+            continue
+        budget = budget.settle(
+            reservation.reservation_id,
+            BudgetReservationState.UNRESOLVED,
+            reason_code=reason_code,
+            budget_unmeasured=reservation.requires_usage,
+            now=now,
+        )
+    return budget
 
 
 def _validate_terminal_request(
@@ -2598,7 +4276,9 @@ def _validate_terminal_request(
     if task_status is TaskStatus.SUCCEEDED:
         if outcome.operation_status is not OperationStatus.SUCCEEDED:
             raise TaskStoreValidationError("succeeded task requires a succeeded operation")
-        if not outcome.is_clean_success:
+        if not outcome.is_clean_success and not (
+            outcome.budget_unmeasured or outcome.budget_exceeded
+        ):
             raise TaskStoreValidationError("succeeded task lacks clean operation evidence")
     if task_status is TaskStatus.FAILED and outcome.operation_status not in {
         OperationStatus.FAILED,
@@ -2687,6 +4367,14 @@ def _finish_accepted_operation(
         BudgetReservationState.RELEASED,
         observed_units=0,
         reason_code=outcome.reason_code,
+        proven_no_effect=True,
+    )
+    budget = _unresolve_linked_reserved_consumers(
+        budget,
+        operation.operation_id,
+        parent_reservation_id=operation.reservation_id,
+        reason_code="parent_terminal_child_unresolved",
+        now=now,
     )
     candidate = _candidate_snapshot(
         current,
@@ -2713,35 +4401,102 @@ def _finish_running_operation(
     if operation.reservation_id is None:
         raise TaskStoreCorruptError("running operation is missing its reservation")
     _validate_terminal_request(outcome, task_status=task_status, reason=reason)
+    settlement, observed_units, settlement_reason, observed_usage = _terminal_settlement(outcome)
+    budget = current.budget.settle(
+        operation.reservation_id,
+        settlement,
+        observed_units=observed_units,
+        reason_code=settlement_reason,
+        observed_usage=observed_usage,
+        meter_identity=(
+            observed_usage.meter_identity if observed_usage is not None else None
+        ),
+        pricing_identity=(
+            observed_usage.pricing_identity if observed_usage is not None else None
+        ),
+        budget_unmeasured=outcome.budget_unmeasured,
+        now=now,
+    )
+    budget = _unresolve_linked_reserved_consumers(
+        budget,
+        operation.operation_id,
+        parent_reservation_id=operation.reservation_id,
+        reason_code="parent_terminal_child_unresolved",
+        now=now,
+    )
+    effective_outcome = outcome
+    effective_task_status = task_status
+    effective_reason = reason
+    settled_reservation = budget.reservation(operation.reservation_id)
+    if settled_reservation.budget_unmeasured:
+        effective_outcome = replace(
+            effective_outcome,
+            reason_code=settled_reservation.reason_code or "budget_unmeasured",
+            budget_unmeasured=True,
+        )
+        if effective_task_status is TaskStatus.SUCCEEDED:
+            effective_task_status = TaskStatus.BLOCKED
+            effective_reason = TaskTransitionReason.RECOVERY_REQUIRED
+    if budget.budget_exceeded:
+        effective_outcome = replace(
+            effective_outcome,
+            reason_code=effective_outcome.reason_code or "budget_exceeded",
+            budget_exceeded=True,
+        )
+        if effective_task_status is TaskStatus.SUCCEEDED:
+            effective_task_status = TaskStatus.BLOCKED
+            effective_reason = TaskTransitionReason.RECOVERY_REQUIRED
+    linked_reservations = tuple(
+        item
+        for item in budget.reservations
+        if item.operation_id == operation.operation_id
+        and item.reservation_id != operation.reservation_id
+    )
+    if any(
+        item.state in {
+            BudgetReservationState.RESERVED,
+            BudgetReservationState.UNRESOLVED,
+        }
+        or item.budget_unmeasured
+        or bool(item.unmeasured_dimensions)
+        for item in linked_reservations
+    ):
+        effective_outcome = replace(
+            effective_outcome,
+            reason_code=effective_outcome.reason_code or "linked_budget_unresolved",
+            budget_unmeasured=True,
+        )
+        if effective_task_status is TaskStatus.SUCCEEDED:
+            effective_task_status = TaskStatus.BLOCKED
+            effective_reason = TaskTransitionReason.RECOVERY_REQUIRED
+    if effective_task_status is not task_status or effective_reason is not reason:
+        _validate_terminal_request(
+            effective_outcome,
+            task_status=effective_task_status,
+            reason=effective_reason,
+        )
     new_task = task.task.transition(
-        task_status,
+        effective_task_status,
         expected_revision=task.revision,
-        reason=reason,
+        reason=effective_reason,
     )
     task_replacement = replace(
         task,
         task=new_task,
         owner_id=None,
         lease_expires_at=None,
-        last_reason_code=outcome.reason_code or reason.value,
-        last_error_category=outcome.error_category,
-        last_diagnostic=outcome.diagnostic,
+        last_reason_code=effective_outcome.reason_code or effective_reason.value,
+        last_error_category=effective_outcome.error_category,
+        last_diagnostic=effective_outcome.diagnostic,
     )
     operation_replacement = replace(
         operation,
-        status=outcome.operation_status,
+        status=effective_outcome.operation_status,
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
-        outcome=outcome,
+        outcome=effective_outcome,
     )
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
-    settlement, observed_units, settlement_reason = _terminal_settlement(outcome)
-    budget = current.budget.settle(
-        operation.reservation_id,
-        settlement,
-        observed_units=observed_units,
-        reason_code=settlement_reason,
-    )
     candidate = _candidate_snapshot(
         current,
         tasks=_replace_task(current, task_replacement),
@@ -2893,7 +4648,7 @@ def _claim_ready_task(
         submitted_sequence=current.next_operation_sequence,
     )
     attempt = AttemptRecord.from_operation(operation)
-    budget = current.budget.reserve(reservation)
+    budget = current.budget.reserve(reservation, now=now)
     candidate = _candidate_snapshot(
         current,
         tasks=_replace_task(current, task_replacement),
@@ -2939,6 +4694,10 @@ def _start_operation(
         raise TaskStoreConflictError("only an accepted operation may be started")
     now = _clock_now(clock)
     _require_active_lease(task, operation, now=now)
+    if current.budget.wall_clock_deadline is not None and (
+        now >= current.budget.wall_clock_deadline
+    ):
+        raise TaskBudgetError("wall-clock budget is exhausted before operation start")
     replacement = replace(
         operation,
         status=OperationStatus.RUNNING,
@@ -3107,6 +4866,14 @@ def _expire_lease(
         operation.reservation_id,
         BudgetReservationState.UNRESOLVED,
         reason_code="lease_expired",
+        now=now,
+    )
+    budget = _unresolve_linked_reserved_consumers(
+        budget,
+        operation.operation_id,
+        parent_reservation_id=operation.reservation_id,
+        reason_code="parent_lease_expired",
+        now=now,
     )
     candidate = _candidate_snapshot(
         current,
@@ -3228,6 +4995,13 @@ def _recover_uncertain_operation(
             BudgetReservationState.UNRESOLVED,
             reason_code=outcome.reason_code or "operation_start_uncertain",
         )
+        budget = _unresolve_linked_reserved_consumers(
+            budget,
+            operation.operation_id,
+            parent_reservation_id=operation.reservation_id,
+            reason_code="parent_start_recovery_uncertain",
+            now=now,
+        )
         candidate = _candidate_snapshot(
             current,
             tasks=_replace_task(current, task_replacement),
@@ -3274,6 +5048,13 @@ def _recover_uncertain_operation(
         operation.reservation_id,
         BudgetReservationState.UNRESOLVED,
         reason_code=outcome.reason_code or "unknown_effect",
+    )
+    budget = _unresolve_linked_reserved_consumers(
+        budget,
+        operation.operation_id,
+        parent_reservation_id=operation.reservation_id,
+        reason_code="parent_recovery_uncertain",
+        now=now,
     )
     candidate = _candidate_snapshot(
         current,
@@ -3495,6 +5276,21 @@ def _validate_snapshot_limits(
     snapshot.to_json(max_bytes=limits.max_snapshot_json_bytes)
 
 
+def _validate_plan_budget(plan: PlanRevision, budget: BudgetSnapshot) -> None:
+    task_count = len(plan.tasks)
+    dependency_count = sum(len(task.dependencies) for task in plan.tasks)
+    if (
+        budget.limits.max_plan_tasks is not None
+        and task_count > budget.limits.max_plan_tasks
+    ):
+        raise TaskBudgetError("plan task budget is exhausted")
+    if (
+        budget.limits.max_dependency_edges is not None
+        and dependency_count > budget.limits.max_dependency_edges
+    ):
+        raise TaskBudgetError("dependency edge budget is exhausted")
+
+
 class _TaskStoreOperations:
     """Shared validation and mutation API for both concrete adapters."""
 
@@ -3514,6 +5310,26 @@ class _TaskStoreOperations:
         initial_budget = budget if budget is not None else BudgetSnapshot()
         if not isinstance(initial_budget, BudgetSnapshot):
             raise TaskStoreValidationError("task store budget must be a BudgetSnapshot")
+        _validate_plan_budget(canonical_plan, initial_budget)
+        initial_budget = replace(
+            initial_budget,
+            admitted_dimensions=BudgetVector(
+                plan_tasks=len(canonical_plan.tasks),
+                dependency_edges=sum(len(task.dependencies) for task in canonical_plan.tasks),
+            ),
+            committed_dimensions=BudgetVector(),
+            reserved_dimensions=BudgetVector(),
+            unresolved_dimensions=BudgetVector(),
+            unmeasured_dimensions=(),
+        )
+        if (
+            initial_budget.started_at is None
+            and initial_budget.limits.max_wall_clock_seconds is not None
+        ):
+            initial_budget = replace(
+                initial_budget,
+                started_at=_clock_now(self._clock),
+            )
         initial = TaskStoreSnapshot(
             plan=canonical_plan,
             tasks=tuple(TaskSnapshot(task) for task in canonical_plan.initial_tasks()),
@@ -3755,6 +5571,71 @@ class _TaskStoreOperations:
                 owner_id=owner_id,
                 fencing_generation=fencing_generation,
                 outcome=outcome,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def reserve_budget(
+        self,
+        plan_revision_id: PlanRevisionId,
+        reservation: BudgetReservation,
+        *,
+        expected_budget_revision: int | None = None,
+        owner_id: str | None = None,
+        fencing_generation: int | None = None,
+    ) -> TaskStoreSnapshot:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        return self._mutate(
+            scope,
+            lambda current: _reserve_budget(
+                current,
+                reservation,
+                expected_budget_revision=expected_budget_revision,
+                now=_clock_now(self._clock),
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def settle_budget(
+        self,
+        plan_revision_id: PlanRevisionId,
+        reservation_id: ReservationId,
+        state: BudgetReservationState,
+        *,
+        expected_budget_revision: int | None = None,
+        observed_units: int | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        reason_code: str | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        proven_no_effect: bool = False,
+        owner_id: str | None = None,
+        fencing_generation: int | None = None,
+    ) -> TaskStoreSnapshot:
+        scope = _canonical_plan_revision_id(plan_revision_id)
+        return self._mutate(
+            scope,
+            lambda current: _settle_budget(
+                current,
+                reservation_id,
+                state,
+                expected_budget_revision=expected_budget_revision,
+                observed_units=observed_units,
+                observed_usage=observed_usage,
+                reason_code=reason_code,
+                meter_identity=meter_identity,
+                pricing_identity=pricing_identity,
+                unmeasured_dimensions=unmeasured_dimensions,
+                budget_unmeasured=budget_unmeasured,
+                proven_no_effect=proven_no_effect,
+                owner_id=owner_id,
+                fencing_generation=fencing_generation,
                 clock=self._clock,
                 limits=self._limits,
             ),
@@ -4671,12 +6552,287 @@ def _write_sqlite_snapshot(
         )
 
 
+class TaskBudgetController:
+    """Bind generic model-request consumers to one exact task-store scope."""
+
+    def __init__(
+        self,
+        store: TaskStore,
+        plan_revision_id: PlanRevisionId,
+        *,
+        operation_id: OperationId | None = None,
+        attempt_number: int | None = None,
+        owner_id: str | None = None,
+        fencing_generation: int | None = None,
+    ) -> None:
+        required = ("load_snapshot", "reserve_budget", "settle_budget")
+        if not all(callable(getattr(store, name, None)) for name in required):
+            raise TaskStoreValidationError("budget controller requires a TaskStore")
+        self._store = store
+        self._plan_revision_id = _canonical_plan_revision_id(plan_revision_id)
+        self._operation_id = (
+            _coerce_operation_id(operation_id) if operation_id is not None else None
+        )
+        self._attempt_number = (
+            _require_int("budget controller attempt number", attempt_number, minimum=1)
+            if attempt_number is not None
+            else None
+        )
+        self._owner_id = owner_id
+        self._fencing_generation = fencing_generation
+        if (owner_id is None) != (fencing_generation is None):
+            raise TaskStoreValidationError(
+                "budget controller owner and fencing identity must be supplied together"
+            )
+        if operation_id is not None and (
+            attempt_number is None
+            or owner_id is None
+            or fencing_generation is None
+        ):
+            raise TaskStoreValidationError(
+                "operation-bound budget controller requires attempt, owner and fencing identity"
+            )
+
+    @property
+    def plan_revision_id(self) -> PlanRevisionId:
+        return self._plan_revision_id
+
+    def reserve_consumer(
+        self,
+        consumer_kind: str | BudgetConsumerKind,
+        *,
+        consumer_id: str,
+        reserved_dimensions: BudgetVector,
+        requires_usage: bool = False,
+        reservation_id: ReservationId | None = None,
+        meter: UsageMeter | None = None,
+    ) -> BudgetReservation:
+        reserved_dimensions = self._with_measured_capacity(
+            reserved_dimensions,
+            requires_usage=requires_usage,
+        )
+        reservation = BudgetReservation.for_consumer(
+            consumer_kind,
+            consumer_id,
+            reserved_dimensions=reserved_dimensions,
+            reservation_id=reservation_id,
+            operation_id=self._operation_id,
+            attempt_number=self._attempt_number,
+            requires_usage=requires_usage,
+            meter_identity=_meter_identity(meter),
+            pricing_identity=_pricing_identity(meter),
+        )
+        snapshot = self._store.reserve_budget(
+            self._plan_revision_id,
+            reservation,
+            owner_id=self._owner_id,
+            fencing_generation=self._fencing_generation,
+        )
+        return snapshot.budget.reservation(reservation.reservation_id)
+
+    def _with_measured_capacity(
+        self,
+        reserved_dimensions: BudgetVector,
+        *,
+        requires_usage: bool,
+    ) -> BudgetVector:
+        if not isinstance(reserved_dimensions, BudgetVector):
+            raise TaskStoreValidationError("reserved dimensions must be a BudgetVector")
+        snapshot = self._store.load_snapshot(self._plan_revision_id)
+        if not requires_usage or snapshot.budget.limits.mode is BudgetMode.OBSERVATIONAL:
+            return reserved_dimensions
+        values = {
+            BudgetDimension.INPUT_TOKENS: reserved_dimensions.input_tokens,
+            BudgetDimension.OUTPUT_TOKENS: reserved_dimensions.output_tokens,
+            BudgetDimension.TOTAL_TOKENS: reserved_dimensions.total_tokens,
+            BudgetDimension.COST: reserved_dimensions.cost,
+        }
+        for dimension in BudgetDimension.measured():
+            if snapshot.budget.limits.limit_for(dimension) is None:
+                continue
+            available = snapshot.budget.available_for(dimension)
+            if available is None:
+                continue
+            if dimension is BudgetDimension.COST:
+                values[dimension] = max(
+                    cast(Decimal, values[dimension]),
+                    cast(Decimal, available),
+                )
+            else:
+                values[dimension] = max(
+                    cast(int, values[dimension]),
+                    cast(int, available),
+                )
+        return replace(
+            reserved_dimensions,
+            input_tokens=cast(int, values[BudgetDimension.INPUT_TOKENS]),
+            output_tokens=cast(int, values[BudgetDimension.OUTPUT_TOKENS]),
+            total_tokens=cast(int, values[BudgetDimension.TOTAL_TOKENS]),
+            cost=cast(Decimal, values[BudgetDimension.COST]),
+        )
+
+    def reserve_model_request(
+        self,
+        *,
+        consumer_id: str,
+        iteration: int,
+        attempt: int,
+        meter: UsageMeter | None = None,
+    ) -> BudgetReservation:
+        iteration = _require_int("model iteration", iteration, minimum=1)
+        attempt = _require_int("model request attempt", attempt, minimum=1)
+        bounded_id = _bounded_text(
+            "model request consumer ID",
+            f"{consumer_id}:iteration-{iteration}:attempt-{attempt}",
+            _MAX_CONSUMER_ID_CHARACTERS,
+        )
+        return self.reserve_consumer(
+            BudgetConsumerKind.MODEL_REQUEST,
+            consumer_id=bounded_id,
+            reserved_dimensions=BudgetVector(model_requests=1),
+            requires_usage=True,
+            meter=meter,
+        )
+
+    def settle_consumer(
+        self,
+        reservation: BudgetReservation,
+        *,
+        state: BudgetReservationState = BudgetReservationState.COMMITTED,
+        usage: UsageMeasurement | None = None,
+        observed_units: int | None = None,
+        reason_code: str | None = None,
+        meter: UsageMeter | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        proven_no_effect: bool = False,
+    ) -> BudgetReservation:
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskStoreValidationError("consumer settlement requires a reservation")
+        snapshot = self._store.settle_budget(
+            self._plan_revision_id,
+            reservation.reservation_id,
+            state,
+            observed_units=observed_units,
+            observed_usage=usage,
+            reason_code=reason_code,
+            meter_identity=(
+                usage.meter_identity if usage is not None else _meter_identity(meter)
+            ),
+            pricing_identity=(
+                usage.pricing_identity if usage is not None else _pricing_identity(meter)
+            ),
+            unmeasured_dimensions=unmeasured_dimensions,
+            budget_unmeasured=budget_unmeasured,
+            proven_no_effect=proven_no_effect,
+            owner_id=self._owner_id,
+            fencing_generation=self._fencing_generation,
+        )
+        settled = snapshot.budget.reservation(reservation.reservation_id)
+        if (
+            settled.state is BudgetReservationState.UNRESOLVED
+            and snapshot.budget.limits.mode is BudgetMode.HARD
+            and snapshot.budget.limits.measured_limits_configured
+            and (snapshot.budget.budget_unmeasured or settled.budget_unmeasured)
+        ):
+            from dqagent.errors import BudgetUnmeasuredError
+
+            raise BudgetUnmeasuredError(
+                "consumer usage is unavailable; additional billable work is blocked"
+            )
+        if (
+            snapshot.budget.over_budget_dimensions
+            or settled.budget_exceeded
+            or snapshot.budget.budget_exceeded
+        ):
+            from dqagent.errors import BudgetExceededError
+
+            message = (
+                "consumer settled after the aggregate wall-clock budget"
+                if settled.budget_exceeded
+                else "consumer exceeded the configured budget"
+            )
+            raise BudgetExceededError(message)
+        return settled
+
+    def settle_uncertain_model_request(
+        self,
+        reservation: BudgetReservation,
+        *,
+        reason_code: str = "budget_settlement_uncertain",
+        usage: UsageMeasurement | None = None,
+        meter: UsageMeter | None = None,
+    ) -> BudgetReservation:
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskStoreValidationError(
+                "uncertain model request settlement requires a reservation"
+            )
+        snapshot = self._store.settle_budget(
+            self._plan_revision_id,
+            reservation.reservation_id,
+            BudgetReservationState.UNRESOLVED,
+            observed_usage=usage,
+            reason_code=reason_code,
+            meter_identity=(
+                usage.meter_identity if usage is not None else _meter_identity(meter)
+            ),
+            pricing_identity=(
+                usage.pricing_identity if usage is not None else _pricing_identity(meter)
+            ),
+            unmeasured_dimensions=tuple(
+                sorted(BudgetDimension.measured(), key=lambda dimension: dimension.value)
+            ),
+            budget_unmeasured=True,
+            owner_id=self._owner_id,
+            fencing_generation=self._fencing_generation,
+        )
+        return snapshot.budget.reservation(reservation.reservation_id)
+
+    def settle_model_request(
+        self,
+        reservation: BudgetReservation,
+        *,
+        usage: UsageMeasurement | None,
+        reason_code: str | None = None,
+        meter: UsageMeter | None = None,
+    ) -> BudgetReservation:
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskStoreValidationError("model request settlement requires a reservation")
+        return self.settle_consumer(
+            reservation,
+            usage=usage,
+            reason_code=reason_code,
+            meter=meter,
+        )
+
+
+def _meter_identity(meter: UsageMeter | None) -> str | None:
+    if meter is None:
+        return None
+    return _bounded_text("usage meter identity", meter.identity, _MAX_CONSUMER_KIND_CHARACTERS)
+
+
+def _pricing_identity(meter: UsageMeter | None) -> str | None:
+    if meter is None or meter.pricing_identity is None:
+        return None
+    return _bounded_text(
+        "usage pricing identity",
+        meter.pricing_identity,
+        _MAX_CONSUMER_KIND_CHARACTERS,
+    )
+
+
 __all__ = [
     "AttemptRecord",
     "allowed_operation_transitions",
+    "BudgetConsumerKind",
+    "BudgetDimension",
+    "BudgetLimits",
+    "BudgetMode",
     "BudgetReservation",
     "BudgetReservationState",
     "BudgetSnapshot",
+    "BudgetVector",
     "Clock",
     "InMemoryTaskStore",
     "ObservationCompleteness",
@@ -4691,6 +6847,7 @@ __all__ = [
     "StaleRecoveryAction",
     "StaleRecoveryDecision",
     "StateOwnerOutcome",
+    "TaskBudgetController",
     "TASK_SNAPSHOT_SCHEMA_VERSION",
     "TASK_STORE_SCHEMA_VERSION",
     "TaskClaim",
@@ -4699,5 +6856,8 @@ __all__ = [
     "TaskStoreLimits",
     "TaskStoreSnapshot",
     "TransportCompletion",
+    "UsageMeasurement",
+    "UsageMeter",
+    "ProviderReportedUsageMeter",
     "classify_stale_recovery",
 ]

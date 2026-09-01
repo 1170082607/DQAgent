@@ -22,9 +22,10 @@ T11 closes the final audit findings with bounded parser, evaluator-intake, clean
 catalog-representation, and catalog-evidence regressions, then completes the release-state review.
 The local subprocess isolation ceiling, MCP transport limitations, and live-model quality
 limitations remain explicit.
-The current worktree also contains the bounded Phase 11 T4-T5 task operation path: a local
-operation scheduler, opaque polling handles, atomic task terminal settlement, workflow checkpoint
-resume, and explicit durable-session adapters. Aggregate budgets, planning, notifications,
+The current worktree also contains the bounded Phase 11 T4-T5 task operation path and T6 aggregate
+budget path: a local operation scheduler, opaque polling handles, atomic task terminal settlement,
+workflow checkpoint resume, explicit durable-session adapters, hard-count reservations,
+provider-neutral observed usage, and fail-closed unmeasured evidence. Planning, notifications,
 evaluation, and later Phase 11 checkpoints remain outside this implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
@@ -335,9 +336,9 @@ separate no-result correctness value for empty-result semantics; no LLM judge is
 execution, interruption, recovery, and workflow events. `CheckpointStore` owns compare-and-swap
 persistence but does not execute nodes or infer retry safety.
 
-`TaskApplication` is the task composition root for the implemented T4-T5 path. `TaskService` owns
+`TaskApplication` is the task composition root for the implemented T4-T6 path. `TaskService` owns
 readiness and normalized operation-outcome-to-task policy; `TaskStore` remains the authority for
-exact identity, lease/fence, reservation, and atomic persistence. `LocalBoundedScheduler` owns
+exact identity, lease/fence, budget reservation, and atomic persistence. `LocalBoundedScheduler` owns
 only local worker submission, fresh operation contexts, lease renewal, adapter invocation, and
 post-commit notification hints. It does not contain a model loop or task-state machine.
 
@@ -346,6 +347,10 @@ workflow checkpoint, session transcript, or capability grant. Polling reads the 
 lost notifications do not change correctness. `WorkflowOperationExecutor` retains only workflow
 identity and uses the existing checkpoint store; `SessionOperationExecutor` creates a fresh
 application around an explicit durable session owner. T4-T5 do not compose coding or MCP paths.
+T6 extends the same store boundary with bounded plan, active-operation, attempt, model-request,
+replan, reflection, wall-clock, token, and cost dimensions. Hard counts reserve before work;
+provider-reported usage is committed after completion; missing usage remains unresolved and can
+stop a hard measured budget. Pricing remains outside runtime and task proposals.
 
 `ContextEvaluationRunner` measures the production context projection directly. It does not generate
 answers or implement an alternate context algorithm.
@@ -950,6 +955,9 @@ the runtime's model-attempt budget and defaults to three. All values are validat
 - Phase 11 T4-T5 tests assert atomic operation claim/start/terminal windows, local active-operation
   bounds, opaque handle polling, notification ordering, stale fencing, workflow checkpoint resume,
   fresh session applications, session CAS conflicts, and state-owner-unavailable mapping.
+- Phase 11 T6 tests assert plan/dependency and hard-count limits, SQLite reservation races,
+  budget-revision CAS, provider-retry accounting, observed token/cost settlement, partial-effect
+  unresolved capacity, and hard versus observational unmeasured behavior.
 - Context tests assert prompt ownership, allowlisted on-demand knowledge, whole-turn trimming, tool
   pairing, structural/model summary provenance, overflow errors, deterministic context reports,
   lower-authority memory projection, atomic memory omission, RAG separation, and disabled-path
@@ -1022,10 +1030,11 @@ nondeterminism make it an unsuitable correctness gate.
   behavior. The store is unencrypted, logical forget is not forensic erase, corrected superseded
   history is not recursively erased, direct service calls do not prove human authorization, and the
   deterministic PII defense is not a complete classifier.
-- Phase 11 T4-T5 uses one local thread scheduler and cooperative cancellation. Process crashes can
-  leave an operation stale, and a lease fence cannot undo an external effect. Aggregate
-  token/cost budgets, durable notifications, planning/replanning/reflection, distributed workers,
-  isolation, rollback, and Phase 11 production-path evaluation remain unimplemented.
+- Phase 11 T4-T6 uses one local thread scheduler and cooperative cancellation. Process crashes can
+  leave an operation stale, and a lease fence cannot undo an external effect. Durable notifications,
+  planning/replanning execution, distributed workers, isolation, rollback, and Phase 11
+  production-path evaluation remain unimplemented. Token/cost enforcement still depends on a
+  trusted provider-neutral meter; unavailable measurements remain unresolved rather than zero.
 - Encrypted sensitive-memory storage, forensic erase, persistent memory vector indexing, unconfirmed
   or automatic writes, distributed tenancy/leases, background consolidation, bulk deletion, and
   unsupported capabilities remain deferred. No current test or evaluation justifies claiming them.
