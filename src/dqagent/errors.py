@@ -103,6 +103,18 @@ class PlanAdmissionError(TaskValidationError):
     """Raised when a transient plan proposal cannot be admitted."""
 
 
+class PlanningError(TaskError):
+    """Base error for provider-neutral planning strategy operations."""
+
+
+class PlanningAuthorityError(PlanningError, TaskValidationError):
+    """Raised when strategy output attempts to cross a trusted authority boundary."""
+
+
+class PlanningSafePointError(PlanningError):
+    """Raised when planning or reflection is requested outside a declared safe point."""
+
+
 class TaskTransitionError(TaskValidationError):
     """Raised when a task status transition is invalid or stale."""
 

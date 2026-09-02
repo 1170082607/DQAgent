@@ -7,6 +7,17 @@ from datetime import timedelta
 from typing import cast
 
 from dqagent.errors import OperationSubmissionError, TaskNotReadyError
+from dqagent.planning import (
+    PlanAndExecuteStrategy,
+    PlanningAuthority,
+    PlanningContext,
+    PlanningContextBinding,
+    PlanningService,
+    ReflectionResult,
+    ReflectionStrategy,
+    SafePoint,
+    StrategyProposal,
+)
 from dqagent.task_operations import (
     LocalBoundedScheduler,
     NotificationSink,
@@ -24,8 +35,11 @@ from dqagent.task_store import (
     TaskSnapshot,
     TaskStore,
     TaskStoreSnapshot,
+    UsageMeter,
 )
 from dqagent.tasks import (
+    PlanId,
+    PlanProposal,
     PlanRevision,
     PlanRevisionId,
     TaskId,
@@ -108,6 +122,7 @@ class TaskApplication:
         lease_duration: timedelta = timedelta(seconds=30),
         max_active_operations: int = 1,
         notification_sink: NotificationSink | None = None,
+        context_binding: PlanningContextBinding | None = None,
     ) -> None:
         self._store = store
         self._service = TaskService(store)
@@ -126,6 +141,11 @@ class TaskApplication:
             task_service=self._service,
             notification_sink=notification_sink,
         )
+        self._planning = PlanningService(
+            store,
+            executor_support=self._scheduler.supports,
+            context_binding=context_binding,
+        )
 
     @property
     def store(self) -> TaskStore:
@@ -134,6 +154,10 @@ class TaskApplication:
     @property
     def scheduler(self) -> LocalBoundedScheduler:
         return self._scheduler
+
+    @property
+    def planning(self) -> PlanningService:
+        return self._planning
 
     def create_plan(
         self,
@@ -148,6 +172,124 @@ class TaskApplication:
                         f"task executor is not registered: {task.executor_ref}"
                     )
         return self._store.create_plan(plan, budget=budget)
+
+    def admit_plan_proposal(
+        self,
+        proposal: PlanProposal,
+        *,
+        plan_id: PlanId | str,
+        authority: PlanningAuthority,
+        budget: BudgetSnapshot | None = None,
+    ) -> TaskStoreSnapshot:
+        plan = self._planning.admit_proposal(
+            proposal,
+            authority=authority,
+            plan_id=plan_id,
+        )
+        return self.create_plan(plan, budget=budget)
+
+    def plan_and_execute(
+        self,
+        strategy: PlanAndExecuteStrategy,
+        context: PlanningContext,
+        *,
+        plan_id: PlanId | str,
+        authority: PlanningAuthority,
+        budget: BudgetSnapshot | None = None,
+        usage_meter: UsageMeter | None = None,
+        consumer_id: str = "planner-initial",
+    ) -> TaskStoreSnapshot:
+        return self._planning.plan_and_execute(
+            strategy,
+            context,
+            plan_id=plan_id,
+            authority=authority,
+            budget=budget,
+            usage_meter=usage_meter,
+            consumer_id=consumer_id,
+        )
+
+    def replan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        proposal: PlanProposal | StrategyProposal,
+        *,
+        authority: PlanningAuthority,
+        safe_point: SafePoint | str,
+        expected_snapshot_revision: int | None = None,
+        reason_code: str = "strategy_replan",
+        consumer_id: str | None = None,
+    ) -> TaskStoreSnapshot:
+        return self._planning.replan(
+            predecessor_revision_id,
+            proposal,
+            authority=authority,
+            safe_point=safe_point,
+            expected_snapshot_revision=expected_snapshot_revision,
+            reason_code=reason_code,
+            consumer_id=consumer_id,
+        )
+
+    def replan_with_strategy(
+        self,
+        strategy: PlanAndExecuteStrategy,
+        predecessor_revision_id: PlanRevisionId,
+        *,
+        authority: PlanningAuthority,
+        safe_point: SafePoint | str,
+        context: PlanningContext | None = None,
+        usage_meter: UsageMeter | None = None,
+        consumer_id: str | None = None,
+    ) -> TaskStoreSnapshot:
+        return self._planning.replan_with_strategy(
+            strategy,
+            predecessor_revision_id,
+            authority=authority,
+            safe_point=safe_point,
+            context=context,
+            usage_meter=usage_meter,
+            consumer_id=consumer_id,
+        )
+
+    def reflect(
+        self,
+        strategy: ReflectionStrategy,
+        plan_revision_id: PlanRevisionId,
+        *,
+        authority: PlanningAuthority,
+        safe_point: SafePoint | str = SafePoint.AFTER_TERMINAL_OPERATION,
+        context: PlanningContext | None = None,
+        usage_meter: UsageMeter | None = None,
+        consumer_id: str | None = None,
+    ) -> ReflectionResult:
+        return self._planning.reflect(
+            strategy,
+            plan_revision_id,
+            authority=authority,
+            safe_point=safe_point,
+            context=context,
+            usage_meter=usage_meter,
+            consumer_id=consumer_id,
+        )
+
+    def reflect_and_replan(
+        self,
+        strategy: ReflectionStrategy,
+        plan_revision_id: PlanRevisionId,
+        *,
+        authority: PlanningAuthority,
+        context: PlanningContext | None = None,
+        usage_meter: UsageMeter | None = None,
+        consumer_id: str | None = None,
+    ) -> TaskStoreSnapshot | None:
+        return self._planning.reflect_and_replan(
+            strategy,
+            plan_revision_id,
+            authority=authority,
+            context=context,
+            usage_meter=usage_meter,
+            consumer_id=consumer_id,
+        )
 
     def submit(
         self,

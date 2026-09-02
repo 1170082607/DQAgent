@@ -1,7 +1,7 @@
 # Phase 11 Detailed Design: Durable Planning and Long-Running Task Control
 
-- Status: Proposed implementation contract; T4-T6 source implementation is present in the current
-  worktree, while T7-T11 remain unimplemented
+- Status: Proposed implementation contract; T4-T7 source implementation is present in the current
+  worktree, while T8-T11 remain unimplemented
 - Date: 2026-08-28
 - Roadmap status: Phase 11 `Planned`
 - Scope: bounded Phase 11 v1 only
@@ -12,9 +12,10 @@
 This document turns the Phase 11 roadmap outcome and ADR-0015 into the smallest coherent
 implementation contract. The roadmap remains the source of truth for project direction. ADR-0015
 is the durable architecture decision. This document defines the behavioral boundary that a future
-implementation must prove. The T4-T6 implementation and tests are task-local evidence only; they
+implementation must prove. The T4-T7 implementation and tests are task-local evidence only; they
 do not establish Phase 11 completion, release readiness, production readiness, or later checkpoint
-capabilities.
+capabilities. T7 adds strategy and replan implementation evidence only; it does not establish
+strategy comparison, Phase 11 completion, release readiness, or production readiness.
 
 The design must add a task control plane without turning `AgentRuntime` into a scheduler, merging
 task state with workflow checkpoints, or making a model-generated plan an authority source.
@@ -100,7 +101,7 @@ Phase 11 extends the current boundaries instead of replacing them:
 | Evaluation and strategy comparison | evaluation layer above production execution | New Phase 11 cases and reports |
 
 The design baseline did not have a task module, task store, operation handle, planner boundary,
-lease/fencing contract, or cross-operation budget ledger. The current T4-T6 implementation now
+lease/fencing contract, or cross-operation budget ledger. The current T4-T7 implementation now
 provides those bounded task-store and budget boundaries. The existing word "task" in coding
 observation and validator APIs describes a bounded coding request, not a durable task aggregate.
 
@@ -1142,9 +1143,10 @@ operations-platform behavior.
 
 ### T7: Planning strategies and bounded replan/reflection
 
-Add the provider-neutral strategy boundary, bounded plan proposal admission, safe-point replan,
-reflection limits, and opt-in policy. Keep the current one-loop path unchanged and make it the
-evaluation baseline.
+Implemented in the current worktree. T7 adds the provider-neutral strategy boundary, bounded plan
+proposal admission, safe-point replan, reflection limits, carry-forward facts, revision CAS, and
+opt-in policy. The current one-loop path remains unchanged and is the evaluation baseline.
+Strategy comparison remains reserved for T9-T10.
 
 ### T8: Cancellation, notifications, and observability
 

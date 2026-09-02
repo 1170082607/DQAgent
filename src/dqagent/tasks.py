@@ -846,6 +846,16 @@ def _task_spec_to_dict(value: TaskSpec) -> dict[str, object]:
     return payload
 
 
+def compute_task_spec_digest(spec: TaskSpec) -> str:
+    """Return the canonical digest used to compare task specifications."""
+
+    if not isinstance(spec, TaskSpec):
+        raise TaskValidationError("task specification digest requires a TaskSpec")
+    canonical = _canonical_task_spec(spec)
+    rendered = _render_json(_task_spec_to_dict(canonical), "task specification")
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
 def _validate_task_spec_limits(spec: TaskSpec, limits: TaskGraphLimits) -> None:
     spec = _canonical_task_spec(spec)
     if len(spec.task_id.value) > limits.max_task_id_characters:
@@ -1427,6 +1437,8 @@ class PlanRevision:
     revision: int
     tasks: tuple[TaskSpec, ...]
     schema_version: int = TASK_SCHEMA_VERSION
+    predecessor_revision_id: PlanRevisionId | None = None
+    replan_reason: str | None = None
     _task_map: Mapping[TaskId, TaskSpec] = field(init=False, repr=False, compare=False)
     _graph_digest: str = field(init=False, repr=False)
 
@@ -1442,6 +1454,32 @@ class PlanRevision:
             "schema_version",
             _validate_schema_version(self.schema_version),
         )
+        if self.predecessor_revision_id is not None:
+            object.__setattr__(
+                self,
+                "predecessor_revision_id",
+                _coerce_plan_revision_id(self.predecessor_revision_id),
+            )
+            predecessor = self.predecessor_revision_id
+            if (
+                predecessor.plan_id != self.plan_id
+                or predecessor.revision != self.revision - 1
+            ):
+                raise TaskValidationError(
+                    "plan predecessor revision must be the immediately prior revision"
+                )
+        if self.replan_reason is not None:
+            object.__setattr__(
+                self,
+                "replan_reason",
+                _validate_text(
+                    "plan replan reason",
+                    self.replan_reason,
+                    _MAX_DESCRIPTION_CHARACTERS,
+                ),
+            )
+        if self.replan_reason is not None and self.predecessor_revision_id is None:
+            raise TaskValidationError("plan replan reason requires a predecessor revision")
         normalized_tasks = _bounded_tuple(
             self.tasks,
             DEFAULT_TASK_GRAPH_LIMITS.max_tasks,
@@ -1506,10 +1544,20 @@ class PlanRevision:
         return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload = {
             **PlanRevision._payload_without_digest(self),
             "graph_digest": object.__getattribute__(self, "_graph_digest"),
         }
+        predecessor = object.__getattribute__(self, "predecessor_revision_id")
+        reason = object.__getattribute__(self, "replan_reason")
+        if predecessor is not None:
+            payload["predecessor_revision_id"] = {
+                "plan_id": predecessor.plan_id.value,
+                "revision": predecessor.revision,
+            }
+        if reason is not None:
+            payload["replan_reason"] = reason
+        return payload
 
     def to_json(
         self,
@@ -1540,6 +1588,7 @@ class PlanRevision:
             required=frozenset(
                 {"schema_version", "plan_id", "revision", "tasks", "graph_digest"}
             ),
+            optional=frozenset({"predecessor_revision_id", "replan_reason"}),
             label="plan revision",
         )
         _validate_schema_version(normalized["schema_version"])
@@ -1548,6 +1597,9 @@ class PlanRevision:
             "plan revision tasks",
             maximum=limits.max_tasks,
         )
+        raw_predecessor = normalized.get("predecessor_revision_id")
+        if raw_predecessor is not None and not isinstance(raw_predecessor, Mapping):
+            raise TaskValidationError("plan predecessor revision must be an object")
         revision = cls(
             plan_id=_coerce_plan_id(_as_string(normalized["plan_id"], "plan ID")),
             revision=_require_int("plan revision", normalized["revision"], minimum=1),
@@ -1555,6 +1607,19 @@ class PlanRevision:
                 TaskSpec.from_dict(_as_object(item, "task specification"), limits=limits)
                 for item in raw_tasks
             ),
+            predecessor_revision_id=(
+                PlanRevisionId(
+                    _coerce_plan_id(_as_string(raw_predecessor["plan_id"], "plan ID")),
+                    _require_int(
+                        "predecessor plan revision",
+                        raw_predecessor["revision"],
+                        minimum=1,
+                    ),
+                )
+                if raw_predecessor is not None
+                else None
+            ),
+            replan_reason=cast(str | None, normalized.get("replan_reason")),
         )
         _validate_bounded_task_specs(
             revision.plan_id,
@@ -1590,6 +1655,8 @@ def _canonical_plan_revision(value: PlanRevision) -> PlanRevision:
         revision=object.__getattribute__(value, "revision"),
         tasks=object.__getattribute__(value, "tasks"),
         schema_version=object.__getattribute__(value, "schema_version"),
+        predecessor_revision_id=object.__getattribute__(value, "predecessor_revision_id"),
+        replan_reason=object.__getattribute__(value, "replan_reason"),
     )
 
 
@@ -1924,6 +1991,7 @@ __all__ = [
     "TASK_SCHEMA_VERSION",
     "admit_plan",
     "allowed_task_transitions",
+    "compute_task_spec_digest",
     "compute_dependency_readiness",
     "dependency_readiness",
     "evaluate_dependency_readiness",

@@ -50,6 +50,7 @@ from dqagent.tasks import (
     TaskIdentity,
     TaskStatus,
     TaskTransitionReason,
+    compute_task_spec_digest,
     evaluate_dependency_readiness,
 )
 from dqagent.tool_governance import EffectState
@@ -337,6 +338,8 @@ def _canonical_plan(value: PlanRevision) -> PlanRevision:
         revision=object.__getattribute__(value, "revision"),
         tasks=object.__getattribute__(value, "tasks"),
         schema_version=object.__getattribute__(value, "schema_version"),
+        predecessor_revision_id=object.__getattribute__(value, "predecessor_revision_id"),
+        replan_reason=object.__getattribute__(value, "replan_reason"),
     )
 
 
@@ -361,6 +364,12 @@ def _canonical_plan_revision_id(value: object) -> PlanRevisionId:
         object.__getattribute__(value, "plan_id"),
         object.__getattribute__(value, "revision"),
     )
+
+
+def _canonical_plan_id(value: object) -> PlanId:
+    if not isinstance(value, PlanId):
+        raise TaskStoreValidationError("task store plan ID must be a PlanId")
+    return PlanId(object.__getattribute__(value, "value"))
 
 
 def _canonical_task_identity(value: object) -> TaskIdentity:
@@ -2530,6 +2539,245 @@ class BudgetSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class TerminalTaskFacts:
+    """Bounded terminal evidence retained when a task crosses revisions."""
+
+    task_status: TaskStatus
+    operation_status: OperationStatus
+    outcome_digest: str
+    effect_state: EffectState
+    transport_completion: TransportCompletion
+    observation_completeness: ObservationCompleteness
+    retry_safety: RetrySafety
+    state_owner_outcome: StateOwnerOutcome
+    operation_id: OperationId | None = None
+    reason_code: str | None = None
+    observed_units: int | None = None
+    observed_usage: UsageMeasurement | None = None
+    budget_unmeasured: bool = False
+    budget_exceeded: bool = False
+    completed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        task_status = _coerce_enum(self.task_status, TaskStatus, "terminal task status")
+        if task_status not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+            TaskStatus.BLOCKED,
+            TaskStatus.STALE,
+        }:
+            raise TaskStoreValidationError("terminal task facts require a non-pending task")
+        object.__setattr__(self, "task_status", task_status)
+        object.__setattr__(
+            self,
+            "operation_status",
+            _coerce_enum(self.operation_status, OperationStatus, "terminal operation status"),
+        )
+        outcome_digest = _bounded_text(
+            "terminal outcome digest",
+            self.outcome_digest,
+            64,
+        )
+        if len(outcome_digest) != 64:
+            raise TaskStoreValidationError("terminal outcome digest must be SHA-256")
+        try:
+            int(outcome_digest, 16)
+        except ValueError as exc:
+            raise TaskStoreValidationError("terminal outcome digest must be SHA-256") from exc
+        object.__setattr__(self, "outcome_digest", outcome_digest)
+        for field_name, enum_type, label in (
+            ("effect_state", EffectState, "terminal effect state"),
+            ("transport_completion", TransportCompletion, "terminal transport completion"),
+            (
+                "observation_completeness",
+                ObservationCompleteness,
+                "terminal observation completeness",
+            ),
+            ("retry_safety", RetrySafety, "terminal retry safety"),
+            ("state_owner_outcome", StateOwnerOutcome, "terminal state-owner outcome"),
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _coerce_enum(getattr(self, field_name), enum_type, label),
+            )
+        if self.operation_id is not None:
+            object.__setattr__(self, "operation_id", _coerce_operation_id(self.operation_id))
+        object.__setattr__(
+            self,
+            "reason_code",
+            _sanitized_diagnostic(
+                "terminal reason code",
+                self.reason_code,
+                _MAX_REASON_CODE_CHARACTERS,
+            ),
+        )
+        if self.observed_units is not None:
+            object.__setattr__(
+                self,
+                "observed_units",
+                _require_int("terminal observed units", self.observed_units, minimum=0),
+            )
+        if self.observed_usage is not None and type(self.observed_usage) is not UsageMeasurement:
+            if isinstance(self.observed_usage, Mapping):
+                object.__setattr__(
+                    self,
+                    "observed_usage",
+                    UsageMeasurement.from_dict(self.observed_usage),
+                )
+            else:
+                raise TaskStoreValidationError("terminal observed usage is invalid")
+        if not isinstance(self.budget_unmeasured, bool):
+            raise TaskStoreValidationError("terminal budget_unmeasured must be boolean")
+        if not isinstance(self.budget_exceeded, bool):
+            raise TaskStoreValidationError("terminal budget_exceeded must be boolean")
+        if self.completed_at is not None:
+            object.__setattr__(
+                self,
+                "completed_at",
+                _coerce_datetime("terminal completion timestamp", self.completed_at),
+            )
+
+    @classmethod
+    def from_operation(
+        cls,
+        task_status: TaskStatus,
+        operation: OperationRecord,
+    ) -> TerminalTaskFacts:
+        if not isinstance(operation, OperationRecord):
+            raise TaskStoreValidationError("terminal task facts require an operation record")
+        if not operation.status.is_terminal or operation.outcome is None:
+            raise TaskStoreValidationError(
+                "terminal task facts require terminal operation evidence"
+            )
+        return cls(
+            task_status=task_status,
+            operation_status=operation.status,
+            outcome_digest=_operation_outcome_digest(operation.outcome),
+            effect_state=operation.outcome.effect_state,
+            transport_completion=operation.outcome.transport_completion,
+            observation_completeness=operation.outcome.observation_completeness,
+            retry_safety=operation.outcome.retry_safety,
+            state_owner_outcome=operation.outcome.state_owner_outcome,
+            operation_id=operation.operation_id,
+            reason_code=operation.outcome.reason_code,
+            observed_units=operation.outcome.observed_units,
+            observed_usage=operation.outcome.observed_usage,
+            budget_unmeasured=operation.outcome.budget_unmeasured,
+            budget_exceeded=operation.outcome.budget_exceeded,
+            completed_at=operation.completed_at,
+        )
+
+    @property
+    def is_clean_success(self) -> bool:
+        return (
+            self.task_status is TaskStatus.SUCCEEDED
+            and self.operation_status is OperationStatus.SUCCEEDED
+            and self.effect_state not in {EffectState.PARTIAL, EffectState.UNKNOWN}
+            and self.transport_completion
+            not in {TransportCompletion.MAYBE_SENT}
+            and self.observation_completeness is ObservationCompleteness.COMPLETE
+            and self.retry_safety
+            not in {RetrySafety.REQUIRES_RECONCILIATION, RetrySafety.UNDECLARED}
+            and self.state_owner_outcome
+            in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+            and not self.budget_unmeasured
+            and not self.budget_exceeded
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "task_status": self.task_status.value,
+            "operation_status": self.operation_status.value,
+            "outcome_digest": self.outcome_digest,
+            "effect_state": self.effect_state.value,
+            "transport_completion": self.transport_completion.value,
+            "observation_completeness": self.observation_completeness.value,
+            "retry_safety": self.retry_safety.value,
+            "state_owner_outcome": self.state_owner_outcome.value,
+            "operation_id": self.operation_id.value if self.operation_id else None,
+            "reason_code": self.reason_code,
+            "observed_units": self.observed_units,
+            "observed_usage": (
+                self.observed_usage.to_dict() if self.observed_usage is not None else None
+            ),
+            "budget_unmeasured": self.budget_unmeasured,
+            "budget_exceeded": self.budget_exceeded,
+            "completed_at": (
+                _datetime_to_text(self.completed_at) if self.completed_at is not None else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> TerminalTaskFacts:
+        normalized = _as_mapping(data, "terminal task facts")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "task_status",
+                    "operation_status",
+                    "outcome_digest",
+                    "effect_state",
+                    "transport_completion",
+                    "observation_completeness",
+                    "retry_safety",
+                    "state_owner_outcome",
+                    "operation_id",
+                    "reason_code",
+                    "observed_units",
+                    "observed_usage",
+                    "budget_unmeasured",
+                    "budget_exceeded",
+                    "completed_at",
+                }
+            ),
+            label="terminal task facts",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        raw_usage = normalized["observed_usage"]
+        if raw_usage is not None and not isinstance(raw_usage, Mapping):
+            raise TaskStoreValidationError("terminal observed usage must be an object")
+        raw_completed = normalized["completed_at"]
+        return cls(
+            task_status=cast(TaskStatus, normalized["task_status"]),
+            operation_status=cast(OperationStatus, normalized["operation_status"]),
+            outcome_digest=cast(str, normalized["outcome_digest"]),
+            effect_state=cast(EffectState, normalized["effect_state"]),
+            transport_completion=cast(TransportCompletion, normalized["transport_completion"]),
+            observation_completeness=cast(
+                ObservationCompleteness,
+                normalized["observation_completeness"],
+            ),
+            retry_safety=cast(RetrySafety, normalized["retry_safety"]),
+            state_owner_outcome=cast(StateOwnerOutcome, normalized["state_owner_outcome"]),
+            operation_id=(
+                _coerce_operation_id(normalized["operation_id"])
+                if normalized["operation_id"] is not None
+                else None
+            ),
+            reason_code=cast(str | None, normalized["reason_code"]),
+            observed_units=cast(int | None, normalized["observed_units"]),
+            observed_usage=(
+                UsageMeasurement.from_dict(raw_usage)
+                if raw_usage is not None
+                else None
+            ),
+            budget_unmeasured=cast(bool, normalized["budget_unmeasured"]),
+            budget_exceeded=cast(bool, normalized["budget_exceeded"]),
+            completed_at=(
+                _datetime_from_text("terminal completion timestamp", raw_completed)
+                if raw_completed is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TaskSnapshot:
     """Current task status plus bounded ownership and recovery metadata."""
 
@@ -2542,6 +2790,10 @@ class TaskSnapshot:
     last_reason_code: str | None = None
     last_error_category: str | None = None
     last_diagnostic: str | None = None
+    predecessor_identity: TaskIdentity | None = None
+    predecessor_spec_digest: str | None = None
+    terminal_facts: TerminalTaskFacts | None = None
+    cumulative_budget: BudgetVector = BudgetVector()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task", _canonical_task(self.task))
@@ -2599,6 +2851,63 @@ class TaskSnapshot:
                 _MAX_DIAGNOSTIC_CHARACTERS,
             ),
         )
+        if self.predecessor_identity is not None:
+            object.__setattr__(
+                self,
+                "predecessor_identity",
+                _canonical_task_identity(self.predecessor_identity),
+            )
+        if self.predecessor_spec_digest is not None:
+            digest = _bounded_text(
+                "predecessor task specification digest",
+                self.predecessor_spec_digest,
+                64,
+            )
+            if len(digest) != 64:
+                raise TaskStoreValidationError(
+                    "predecessor task specification digest must be SHA-256"
+                )
+            try:
+                int(digest, 16)
+            except ValueError as exc:
+                raise TaskStoreValidationError(
+                    "predecessor task specification digest must be SHA-256"
+                ) from exc
+            object.__setattr__(self, "predecessor_spec_digest", digest)
+        if (self.predecessor_identity is None) != (self.predecessor_spec_digest is None):
+            raise TaskStoreValidationError(
+                "carry-forward predecessor identity and specification digest must be paired"
+            )
+        if self.terminal_facts is not None and type(self.terminal_facts) is not TerminalTaskFacts:
+            if isinstance(self.terminal_facts, Mapping):
+                object.__setattr__(
+                    self,
+                    "terminal_facts",
+                    TerminalTaskFacts.from_dict(self.terminal_facts),
+                )
+            else:
+                raise TaskStoreValidationError("terminal task facts are invalid")
+        if self.terminal_facts is not None:
+            if (
+                self.predecessor_identity is None
+                and self.current_operation_id is None
+            ):
+                raise TaskStoreValidationError(
+                    "terminal task facts require a current operation or predecessor identity"
+                )
+            if self.terminal_facts.task_status is not self.task.status:
+                raise TaskStoreValidationError(
+                    "terminal task facts status does not match task status"
+                )
+        if type(self.cumulative_budget) is not BudgetVector:
+            if isinstance(self.cumulative_budget, Mapping):
+                object.__setattr__(
+                    self,
+                    "cumulative_budget",
+                    BudgetVector.from_dict(self.cumulative_budget),
+                )
+            else:
+                raise TaskStoreValidationError("cumulative task budget is invalid")
         if self.task.status is TaskStatus.RUNNING:
             if (
                 self.current_operation_id is None
@@ -2649,6 +2958,20 @@ class TaskSnapshot:
             "last_reason_code": self.last_reason_code,
             "last_error_category": self.last_error_category,
             "last_diagnostic": self.last_diagnostic,
+            "predecessor_identity": (
+                {
+                    "plan_id": self.predecessor_identity.plan_revision_id.plan_id.value,
+                    "plan_revision": self.predecessor_identity.plan_revision_id.revision,
+                    "task_id": self.predecessor_identity.task_id.value,
+                }
+                if self.predecessor_identity is not None
+                else None
+            ),
+            "predecessor_spec_digest": self.predecessor_spec_digest,
+            "terminal_facts": (
+                self.terminal_facts.to_dict() if self.terminal_facts is not None else None
+            ),
+            "cumulative_budget": self.cumulative_budget.to_dict(),
         }
 
     @classmethod
@@ -2670,11 +2993,28 @@ class TaskSnapshot:
                     "last_diagnostic",
                 }
             ),
+            optional=frozenset(
+                {
+                    "predecessor_identity",
+                    "predecessor_spec_digest",
+                    "terminal_facts",
+                    "cumulative_budget",
+                }
+            ),
             label="task snapshot",
         )
         if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
             raise TaskStoreValidationError("unsupported task snapshot schema version")
         raw_expiry = normalized["lease_expires_at"]
+        raw_predecessor = normalized.get("predecessor_identity")
+        if raw_predecessor is not None and not isinstance(raw_predecessor, Mapping):
+            raise TaskStoreValidationError("predecessor task identity must be an object")
+        raw_facts = normalized.get("terminal_facts")
+        if raw_facts is not None and not isinstance(raw_facts, Mapping):
+            raise TaskStoreValidationError("terminal task facts must be an object")
+        raw_budget = normalized.get("cumulative_budget")
+        if raw_budget is not None and not isinstance(raw_budget, Mapping):
+            raise TaskStoreValidationError("cumulative task budget must be an object")
         return cls(
             task=Task.from_dict(_as_mapping(normalized["task"], "task")),
             attempt_number=cast(int, normalized["attempt_number"]),
@@ -2693,7 +3033,38 @@ class TaskSnapshot:
             last_reason_code=cast(str | None, normalized["last_reason_code"]),
             last_error_category=cast(str | None, normalized["last_error_category"]),
             last_diagnostic=cast(str | None, normalized["last_diagnostic"]),
+            predecessor_identity=(
+                TaskIdentity(
+                    PlanRevisionId(
+                        PlanId(cast(str, raw_predecessor["plan_id"])),
+                        cast(int, raw_predecessor["plan_revision"]),
+                    ),
+                    TaskId(cast(str, raw_predecessor["task_id"])),
+                )
+                if raw_predecessor is not None
+                else None
+            ),
+            predecessor_spec_digest=cast(
+                str | None,
+                normalized.get("predecessor_spec_digest"),
+            ),
+            terminal_facts=(
+                TerminalTaskFacts.from_dict(raw_facts)
+                if raw_facts is not None
+                else None
+            ),
+            cumulative_budget=(
+                BudgetVector.from_dict(raw_budget)
+                if raw_budget is not None
+                else BudgetVector()
+            ),
         )
+
+    @property
+    def cumulative_attempts(self) -> int:
+        """Return the logical task attempt count carried across revisions."""
+
+        return self.attempt_number
 
 
 @dataclass(frozen=True, slots=True)
@@ -3196,6 +3567,81 @@ class TaskStoreSnapshot:
         object.__setattr__(self, "expired_operation_ids", normalized_expired)
         task_map = {item.identity: item for item in self.tasks}
         operations_by_id = {item.operation_id: item for item in self.operations}
+        carried_statuses = {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+            TaskStatus.BLOCKED,
+            TaskStatus.STALE,
+        }
+        for task in self.tasks:
+            if task.predecessor_identity is None:
+                if task.predecessor_spec_digest is not None:
+                    raise TaskStoreCorruptError(
+                        "task carry-forward fields are incomplete"
+                    )
+                if task.terminal_facts is not None:
+                    if task.status not in carried_statuses or task.current_operation_id is None:
+                        raise TaskStoreCorruptError(
+                            "terminal task facts are not bound to a current operation"
+                        )
+                    if task.terminal_facts.operation_id != task.current_operation_id:
+                        raise TaskStoreCorruptError(
+                            "terminal task facts operation identity does not match task"
+                        )
+                    if (
+                        task.status is TaskStatus.SUCCEEDED
+                        and not task.terminal_facts.is_clean_success
+                    ):
+                        raise TaskStoreCorruptError(
+                            "succeeded task lacks clean terminal facts"
+                        )
+                    operation = operations_by_id.get(task.current_operation_id)
+                    if operation is not None:
+                        if task.terminal_facts != TerminalTaskFacts.from_operation(
+                            task.status,
+                            operation,
+                        ):
+                            raise TaskStoreCorruptError(
+                                "terminal task facts do not match retained operation"
+                            )
+                    elif task.current_operation_id not in normalized_expired:
+                        raise TaskStoreCorruptError(
+                            "terminal task facts operation is neither retained nor expired"
+                        )
+                if task.current_operation_id is None and task.status in carried_statuses:
+                    raise TaskStoreCorruptError(
+                        "non-running terminal task lacks carry-forward facts"
+                    )
+                continue
+            predecessor = task.predecessor_identity
+            if (
+                predecessor.plan_revision_id.plan_id != plan_revision_id.plan_id
+                or predecessor.plan_revision_id.revision >= plan_revision_id.revision
+                or predecessor.task_id != task.task_id
+            ):
+                raise TaskStoreIdentityError(
+                    "task predecessor identity is outside the plan lineage"
+                )
+            if task.predecessor_spec_digest != compute_task_spec_digest(task.task.spec):
+                raise TaskStoreCorruptError(
+                    "task predecessor specification digest does not match its specification"
+                )
+            if task.terminal_facts is None:
+                raise TaskStoreCorruptError("carried task lacks terminal facts")
+            if task.status not in carried_statuses:
+                raise TaskStoreCorruptError("carried task status is not a recovery status")
+            if task.current_operation_id is not None:
+                raise TaskStoreCorruptError("carried task cannot retain a current operation")
+            if task.terminal_facts.operation_id is None:
+                raise TaskStoreCorruptError("carried task terminal facts lack operation identity")
+            if (
+                task.status is TaskStatus.SUCCEEDED
+                and not task.terminal_facts.is_clean_success
+            ):
+                raise TaskStoreCorruptError("carried succeeded task lacks clean terminal facts")
+            if task.terminal_facts.task_status is not task.status:
+                raise TaskStoreCorruptError("carried terminal facts do not match task status")
         allowed_statuses = {
             TaskStatus.SUCCEEDED: {OperationStatus.SUCCEEDED},
             TaskStatus.FAILED: {OperationStatus.FAILED, OperationStatus.CANCELLED},
@@ -3668,11 +4114,59 @@ def classify_stale_recovery(outcome: OperationOutcome) -> StaleRecoveryDecision:
 class TaskStore(Protocol):
     """Provider-neutral exact-scope task persistence and ownership contract."""
 
+    def begin_initial_planning(
+        self,
+        plan_id: PlanId,
+        *,
+        budget: BudgetSnapshot | None = None,
+    ) -> BudgetSnapshot: ...
+
+    def load_initial_planning_budget(self, plan_id: PlanId) -> BudgetSnapshot: ...
+
+    def reserve_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation: BudgetReservation,
+    ) -> BudgetSnapshot: ...
+
+    def settle_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation_id: ReservationId,
+        state: BudgetReservationState,
+        *,
+        observed_units: int | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        reason_code: str | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        budget_exceeded: bool = False,
+        proven_no_effect: bool = False,
+    ) -> BudgetSnapshot: ...
+
+    def commit_initial_plan(
+        self,
+        plan_id: PlanId,
+        plan: PlanRevision,
+    ) -> TaskStoreSnapshot: ...
+
     def create_plan(
         self,
         plan: PlanRevision,
         *,
         budget: BudgetSnapshot | None = None,
+    ) -> TaskStoreSnapshot: ...
+
+    def admit_replan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_plan: PlanRevision,
+        *,
+        expected_snapshot_revision: int,
+        tasks: tuple[TaskSnapshot, ...],
+        replan_reservation: BudgetReservation,
     ) -> TaskStoreSnapshot: ...
 
     def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot: ...
@@ -4361,6 +4855,13 @@ def _finish_accepted_operation(
         completed_at=now,
         outcome=outcome,
     )
+    task_replacement = replace(
+        task_replacement,
+        terminal_facts=TerminalTaskFacts.from_operation(
+            TaskStatus.CANCELLED,
+            operation_replacement,
+        ),
+    )
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     budget = current.budget.settle(
         operation.reservation_id,
@@ -4496,6 +4997,13 @@ def _finish_running_operation(
         completed_at=now,
         outcome=effective_outcome,
     )
+    task_replacement = replace(
+        task_replacement,
+        terminal_facts=TerminalTaskFacts.from_operation(
+            effective_task_status,
+            operation_replacement,
+        ),
+    )
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     candidate = _candidate_snapshot(
         current,
@@ -4560,6 +5068,7 @@ def _apply_task_transition(
         task,
         task=new_task,
         current_operation_id=None if status is TaskStatus.READY else task.current_operation_id,
+        terminal_facts=None if status is TaskStatus.READY else task.terminal_facts,
         last_reason_code=reason.value,
         last_error_category=None,
         last_diagnostic=None,
@@ -4860,6 +5369,13 @@ def _expire_lease(
         completed_at=now,
         outcome=_expired_running_outcome(),
     )
+    task_replacement = replace(
+        task_replacement,
+        terminal_facts=TerminalTaskFacts.from_operation(
+            TaskStatus.STALE,
+            operation_replacement,
+        ),
+    )
     if operation.reservation_id is None:
         raise TaskStoreCorruptError("running operation is missing its reservation")
     budget = current.budget.settle(
@@ -4990,6 +5506,13 @@ def _recover_uncertain_operation(
             completed_at=now,
             outcome=outcome,
         )
+        task_replacement = replace(
+            task_replacement,
+            terminal_facts=TerminalTaskFacts.from_operation(
+                TaskStatus.BLOCKED,
+                operation_replacement,
+            ),
+        )
         budget = current.budget.settle(
             operation.reservation_id,
             BudgetReservationState.UNRESOLVED,
@@ -5042,6 +5565,13 @@ def _recover_uncertain_operation(
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
         outcome=outcome,
+    )
+    task_replacement = replace(
+        task_replacement,
+        terminal_facts=TerminalTaskFacts.from_operation(
+            TaskStatus.BLOCKED,
+            operation_replacement,
+        ),
     )
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     budget = current.budget.settle(
@@ -5140,6 +5670,11 @@ def _recover_stale_task(
         task,
         task=new_task,
         current_operation_id=(None if target is TaskStatus.READY else task.current_operation_id),
+        terminal_facts=(
+            None
+            if target is TaskStatus.READY
+            else TerminalTaskFacts.from_operation(target, operation)
+        ),
         last_reason_code=decision.reason_code,
         last_error_category=decision.outcome.error_category,
         last_diagnostic=decision.outcome.diagnostic,
@@ -5291,6 +5826,225 @@ def _validate_plan_budget(plan: PlanRevision, budget: BudgetSnapshot) -> None:
         raise TaskBudgetError("dependency edge budget is exhausted")
 
 
+def _validate_replan_tasks(
+    successor_plan: PlanRevision,
+    tasks: tuple[TaskSnapshot, ...],
+) -> tuple[TaskSnapshot, ...]:
+    if not isinstance(tasks, tuple) or not all(
+        isinstance(item, TaskSnapshot) for item in tasks
+    ):
+        raise TaskStoreValidationError("successor tasks must be a tuple of TaskSnapshot")
+    canonical_tasks = tuple(
+        item
+        if type(item) is TaskSnapshot
+        else TaskSnapshot.from_dict(item.to_dict())
+        for item in tasks
+    )
+    if tuple(item.task_id for item in canonical_tasks) != successor_plan.task_ids:
+        raise TaskStoreIdentityError("successor task identities do not match successor plan")
+    if any(item.plan_revision_id != successor_plan.revision_id for item in canonical_tasks):
+        raise TaskStoreIdentityError("successor task is outside the successor plan scope")
+    return canonical_tasks
+
+
+def _validate_replan_reservation(reservation: BudgetReservation) -> BudgetReservation:
+    if not isinstance(reservation, BudgetReservation):
+        raise TaskStoreValidationError("replan reservation must be a BudgetReservation")
+    canonical = (
+        reservation
+        if type(reservation) is BudgetReservation
+        else BudgetReservation.from_dict(reservation.to_dict())
+    )
+    if canonical.state is not BudgetReservationState.RESERVED:
+        raise TaskStoreValidationError("replan reservation must start in reserved state")
+    if canonical.operation_id is not None or canonical.attempt_number is not None:
+        raise TaskStoreValidationError("replan reservation cannot be operation-linked")
+    if canonical.consumer_kind != BudgetConsumerKind.REPLAN.value:
+        raise TaskStoreValidationError("replan reservation has the wrong consumer kind")
+    if canonical.requires_usage:
+        raise TaskStoreValidationError("replan reservation cannot require provider usage")
+    dimensions = canonical.reserved_dimensions
+    if (
+        dimensions.replans != 1
+        or any(
+            value != 0
+            for value in (
+                dimensions.plan_tasks,
+                dimensions.dependency_edges,
+                dimensions.active_operations,
+                dimensions.attempts,
+                dimensions.model_requests,
+                dimensions.reflections,
+                dimensions.input_tokens,
+                dimensions.output_tokens,
+                dimensions.total_tokens,
+                dimensions.cost,
+            )
+        )
+    ):
+        raise TaskStoreValidationError(
+            "replan reservation must reserve exactly one replan dimension"
+        )
+    return canonical
+
+
+def _prepare_replan_snapshot(
+    current: TaskStoreSnapshot,
+    successor_plan: PlanRevision,
+    *,
+    expected_snapshot_revision: int,
+    tasks: tuple[TaskSnapshot, ...],
+    replan_reservation: BudgetReservation,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> TaskStoreSnapshot:
+    if not isinstance(successor_plan, PlanRevision):
+        raise TaskStoreValidationError("successor plan must be a PlanRevision")
+    successor_plan = _canonical_plan(successor_plan)
+    expected_snapshot_revision = _require_int(
+        "expected predecessor snapshot revision",
+        expected_snapshot_revision,
+        minimum=0,
+    )
+    if current.revision != expected_snapshot_revision:
+        raise TaskStoreConflictError(
+            "predecessor snapshot revision conflict: "
+            f"expected {expected_snapshot_revision}, found {current.revision}"
+        )
+    if successor_plan.plan_id != current.plan.plan_id:
+        raise TaskStoreIdentityError("successor plan must keep the predecessor plan ID")
+    if successor_plan.revision != current.plan.revision + 1:
+        raise TaskStoreConflictError("successor plan revision must increment by one")
+    if successor_plan.predecessor_revision_id != current.plan_revision_id:
+        raise TaskStoreIdentityError(
+            "successor plan predecessor does not match the requested revision"
+        )
+    if successor_plan.replan_reason is None:
+        raise TaskStoreValidationError("successor plan requires a bounded replan reason")
+    if any(
+        operation.status in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}
+        for operation in current.operations
+    ):
+        raise TaskStoreConflictError("cannot replan while an operation is in flight")
+    canonical_tasks = _validate_replan_tasks(successor_plan, tasks)
+    reservation = _validate_replan_reservation(replan_reservation)
+    _validate_plan_budget(successor_plan, current.budget)
+    now = _clock_now(clock)
+    budget = current.budget.reserve(reservation, now=now)
+    budget = budget.settle(
+        reservation.reservation_id,
+        BudgetReservationState.COMMITTED,
+        observed_units=0,
+        reason_code="replan_admitted",
+        now=now,
+    )
+    budget = replace(
+        budget,
+        admitted_dimensions=BudgetVector(
+            plan_tasks=len(successor_plan.tasks),
+            dependency_edges=sum(len(task.dependencies) for task in successor_plan.tasks),
+        ),
+        committed_dimensions=BudgetVector(),
+        reserved_dimensions=BudgetVector(),
+        unresolved_dimensions=BudgetVector(),
+        unmeasured_dimensions=(),
+    )
+    successor = TaskStoreSnapshot(
+        plan=successor_plan,
+        tasks=canonical_tasks,
+        operations=(),
+        attempts=(),
+        budget=budget,
+        revision=0,
+        next_operation_sequence=current.next_operation_sequence,
+        expired_operation_ids=(),
+    )
+    _validate_snapshot_limits(successor, limits)
+    return successor
+
+
+def _prepare_initial_planning_budget(
+    budget: BudgetSnapshot | None,
+    *,
+    clock: Clock,
+) -> BudgetSnapshot:
+    initial = budget if budget is not None else BudgetSnapshot()
+    if not isinstance(initial, BudgetSnapshot):
+        raise TaskStoreValidationError("initial planning budget must be a BudgetSnapshot")
+    if (
+        initial.started_at is None
+        and initial.limits.max_wall_clock_seconds is not None
+    ):
+        initial = replace(initial, started_at=_clock_now(clock))
+    return replace(
+        initial,
+        admitted_dimensions=BudgetVector(),
+        committed_dimensions=BudgetVector(),
+        reserved_dimensions=BudgetVector(),
+        unresolved_dimensions=BudgetVector(),
+        unmeasured_dimensions=(),
+    )
+
+
+def _validate_initial_planning_budget_limits(
+    budget: BudgetSnapshot,
+    *,
+    limits: TaskStoreLimits,
+) -> None:
+    if len(budget.reservations) > limits.max_reservations:
+        raise TaskStoreValidationError("budget reservation history exceeds its bound")
+    payload = _json_dumps(budget.to_dict(), "initial planning budget")
+    if len(payload.encode("utf-8")) > limits.max_snapshot_json_bytes:
+        raise TaskStoreValidationError("initial planning budget exceeds serialized byte bound")
+
+
+def _require_matching_initial_budget(
+    existing: BudgetSnapshot,
+    supplied: BudgetSnapshot | None,
+) -> None:
+    if supplied is None:
+        return
+    if not isinstance(supplied, BudgetSnapshot):
+        raise TaskStoreValidationError("initial planning budget must be a BudgetSnapshot")
+    if (
+        existing.capacity_units != supplied.capacity_units
+        or existing.limits != supplied.limits
+    ):
+        raise TaskStoreConflictError(
+            "initial planning budget does not match the existing plan scope"
+        )
+
+
+def _build_initial_plan_snapshot(
+    plan: PlanRevision,
+    budget: BudgetSnapshot,
+    *,
+    limits: TaskStoreLimits,
+) -> TaskStoreSnapshot:
+    canonical_plan = _canonical_plan(plan)
+    if not isinstance(budget, BudgetSnapshot):
+        raise TaskStoreValidationError("initial planning budget must be a BudgetSnapshot")
+    _validate_plan_budget(canonical_plan, budget)
+    initial_budget = replace(
+        budget,
+        admitted_dimensions=BudgetVector(
+            plan_tasks=len(canonical_plan.tasks),
+            dependency_edges=sum(len(task.dependencies) for task in canonical_plan.tasks),
+        ),
+        committed_dimensions=BudgetVector(),
+        reserved_dimensions=BudgetVector(),
+        unresolved_dimensions=BudgetVector(),
+        unmeasured_dimensions=(),
+    )
+    snapshot = TaskStoreSnapshot(
+        plan=canonical_plan,
+        tasks=tuple(TaskSnapshot(task) for task in canonical_plan.initial_tasks()),
+        budget=initial_budget,
+    )
+    _validate_snapshot_limits(snapshot, limits)
+    return snapshot
+
+
 class _TaskStoreOperations:
     """Shared validation and mutation API for both concrete adapters."""
 
@@ -5339,6 +6093,17 @@ class _TaskStoreOperations:
         return self._create(initial)
 
     def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
+        raise NotImplementedError
+
+    def admit_replan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_plan: PlanRevision,
+        *,
+        expected_snapshot_revision: int,
+        tasks: tuple[TaskSnapshot, ...],
+        replan_reservation: BudgetReservation,
+    ) -> TaskStoreSnapshot:
         raise NotImplementedError
 
     def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
@@ -5671,7 +6436,129 @@ class InMemoryTaskStore(_TaskStoreOperations):
         self._limits = limits or TaskStoreLimits()
         self._clock = clock or _utc_now
         self._snapshots: dict[PlanRevisionId, TaskStoreSnapshot] = {}
+        self._current_revisions: dict[PlanId, PlanRevisionId] = {}
+        self._initial_planning_budgets: dict[PlanId, BudgetSnapshot] = {}
         self._lock = Lock()
+
+    def begin_initial_planning(
+        self,
+        plan_id: PlanId,
+        *,
+        budget: BudgetSnapshot | None = None,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        with self._lock:
+            if plan_id in self._current_revisions:
+                raise TaskStoreConflictError("plan identity already exists")
+            existing = self._initial_planning_budgets.get(plan_id)
+            if existing is not None:
+                _require_matching_initial_budget(existing, budget)
+                return existing
+            initial = _prepare_initial_planning_budget(budget, clock=self._clock)
+            _validate_initial_planning_budget_limits(initial, limits=self._limits)
+            self._initial_planning_budgets[plan_id] = initial
+            return initial
+
+    def load_initial_planning_budget(self, plan_id: PlanId) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        with self._lock:
+            budget = self._initial_planning_budgets.get(plan_id)
+            if budget is None:
+                raise TaskPlanNotFoundError(
+                    "initial planning budget is not present for the requested plan"
+                )
+            return budget
+
+    def reserve_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation: BudgetReservation,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskStoreValidationError(
+                "initial planning reservation must be a BudgetReservation"
+            )
+        with self._lock:
+            if plan_id in self._current_revisions:
+                raise TaskStoreConflictError("plan identity already exists")
+            current = self._initial_planning_budgets.get(plan_id)
+            if current is None:
+                raise TaskPlanNotFoundError(
+                    "initial planning budget is not present for the requested plan"
+                )
+            updated = current.reserve(reservation, now=_clock_now(self._clock))
+            self._initial_planning_budgets[plan_id] = updated
+            return updated
+
+    def settle_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation_id: ReservationId,
+        state: BudgetReservationState,
+        *,
+        observed_units: int | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        reason_code: str | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        budget_exceeded: bool = False,
+        proven_no_effect: bool = False,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        with self._lock:
+            if plan_id in self._current_revisions:
+                raise TaskStoreConflictError("plan identity already exists")
+            current = self._initial_planning_budgets.get(plan_id)
+            if current is None:
+                raise TaskPlanNotFoundError(
+                    "initial planning budget is not present for the requested plan"
+                )
+            updated = current.settle(
+                reservation_id,
+                state,
+                observed_units=observed_units,
+                observed_usage=observed_usage,
+                reason_code=reason_code,
+                meter_identity=meter_identity,
+                pricing_identity=pricing_identity,
+                unmeasured_dimensions=unmeasured_dimensions,
+                budget_unmeasured=budget_unmeasured,
+                budget_exceeded=budget_exceeded,
+                proven_no_effect=proven_no_effect,
+                now=_clock_now(self._clock),
+            )
+            self._initial_planning_budgets[plan_id] = updated
+            return updated
+
+    def commit_initial_plan(
+        self,
+        plan_id: PlanId,
+        plan: PlanRevision,
+    ) -> TaskStoreSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        canonical_plan = _canonical_plan(plan)
+        if canonical_plan.plan_id != plan_id:
+            raise TaskStoreIdentityError("initial plan ID does not match its planning scope")
+        with self._lock:
+            if plan_id in self._current_revisions:
+                raise TaskStoreConflictError("plan identity already exists")
+            budget = self._initial_planning_budgets.get(plan_id)
+            if budget is None:
+                raise TaskPlanNotFoundError(
+                    "initial planning budget is not present for the requested plan"
+                )
+            snapshot = _build_initial_plan_snapshot(
+                canonical_plan,
+                budget,
+                limits=self._limits,
+            )
+            self._snapshots[snapshot.plan_revision_id] = snapshot
+            self._current_revisions[plan_id] = snapshot.plan_revision_id
+            del self._initial_planning_budgets[plan_id]
+            return snapshot
 
     def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
         _validate_snapshot_limits(snapshot, self._limits)
@@ -5679,8 +6566,48 @@ class InMemoryTaskStore(_TaskStoreOperations):
             scope = snapshot.plan_revision_id
             if scope in self._snapshots:
                 raise TaskStoreConflictError("plan revision identity already exists")
+            if scope.plan_id in self._initial_planning_budgets:
+                raise TaskStoreConflictError(
+                    "plan identity has an unfinished initial planning scope"
+                )
             self._snapshots[scope] = snapshot
+            current = self._current_revisions.get(scope.plan_id)
+            if current is None or scope.revision > current.revision:
+                self._current_revisions[scope.plan_id] = scope
             return snapshot
+
+    def admit_replan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_plan: PlanRevision,
+        *,
+        expected_snapshot_revision: int,
+        tasks: tuple[TaskSnapshot, ...],
+        replan_reservation: BudgetReservation,
+    ) -> TaskStoreSnapshot:
+        predecessor_scope = _canonical_plan_revision_id(predecessor_revision_id)
+        successor_scope = _canonical_plan(successor_plan).revision_id
+        with self._lock:
+            current_scope = self._current_revisions.get(predecessor_scope.plan_id)
+            if current_scope != predecessor_scope:
+                raise TaskStoreConflictError("predecessor plan revision is no longer current")
+            current = self._snapshots.get(predecessor_scope)
+            if current is None:
+                raise TaskPlanNotFoundError("requested predecessor plan revision is not present")
+            if successor_scope in self._snapshots:
+                raise TaskStoreConflictError("successor plan revision identity already exists")
+            successor = _prepare_replan_snapshot(
+                current,
+                successor_plan,
+                expected_snapshot_revision=expected_snapshot_revision,
+                tasks=tasks,
+                replan_reservation=replan_reservation,
+                clock=self._clock,
+                limits=self._limits,
+            )
+            self._snapshots[successor_scope] = successor
+            self._current_revisions[predecessor_scope.plan_id] = successor_scope
+            return successor
 
     def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
         scope = _canonical_plan_revision_id(plan_revision_id)
@@ -5764,6 +6691,248 @@ class SqliteTaskStore(_TaskStoreOperations):
         connection.execute(f"PRAGMA busy_timeout = {max(1, int(self._timeout_seconds * 1000))}")
         return connection
 
+    def begin_initial_planning(
+        self,
+        plan_id: PlanId,
+        *,
+        budget: BudgetSnapshot | None = None,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    existing_plan = connection.execute(
+                        "SELECT 1 FROM task_plans WHERE plan_id = ? LIMIT 1",
+                        (plan_id.value,),
+                    ).fetchone()
+                    if existing_plan is not None:
+                        raise TaskStoreConflictError("plan identity already exists")
+                    existing = connection.execute(
+                        """
+                        SELECT * FROM task_initial_planning_budgets
+                        WHERE plan_id = ?
+                        """,
+                        (plan_id.value,),
+                    ).fetchone()
+                    if existing is not None:
+                        current = _load_initial_planning_budget(
+                            connection,
+                            plan_id,
+                            limits=self._limits,
+                        )
+                        _require_matching_initial_budget(current, budget)
+                        connection.commit()
+                        return current
+                    initial = _prepare_initial_planning_budget(budget, clock=self._clock)
+                    _write_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        initial,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return initial
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreConflictError("initial planning scope already exists") from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot begin initial planning scope") from exc
+
+    def load_initial_planning_budget(self, plan_id: PlanId) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN")
+                try:
+                    _verify_sqlite_schema(connection)
+                    budget = _load_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return budget
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot load initial planning budget") from exc
+
+    def reserve_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation: BudgetReservation,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        if not isinstance(reservation, BudgetReservation):
+            raise TaskStoreValidationError(
+                "initial planning reservation must be a BudgetReservation"
+            )
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    existing_plan = connection.execute(
+                        "SELECT 1 FROM task_plans WHERE plan_id = ? LIMIT 1",
+                        (plan_id.value,),
+                    ).fetchone()
+                    if existing_plan is not None:
+                        raise TaskStoreConflictError("plan identity already exists")
+                    current = _load_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        limits=self._limits,
+                    )
+                    updated = current.reserve(reservation, now=_clock_now(self._clock))
+                    _replace_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        updated,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return updated
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreCorruptError(
+                "initial planning budget constraints are inconsistent"
+            ) from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot reserve initial planning budget") from exc
+
+    def settle_initial_planning_budget(
+        self,
+        plan_id: PlanId,
+        reservation_id: ReservationId,
+        state: BudgetReservationState,
+        *,
+        observed_units: int | None = None,
+        observed_usage: UsageMeasurement | None = None,
+        reason_code: str | None = None,
+        meter_identity: str | None = None,
+        pricing_identity: str | None = None,
+        unmeasured_dimensions: tuple[BudgetDimension, ...] = (),
+        budget_unmeasured: bool = False,
+        budget_exceeded: bool = False,
+        proven_no_effect: bool = False,
+    ) -> BudgetSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    existing_plan = connection.execute(
+                        "SELECT 1 FROM task_plans WHERE plan_id = ? LIMIT 1",
+                        (plan_id.value,),
+                    ).fetchone()
+                    if existing_plan is not None:
+                        raise TaskStoreConflictError("plan identity already exists")
+                    current = _load_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        limits=self._limits,
+                    )
+                    updated = current.settle(
+                        reservation_id,
+                        state,
+                        observed_units=observed_units,
+                        observed_usage=observed_usage,
+                        reason_code=reason_code,
+                        meter_identity=meter_identity,
+                        pricing_identity=pricing_identity,
+                        unmeasured_dimensions=unmeasured_dimensions,
+                        budget_unmeasured=budget_unmeasured,
+                        budget_exceeded=budget_exceeded,
+                        proven_no_effect=proven_no_effect,
+                        now=_clock_now(self._clock),
+                    )
+                    _replace_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        updated,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return updated
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot settle initial planning budget") from exc
+
+    def commit_initial_plan(
+        self,
+        plan_id: PlanId,
+        plan: PlanRevision,
+    ) -> TaskStoreSnapshot:
+        plan_id = _canonical_plan_id(plan_id)
+        canonical_plan = _canonical_plan(plan)
+        if canonical_plan.plan_id != plan_id:
+            raise TaskStoreIdentityError("initial plan ID does not match its planning scope")
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    existing_plan = connection.execute(
+                        "SELECT 1 FROM task_plans WHERE plan_id = ? LIMIT 1",
+                        (plan_id.value,),
+                    ).fetchone()
+                    if existing_plan is not None:
+                        raise TaskStoreConflictError("plan identity already exists")
+                    budget = _load_initial_planning_budget(
+                        connection,
+                        plan_id,
+                        limits=self._limits,
+                    )
+                    snapshot = _build_initial_plan_snapshot(
+                        canonical_plan,
+                        budget,
+                        limits=self._limits,
+                    )
+                    _write_sqlite_snapshot(
+                        connection,
+                        snapshot,
+                        limits=self._limits,
+                    )
+                    deleted = connection.execute(
+                        "DELETE FROM task_initial_planning_budgets WHERE plan_id = ?",
+                        (plan_id.value,),
+                    )
+                    if deleted.rowcount != 1:
+                        raise TaskStoreCorruptError(
+                            "initial planning budget row disappeared during plan commit"
+                        )
+                    connection.commit()
+                    return snapshot
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreCorruptError(
+                "initial planning plan constraints are inconsistent"
+            ) from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot commit initial planning plan") from exc
+
     def _create(self, snapshot: TaskStoreSnapshot) -> TaskStoreSnapshot:
         _validate_snapshot_limits(snapshot, self._limits)
         try:
@@ -5783,6 +6952,18 @@ class SqliteTaskStore(_TaskStoreOperations):
                     ).fetchone()
                     if existing is not None:
                         raise TaskStoreConflictError("plan revision identity already exists")
+                    pending = connection.execute(
+                        """
+                        SELECT 1 FROM task_initial_planning_budgets
+                        WHERE plan_id = ?
+                        LIMIT 1
+                        """,
+                        (snapshot.plan.plan_id.value,),
+                    ).fetchone()
+                    if pending is not None:
+                        raise TaskStoreConflictError(
+                            "plan identity has an unfinished initial planning scope"
+                        )
                     _write_sqlite_snapshot(
                         connection,
                         snapshot,
@@ -5799,6 +6980,83 @@ class SqliteTaskStore(_TaskStoreOperations):
             raise TaskStoreCorruptError("task database constraints are inconsistent") from exc
         except (OSError, sqlite3.DatabaseError) as exc:
             raise TaskStoreError("cannot create task plan") from exc
+
+    def admit_replan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_plan: PlanRevision,
+        *,
+        expected_snapshot_revision: int,
+        tasks: tuple[TaskSnapshot, ...],
+        replan_reservation: BudgetReservation,
+    ) -> TaskStoreSnapshot:
+        predecessor_scope = _canonical_plan_revision_id(predecessor_revision_id)
+        successor_plan = _canonical_plan(successor_plan)
+        successor_scope = successor_plan.revision_id
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    _verify_sqlite_schema(connection)
+                    current_row = connection.execute(
+                        """
+                        SELECT MAX(plan_revision) AS current_revision
+                        FROM task_plans
+                        WHERE plan_id = ?
+                        """,
+                        (predecessor_scope.plan_id.value,),
+                    ).fetchone()
+                    if (
+                        current_row is None
+                        or current_row["current_revision"] is None
+                        or current_row["current_revision"] != predecessor_scope.revision
+                    ):
+                        raise TaskStoreConflictError(
+                            "predecessor plan revision is no longer current"
+                        )
+                    existing = connection.execute(
+                        """
+                        SELECT 1 FROM task_plans
+                        WHERE plan_id = ? AND plan_revision = ?
+                        """,
+                        (successor_scope.plan_id.value, successor_scope.revision),
+                    ).fetchone()
+                    if existing is not None:
+                        raise TaskStoreConflictError(
+                            "successor plan revision identity already exists"
+                        )
+                    current = _load_sqlite_snapshot(
+                        connection,
+                        predecessor_scope,
+                        limits=self._limits,
+                    )
+                    successor = _prepare_replan_snapshot(
+                        current,
+                        successor_plan,
+                        expected_snapshot_revision=expected_snapshot_revision,
+                        tasks=tasks,
+                        replan_reservation=replan_reservation,
+                        clock=self._clock,
+                        limits=self._limits,
+                    )
+                    _write_sqlite_snapshot(
+                        connection,
+                        successor,
+                        limits=self._limits,
+                    )
+                    connection.commit()
+                    return successor
+                except BaseException:
+                    connection.rollback()
+                    raise
+        except TaskStoreError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise TaskStoreCorruptError(
+                "task database constraints are inconsistent during replan"
+            ) from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise TaskStoreError("cannot admit task plan replan") from exc
 
     def load_snapshot(self, plan_revision_id: PlanRevisionId) -> TaskStoreSnapshot:
         scope = _canonical_plan_revision_id(plan_revision_id)
@@ -5867,6 +7125,14 @@ _SQLITE_TABLE_SHAPES: Final[
         (
             ("key", "TEXT", 0, 1),
             ("value", "INTEGER", 1, 0),
+        ),
+    ),
+    (
+        "task_initial_planning_budgets",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("budget_json", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
         ),
     ),
     (
@@ -5955,6 +7221,13 @@ def _initialize_sqlite_schema(connection: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS task_store_metadata (
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_initial_planning_budgets (
+            plan_id TEXT NOT NULL PRIMARY KEY,
+            budget_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL
         )
         """,
         """
@@ -6129,6 +7402,89 @@ def _row_scope_matches(
         raise TaskStoreIdentityError(f"{label} row is outside the requested plan scope")
 
 
+def _load_initial_planning_budget(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    *,
+    limits: TaskStoreLimits,
+) -> BudgetSnapshot:
+    plan_id = _canonical_plan_id(plan_id)
+    row = connection.execute(
+        """
+        SELECT * FROM task_initial_planning_budgets
+        WHERE plan_id = ?
+        """,
+        (plan_id.value,),
+    ).fetchone()
+    if row is None:
+        raise TaskPlanNotFoundError(
+            "initial planning budget is not present for the requested plan"
+        )
+    _row_schema_version(row, "initial planning budget")
+    try:
+        budget = BudgetSnapshot.from_dict(
+            _json_loads(
+                row["budget_json"],
+                "initial planning budget",
+                maximum_bytes=limits.max_snapshot_json_bytes,
+            )
+        )
+    except TaskStoreError:
+        raise
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise TaskStoreCorruptError("initial planning budget row is invalid") from exc
+    return budget
+
+
+def _write_initial_planning_budget(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    budget: BudgetSnapshot,
+    *,
+    limits: TaskStoreLimits,
+) -> None:
+    plan_id = _canonical_plan_id(plan_id)
+    if not isinstance(budget, BudgetSnapshot):
+        raise TaskStoreValidationError("initial planning budget must be a BudgetSnapshot")
+    _validate_initial_planning_budget_limits(budget, limits=limits)
+    payload = _json_dumps(budget.to_dict(), "initial planning budget")
+    if len(payload.encode("utf-8")) > limits.max_snapshot_json_bytes:
+        raise TaskStoreValidationError("initial planning budget exceeds serialized byte bound")
+    connection.execute(
+        """
+        INSERT INTO task_initial_planning_budgets(plan_id, budget_json, schema_version)
+        VALUES (?, ?, ?)
+        """,
+        (plan_id.value, payload, TASK_SNAPSHOT_SCHEMA_VERSION),
+    )
+
+
+def _replace_initial_planning_budget(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    budget: BudgetSnapshot,
+    *,
+    limits: TaskStoreLimits,
+) -> None:
+    plan_id = _canonical_plan_id(plan_id)
+    if not isinstance(budget, BudgetSnapshot):
+        raise TaskStoreValidationError("initial planning budget must be a BudgetSnapshot")
+    _validate_initial_planning_budget_limits(budget, limits=limits)
+    payload = _json_dumps(budget.to_dict(), "initial planning budget")
+    if len(payload.encode("utf-8")) > limits.max_snapshot_json_bytes:
+        raise TaskStoreValidationError("initial planning budget exceeds serialized byte bound")
+    updated = connection.execute(
+        """
+        UPDATE task_initial_planning_budgets
+        SET budget_json = ?, schema_version = ?
+        WHERE plan_id = ?
+        """,
+        (payload, TASK_SNAPSHOT_SCHEMA_VERSION, plan_id.value),
+    )
+    if updated.rowcount != 1:
+        raise TaskStoreCorruptError("initial planning budget row disappeared")
+
+
 def _load_sqlite_snapshot(
     connection: sqlite3.Connection,
     scope: PlanRevisionId,
@@ -6199,6 +7555,8 @@ def _load_sqlite_snapshot(
             task = TaskSnapshot.from_dict(task_data)
         except TaskStoreIdentityError:
             raise
+        except TaskStoreValidationError as exc:
+            raise TaskStoreCorruptError("terminal task row is invalid") from exc
         except TaskStoreError:
             raise
         except (IndexError, KeyError, TypeError, ValueError) as exc:
@@ -6855,6 +8213,7 @@ __all__ = [
     "TaskStore",
     "TaskStoreLimits",
     "TaskStoreSnapshot",
+    "TerminalTaskFacts",
     "TransportCompletion",
     "UsageMeasurement",
     "UsageMeter",
