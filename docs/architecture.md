@@ -26,8 +26,11 @@ The current worktree also contains the bounded Phase 11 T4-T5 task operation pat
 budget path: a local operation scheduler, opaque polling handles, atomic task terminal settlement,
 workflow checkpoint resume, explicit durable-session adapters, hard-count reservations,
 provider-neutral observed usage, fail-closed unmeasured evidence, and the T7 provider-neutral
-planning/replan/reflection boundary. Notifications, strategy comparison, evaluation, and later
-Phase 11 checkpoints remain outside this implementation.
+planning/replan/reflection boundary, T8 cancellation/notification observability, and the T9
+versioned deterministic production-path task smoke evaluator. The T9 evaluator uses direct bounded
+predicates and does not add a second task state machine, scheduler, planner validator, or agent
+loop. Representative Phase 11 baselines, live-model quality comparison, and later checkpoints
+remain outside this implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -969,6 +972,11 @@ the runtime's model-attempt budget and defaults to three. All values are validat
 - Phase 11 T7 tests assert opt-in strategy representation, bounded proposal admission, authority
   rejection, dependency regression, safe-point and in-flight replan rejection, revision CAS,
   carry-forward identity/facts/budget, and one-shot reflection.
+- Phase 11 T9 evaluation tests assert production task application wiring, versioned case digests,
+  direct negative predicates, bounded content-free reports, deterministic fingerprints, dependency
+  and race behavior, handle polling, workflow resume, budget/usage boundaries, replan continuity,
+  and planner authority rejection. T9 is a smoke substrate and does not provide a representative
+  baseline or live quality claim.
 - Context tests assert prompt ownership, allowlisted on-demand knowledge, whole-turn trimming, tool
   pairing, structural/model summary provenance, overflow errors, deterministic context reports,
   lower-authority memory projection, atomic memory omission, RAG separation, and disabled-path
@@ -1041,10 +1049,11 @@ nondeterminism make it an unsuitable correctness gate.
   behavior. The store is unencrypted, logical forget is not forensic erase, corrected superseded
   history is not recursively erased, direct service calls do not prove human authorization, and the
   deterministic PII defense is not a complete classifier.
-- Phase 11 T4-T7 uses one local thread scheduler and cooperative cancellation. Process crashes can
+- Phase 11 T4-T9 uses one local thread scheduler and cooperative cancellation. Process crashes can
   leave an operation stale, and a lease fence cannot undo an external effect. Durable notifications,
-  strategy comparison, distributed workers, isolation, rollback, and Phase 11 production-path
-  evaluation remain unimplemented. Token/cost enforcement still depends on a trusted
+  representative strategy comparison, distributed workers, isolation, rollback, and live/production
+  quality evaluation remain unimplemented. T9 provides only a bounded deterministic
+  production-path smoke substrate. Token/cost enforcement still depends on a trusted
   provider-neutral meter; unavailable measurements remain unresolved rather than zero.
 - Encrypted sensitive-memory storage, forensic erase, persistent memory vector indexing, unconfirmed
   or automatic writes, distributed tenancy/leases, background consolidation, bulk deletion, and

@@ -9,11 +9,12 @@ within its bounded v1 coding-harness scope, and Phase 10 is complete within its 
 scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
 deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
-host/process isolation readiness. Phase 11 T4-T7 are implemented in the current worktree:
+host/process isolation readiness. Phase 11 T4-T9 are implemented in the current worktree:
 the bounded local operation/state-owner path now includes aggregate hard-count reservations,
 provider-neutral observed usage, fail-closed unmeasured evidence, opt-in planning strategies,
-safe-point replanning, and bounded reflection. Notifications, strategy comparison, later
-evaluation checkpoints, and Phase 11 release/production-readiness claims remain out of scope.
+safe-point replanning, bounded reflection, cancellation/notification observability, and a
+versioned deterministic task-control-plane smoke evaluator. Representative baseline comparison,
+later evaluation checkpoints, and Phase 11 release/production-readiness claims remain out of scope.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -458,6 +459,8 @@ src/dqagent/runtime.py Observable agent runtime and retry policy
 src/dqagent/execution.py Run identity, deadline, and cancellation context
 src/dqagent/events.py Shared agent/workflow lifecycle events
 src/dqagent/evaluation.py Behavioral case loader, runner, checks, and reports
+src/dqagent/task_evaluation.py Versioned Phase 11 task-control-plane smoke runner and reports
+src/dqagent/task_evaluation_cli.py `dqagent-task-eval` command-line entry point
 src/dqagent/context.py Prompt assembly, knowledge loading, budgets, and compaction
 src/dqagent/repository_context.py Contained instructions, skill catalog/body loading, and provenance
 src/dqagent/coding.py Production coding application and bounded run evidence
@@ -508,6 +511,7 @@ dqagent-memory-eval
 dqagent-coding-eval --mode deterministic
 dqagent-mcp-eval --mode deterministic \
   --suite evaluations/cases/phase-10-mcp-baseline-v1.json
+dqagent-task-eval --mode deterministic
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.

@@ -1,5 +1,34 @@
 # Behavioral Evaluations
 
+## Phase 11 Task Evaluation
+
+`cases/phase-11-task-smoke-v1.json` is the versioned deterministic T9 substrate for the durable
+task control plane. It contains nine focused production-path cases covering dependency ordering,
+atomic invalid-plan rejection, lease/expiry/fencing races, lost notification and handle polling,
+workflow checkpoint resume, budget exhaustion/provider retry/unknown usage, revision carry-forward,
+in-flight replan rejection, and planner authority rejection.
+
+Run it locally with:
+
+```bash
+dqagent-task-eval \
+  --mode deterministic \
+  --suite evaluations/cases/phase-11-task-smoke-v1.json \
+  --output .local/evaluations/phase-11-task-smoke-report.json
+```
+
+The runner invokes `TaskApplication` and its production task path. Deterministic fixtures replace
+only model completions, clocks, stores, operation outcomes, notification sinks, and controlled
+lease/cancellation races. The evaluator does not implement a task state machine, scheduler,
+planner validator, or agent loop. Direct predicates require bounded task, operation, lease, budget,
+workflow, replan, authority, polling, and notification evidence; missing evidence fails the case.
+
+Reports contain bounded content-free identities, status trajectories, attempt/fence evidence,
+reason codes, metrics, predicates, and observation limitations. Generated timestamps, run IDs,
+elapsed timing, and check details are excluded from the deterministic fingerprint. T9 deliberately
+does not create a representative baseline, compare live-model quality, or claim distributed,
+production, rollback, exactly-once, or process/host isolation readiness.
+
 This directory contains versioned behavioral, context, retrieval, memory, and disposable coding
 cases with committed baseline reports where a baseline has been accepted.
 Evaluations are kept separate from `tests/`: tests verify deterministic implementation contracts,

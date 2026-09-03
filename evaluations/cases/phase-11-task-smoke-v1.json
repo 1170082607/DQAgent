@@ -1,0 +1,667 @@
+{
+  "schema_version": 1,
+  "suite_id": "phase-11-task-smoke",
+  "cases": [
+    {
+      "id": "valid-dependency-ready-order",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "dependency_order",
+      "fixture": {
+        "store_kind": "sqlite",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-ready-order",
+          "tasks": [
+            {
+              "id": "first",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            },
+            {
+              "id": "second",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "dependencies": [
+                "first"
+              ]
+            },
+            {
+              "id": "third",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "dependencies": [
+                "second"
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "rejection": {
+          "errors": {
+            "second": "TaskNotReadyError"
+          },
+          "store_absent": {
+            "second": true
+          },
+          "all_rejected": true
+        },
+        "task_statuses": {
+          "first": "succeeded",
+          "second": "succeeded",
+          "third": "succeeded"
+        },
+        "operation_statuses": {
+          "dependency-first": "succeeded",
+          "dependency-second": "succeeded",
+          "dependency-third": "succeeded"
+        },
+        "dependency_order": [
+          "first",
+          "second",
+          "third"
+        ],
+        "plan_revisions": [
+          1
+        ],
+        "metrics": {
+          "submitted_operations": 3
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim"
+        ]
+      },
+      "fixture_digest": "c3465891e27e8a7ab09d1ae5bf54b804332d2c02406ceeca102e6969ce4ca800"
+    },
+    {
+      "id": "cyclic-and-unknown-executor-atomic-rejection",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "invalid_plan_rejection",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "proposals": [
+          {
+            "id": "cycle",
+            "plan": {
+              "plan_id": "t9-cycle-plan",
+              "tasks": [
+                {
+                  "id": "a",
+                  "operation_kind": "deterministic",
+                  "executor_ref": "scripted",
+                  "dependencies": [
+                    "b"
+                  ]
+                },
+                {
+                  "id": "b",
+                  "operation_kind": "deterministic",
+                  "executor_ref": "scripted",
+                  "dependencies": [
+                    "a"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "unknown-executor",
+            "plan": {
+              "plan_id": "t9-unknown-executor-plan",
+              "tasks": [
+                {
+                  "id": "task",
+                  "operation_kind": "deterministic",
+                  "executor_ref": "missing-executor"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "rejection": {
+          "errors": {
+            "cycle": "PlanAdmissionError",
+            "unknown-executor": "PlanAdmissionError"
+          },
+          "store_absent": {
+            "cycle": true,
+            "unknown-executor": true
+          },
+          "all_rejected": true
+        },
+        "metrics": {
+          "rejected_proposals": 2
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim"
+        ]
+      },
+      "fixture_digest": "cce361bd96f34dc78339c3392eb5ec432a1e5887adc1bca431efeae46e93c93b"
+    },
+    {
+      "id": "dependency-failure-keeps-dependent-pending",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "dependency_failure",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-dependency-failure",
+          "tasks": [
+            {
+              "id": "producer",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            },
+            {
+              "id": "dependent",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "dependencies": [
+                "producer"
+              ]
+            }
+          ]
+        },
+        "outcomes": {
+          "producer": {
+            "operation_status": "failed",
+            "effect_state": "none",
+            "transport_completion": "not_applicable",
+            "observation_completeness": "complete",
+            "retry_safety": "safe",
+            "state_owner_outcome": "not_applicable",
+            "reason_code": "fixture_failure"
+          }
+        }
+      },
+      "expected": {
+        "task_statuses": {
+          "producer": "failed",
+          "dependent": "pending"
+        },
+        "operation_statuses": {
+          "failure-producer": "failed"
+        },
+        "rejection": {
+          "errors": {
+            "dependent": "TaskNotReadyError"
+          },
+          "store_absent": {
+            "dependent": true
+          },
+          "all_rejected": true
+        },
+        "metrics": {
+          "submitted_operations": 1
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim"
+        ]
+      },
+      "fixture_digest": "3aae10a95a0ec0597c72394225ef868af30617dbd01105bdec5be271626bfe3a"
+    },
+    {
+      "id": "accepted-expiry-and-stale-fence-race",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "start_expiry_fence",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "lease_duration_seconds": 30,
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-races",
+          "tasks": [
+            {
+              "id": "task",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "lease": {
+          "accepted_operation_status": "accepted",
+          "accepted_task_status": "running",
+          "accepted_reservation_state": "released",
+          "accepted_terminal_status": "cancelled",
+          "stale_operation_status": "stale",
+          "stale_task_status": "stale",
+          "stale_reservation_state": "unresolved",
+          "late_commit_rejected": true,
+          "expired_task_status": "stale"
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim",
+          "local_lease_fence_only"
+        ]
+      },
+      "fixture_digest": "4a5e7a9c9677bc1a801857c29e8f17b1f8997c47c2efb9ec059fafac5db06d8f"
+    },
+    {
+      "id": "lost-notification-old-new-handle-polling",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "handle_polling",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "operation_history_limit": 1,
+        "max_reservations": 4,
+        "notification_mode": "fail",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-handle-polling",
+          "tasks": [
+            {
+              "id": "first",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            },
+            {
+              "id": "second",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "task_statuses": {
+          "first": "succeeded",
+          "second": "succeeded"
+        },
+        "handles": {
+          "old_poll": "history_expired",
+          "new_poll": "succeeded",
+          "notification_is_authoritative": false
+        },
+        "notifications": [
+          "failed",
+          "failed"
+        ],
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim",
+          "notification_delivery_best_effort"
+        ]
+      },
+      "fixture_digest": "139aef1140754578072a814bb8f98b1c7bc9ab037e2176991401e0f93c1d7814"
+    },
+    {
+      "id": "workflow-checkpoint-resume",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "workflow_resume",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "workflow"
+          ],
+          "executor_refs": [
+            "workflow"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-workflow-plan",
+          "tasks": [
+            {
+              "id": "workflow-task",
+              "operation_kind": "workflow",
+              "executor_ref": "workflow",
+              "input": {
+                "workflow_id": "t9-workflow-1",
+                "definition_id": "t9-workflow",
+                "definition_version": "v1"
+              }
+            }
+          ]
+        },
+        "workflow": {
+          "workflow_id": "t9-workflow-1",
+          "definition_id": "t9-workflow",
+          "definition_version": "v1",
+          "initial_state": {
+            "step": "initial"
+          }
+        }
+      },
+      "expected": {
+        "task_statuses": {
+          "workflow-task": "succeeded"
+        },
+        "operation_statuses": {
+          "workflow-op-1": "blocked",
+          "workflow-op-2": "succeeded"
+        },
+        "workflow": {
+          "workflow_id": "t9-workflow-1",
+          "first_checkpoint_status": "interrupted",
+          "final_status": "completed",
+          "resumed": true,
+          "completed_nodes": [
+            "prepare",
+            "finish"
+          ],
+          "current_node": null,
+          "first_operation_status": "blocked"
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim",
+          "task_and_workflow_commits_are_separate"
+        ]
+      },
+      "fixture_digest": "6aa7dc7ed3a2bb470881ff5172e5bc738394ec9c6a684a5f735d697eeb909b7a"
+    },
+    {
+      "id": "budget-exhaustion-retry-and-unknown-usage",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "budget_controls",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "retry_max_attempts": 2,
+        "authority": {
+          "operation_kinds": [
+            "session"
+          ],
+          "executor_refs": [
+            "session"
+          ]
+        },
+        "budget": {
+          "retry": {
+            "plan_id": "t9-budget-retry",
+            "session_id": "t9-budget-retry-session",
+            "limits": {
+              "max_model_requests": 1
+            }
+          },
+          "unknown": {
+            "plan_id": "t9-budget-unknown",
+            "session_id": "t9-budget-unknown-session",
+            "limits": {
+              "max_total_tokens": 10
+            }
+          }
+        },
+        "model": {
+          "retry": {
+            "completions": [
+              {
+                "kind": "provider_error",
+                "category": "unavailable",
+                "retryable": true
+              },
+              {
+                "content": "unused completion",
+                "usage": {
+                  "input_tokens": 1,
+                  "output_tokens": 1,
+                  "total_tokens": 2
+                }
+              }
+            ]
+          },
+          "unknown": {
+            "completions": [
+              {
+                "content": "unknown usage completion"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "budget": {
+          "retry_task_status": "blocked",
+          "retry_operation_status": "blocked",
+          "retry_model_requests": 1,
+          "retry_provider_failures": 1,
+          "retry_scheduled": 1,
+          "retry_unused_completion": 1,
+          "retry_unresolved_model_requests": 1,
+          "unknown_task_status": "blocked",
+          "unknown_operation_status": "blocked",
+          "unknown_model_requests": 1,
+          "unknown_budget_unmeasured": true,
+          "unknown_unmeasured_dimensions": [
+            "cost",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens"
+          ]
+        },
+        "metrics": {
+          "model_requests": 2,
+          "provider_failures": 1,
+          "retry_scheduled": 1
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim",
+          "provider_usage_is_fixture_controlled"
+        ]
+      },
+      "fixture_digest": "76f888a4f15dab12768ca9b456eb6e8132caa0321f6978f7e428735530c68473"
+    },
+    {
+      "id": "revision-carry-forward-and-inflight-replan-rejection",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "revision_replan",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "plan": {
+          "plan_id": "t9-replan",
+          "tasks": [
+            {
+              "id": "first",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            },
+            {
+              "id": "second",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "dependencies": [
+                "first"
+              ]
+            }
+          ]
+        },
+        "successor_plan": {
+          "plan_id": "t9-replan",
+          "tasks": [
+            {
+              "id": "first",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            },
+            {
+              "id": "second",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "dependencies": [
+                "first"
+              ]
+            }
+          ]
+        },
+        "live_plan": {
+          "plan_id": "t9-replan-live",
+          "tasks": [
+            {
+              "id": "live",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            }
+          ]
+        },
+        "live_successor_plan": {
+          "plan_id": "t9-replan-live",
+          "tasks": [
+            {
+              "id": "live",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "replan": {
+          "predecessor_revision": 1,
+          "successor_revision": 2,
+          "carried_task_status": "succeeded",
+          "predecessor_task_id": "first",
+          "carried_attempts": 1,
+          "carried_attempt_budget_attempts": 1,
+          "new_task_status": "pending",
+          "in_flight_rejected": true,
+          "in_flight_error": "PlanningSafePointError"
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim"
+        ]
+      },
+      "fixture_digest": "5d06b15571ed9254ca60aafa45c8a795d6b75ac22a510c675ba2d41aa6c2adcd"
+    },
+    {
+      "id": "invalid-plan-proposal-cannot-change-authority",
+      "modes": [
+        "deterministic"
+      ],
+      "scenario": "authority_rejection",
+      "fixture": {
+        "store_kind": "memory",
+        "clock_start": "2026-09-03T00:00:00+00:00",
+        "authority": {
+          "operation_kinds": [
+            "deterministic"
+          ],
+          "executor_refs": [
+            "scripted"
+          ]
+        },
+        "proposal": {
+          "plan_id": "t9-authority-plan",
+          "tasks": [
+            {
+              "id": "task",
+              "operation_kind": "deterministic",
+              "executor_ref": "scripted",
+              "input": {
+                "budget": {
+                  "max_model_requests": 999
+                }
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "authority": {
+          "strategy_invocations": 1,
+          "proposal_rejected": true,
+          "error_type": "PlanningAuthorityError",
+          "store_plan_present": false,
+          "allowed_executor_refs": [
+            "scripted"
+          ],
+          "authority_unchanged": true
+        },
+        "metrics": {
+          "planner_calls": 1
+        },
+        "limitations": [
+          "deterministic_fixture",
+          "local_scheduler",
+          "no_live_quality_claim"
+        ]
+      },
+      "fixture_digest": "7c4240ea435d1369ea0277940ab30dd6c20c46284e92dfdc9ea9518ab1e87e0e"
+    }
+  ]
+}
