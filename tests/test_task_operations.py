@@ -1110,10 +1110,10 @@ def test_t4_running_cancellation_and_notification_failure_remain_store_authorita
         assert still_running.operation_status is OperationStatus.RUNNING
         executor.release.set()
         terminal = app.wait(handle, timeout=2)
-        assert terminal.operation_status is OperationStatus.BLOCKED
+        assert terminal.operation_status is OperationStatus.CANCELLED
         assert terminal.task_status is TaskStatus.BLOCKED
         assert terminal.outcome is not None
-        assert terminal.outcome.reason_code == "operation_cancelled"
+        assert terminal.outcome.reason_code == "operation_cancelled_possible_effect"
     finally:
         executor.release.set()
         app.close()
@@ -1134,7 +1134,7 @@ def test_t4_cancellation_request_is_applied_after_start_context_registration_rac
         store.start_release.set()
         assert not executor.started.wait(0.2)
         terminal = app.wait(handle, timeout=2)
-        assert terminal.task_status is TaskStatus.BLOCKED
+        assert terminal.task_status is TaskStatus.CANCELLED
         assert terminal.outcome is not None
         assert terminal.outcome.reason_code == "operation_cancelled"
     finally:

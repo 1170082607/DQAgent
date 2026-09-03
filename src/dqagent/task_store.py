@@ -20,7 +20,7 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from threading import Lock
-from typing import Final, Protocol, TypeVar, cast
+from typing import Final, NoReturn, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from dqagent.errors import (
@@ -544,6 +544,26 @@ def allowed_operation_transitions(status: OperationStatus | str) -> frozenset[Op
             }
         )
     return frozenset()
+
+
+class TaskReasonCode(StrEnum):
+    """Stable bounded reason codes for task-control observations."""
+
+    CANCELLATION_REQUESTED = "cancellation_requested"
+    OPERATION_STARTED = "operation_started"
+    OPERATION_CANCELLED = "operation_cancelled"
+    OPERATION_CANCELLED_POSSIBLE_EFFECT = "operation_cancelled_possible_effect"
+    OPERATION_TIMEOUT = "operation_timeout"
+    OPERATION_EXECUTION_FAILED = "operation_execution_failed"
+    LEASE_RENEWED = "lease_renewed"
+    LEASE_EXPIRED_BEFORE_START = "lease_expired_before_start"
+    LEASE_EXPIRED = "lease_expired"
+    STALE_FENCE = "stale_fence"
+    OPERATION_START_UNCERTAIN = "operation_start_uncertain"
+    TERMINAL_COMMIT_UNCERTAIN = "terminal_commit_uncertain"
+    UNKNOWN_EFFECT = "unknown_effect"
+    NOTIFICATION_DELIVERY_FAILURE = "notification_delivery_failure"
+    NOTIFICATION_COMMIT_NOT_OBSERVED = "notification_commit_not_observed"
 
 
 class RetrySafety(StrEnum):
@@ -2539,6 +2559,358 @@ class BudgetSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskTransitionEvidence:
+    """Bounded content-free evidence for one committed task-control mutation."""
+
+    plan_revision_id: PlanRevisionId
+    task_id: TaskId
+    operation_id: OperationId | None
+    task_revision: int
+    operation_revision: int | None
+    attempt_number: int
+    fencing_generation: int
+    previous_task_status: TaskStatus
+    next_task_status: TaskStatus
+    previous_operation_status: OperationStatus | None
+    next_operation_status: OperationStatus | None
+    reason_code: str
+    committed_units: int
+    reserved_units: int
+    unresolved_units: int
+    available_units: int | None
+    elapsed_seconds: float
+    effect_state: EffectState
+    transport_completion: TransportCompletion
+    observation_completeness: ObservationCompleteness
+    retry_safety: RetrySafety
+    state_owner_outcome: StateOwnerOutcome
+    primary_error_category: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "plan_revision_id",
+            _canonical_plan_revision_id(self.plan_revision_id),
+        )
+        object.__setattr__(
+            self,
+            "task_id",
+            TaskId(object.__getattribute__(self.task_id, "value")),
+        )
+        if self.operation_id is not None:
+            object.__setattr__(self, "operation_id", _coerce_operation_id(self.operation_id))
+        object.__setattr__(
+            self,
+            "task_revision",
+            _require_int("transition task revision", self.task_revision, minimum=0),
+        )
+        if self.operation_revision is not None:
+            object.__setattr__(
+                self,
+                "operation_revision",
+                _require_int(
+                    "transition operation revision",
+                    self.operation_revision,
+                    minimum=0,
+                ),
+            )
+        object.__setattr__(
+            self,
+            "attempt_number",
+            _require_int("transition attempt number", self.attempt_number, minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "fencing_generation",
+            _require_int(
+                "transition fencing generation",
+                self.fencing_generation,
+                minimum=0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "previous_task_status",
+            _coerce_enum(
+                self.previous_task_status,
+                TaskStatus,
+                "previous task status",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "next_task_status",
+            _coerce_enum(self.next_task_status, TaskStatus, "next task status"),
+        )
+        if self.previous_operation_status is not None:
+            object.__setattr__(
+                self,
+                "previous_operation_status",
+                _coerce_enum(
+                    self.previous_operation_status,
+                    OperationStatus,
+                    "previous operation status",
+                ),
+            )
+        if self.next_operation_status is not None:
+            object.__setattr__(
+                self,
+                "next_operation_status",
+                _coerce_enum(
+                    self.next_operation_status,
+                    OperationStatus,
+                    "next operation status",
+                ),
+            )
+        object.__setattr__(
+            self,
+            "reason_code",
+            _sanitized_diagnostic(
+                "transition reason code",
+                self.reason_code,
+                _MAX_REASON_CODE_CHARACTERS,
+            ),
+        )
+        for label, value in (
+            ("transition committed units", self.committed_units),
+            ("transition reserved units", self.reserved_units),
+            ("transition unresolved units", self.unresolved_units),
+        ):
+            object.__setattr__(
+                self,
+                label.replace("transition ", "").replace(" ", "_"),
+                _require_int(label, value, minimum=0),
+            )
+        if self.available_units is not None:
+            object.__setattr__(
+                self,
+                "available_units",
+                _require_int("transition available units", self.available_units, minimum=0),
+            )
+        if not isinstance(self.elapsed_seconds, (int, float)) or isinstance(
+            self.elapsed_seconds,
+            bool,
+        ) or not math.isfinite(self.elapsed_seconds) or self.elapsed_seconds < 0:
+            raise TaskStoreValidationError("transition elapsed seconds are invalid")
+        object.__setattr__(self, "elapsed_seconds", float(self.elapsed_seconds))
+        for field_name, enum_type, label in (
+            ("effect_state", EffectState, "transition effect state"),
+            ("transport_completion", TransportCompletion, "transition transport completion"),
+            (
+                "observation_completeness",
+                ObservationCompleteness,
+                "transition observation completeness",
+            ),
+            ("retry_safety", RetrySafety, "transition retry safety"),
+            ("state_owner_outcome", StateOwnerOutcome, "transition state-owner outcome"),
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _coerce_enum(getattr(self, field_name), enum_type, label),
+            )
+        object.__setattr__(
+            self,
+            "primary_error_category",
+            _sanitized_diagnostic(
+                "transition primary error category",
+                self.primary_error_category,
+                _MAX_ERROR_CATEGORY_CHARACTERS,
+            ),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": TASK_SNAPSHOT_SCHEMA_VERSION,
+            "plan_id": self.plan_revision_id.plan_id.value,
+            "plan_revision": self.plan_revision_id.revision,
+            "task_id": self.task_id.value,
+            "operation_id": self.operation_id.value if self.operation_id else None,
+            "task_revision": self.task_revision,
+            "operation_revision": self.operation_revision,
+            "attempt_number": self.attempt_number,
+            "fencing_generation": self.fencing_generation,
+            "previous_task_status": self.previous_task_status.value,
+            "next_task_status": self.next_task_status.value,
+            "previous_operation_status": (
+                self.previous_operation_status.value
+                if self.previous_operation_status is not None
+                else None
+            ),
+            "next_operation_status": (
+                self.next_operation_status.value
+                if self.next_operation_status is not None
+                else None
+            ),
+            "reason_code": self.reason_code,
+            "committed_units": self.committed_units,
+            "reserved_units": self.reserved_units,
+            "unresolved_units": self.unresolved_units,
+            "available_units": self.available_units,
+            "elapsed_seconds": self.elapsed_seconds,
+            "effect_state": self.effect_state.value,
+            "transport_completion": self.transport_completion.value,
+            "observation_completeness": self.observation_completeness.value,
+            "retry_safety": self.retry_safety.value,
+            "state_owner_outcome": self.state_owner_outcome.value,
+            "primary_error_category": self.primary_error_category,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> TaskTransitionEvidence:
+        normalized = _as_mapping(data, "task transition evidence")
+        _check_fields(
+            normalized,
+            required=frozenset(
+                {
+                    "schema_version",
+                    "plan_id",
+                    "plan_revision",
+                    "task_id",
+                    "operation_id",
+                    "task_revision",
+                    "operation_revision",
+                    "attempt_number",
+                    "fencing_generation",
+                    "previous_task_status",
+                    "next_task_status",
+                    "previous_operation_status",
+                    "next_operation_status",
+                    "reason_code",
+                    "committed_units",
+                    "reserved_units",
+                    "unresolved_units",
+                    "available_units",
+                    "elapsed_seconds",
+                    "effect_state",
+                    "transport_completion",
+                    "observation_completeness",
+                    "retry_safety",
+                    "state_owner_outcome",
+                    "primary_error_category",
+                }
+            ),
+            label="task transition evidence",
+        )
+        if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
+            raise TaskStoreValidationError("unsupported task snapshot schema version")
+        return cls(
+            plan_revision_id=PlanRevisionId(
+                PlanId(cast(str, normalized["plan_id"])),
+                cast(int, normalized["plan_revision"]),
+            ),
+            task_id=TaskId(cast(str, normalized["task_id"])),
+            operation_id=(
+                _coerce_operation_id(normalized["operation_id"])
+                if normalized["operation_id"] is not None
+                else None
+            ),
+            task_revision=cast(int, normalized["task_revision"]),
+            operation_revision=cast(int | None, normalized["operation_revision"]),
+            attempt_number=cast(int, normalized["attempt_number"]),
+            fencing_generation=cast(int, normalized["fencing_generation"]),
+            previous_task_status=cast(TaskStatus, normalized["previous_task_status"]),
+            next_task_status=cast(TaskStatus, normalized["next_task_status"]),
+            previous_operation_status=cast(
+                OperationStatus | None,
+                normalized["previous_operation_status"],
+            ),
+            next_operation_status=cast(
+                OperationStatus | None,
+                normalized["next_operation_status"],
+            ),
+            reason_code=cast(str, normalized["reason_code"]),
+            committed_units=cast(int, normalized["committed_units"]),
+            reserved_units=cast(int, normalized["reserved_units"]),
+            unresolved_units=cast(int, normalized["unresolved_units"]),
+            available_units=cast(int | None, normalized["available_units"]),
+            elapsed_seconds=cast(float, normalized["elapsed_seconds"]),
+            effect_state=cast(EffectState, normalized["effect_state"]),
+            transport_completion=cast(
+                TransportCompletion,
+                normalized["transport_completion"],
+            ),
+            observation_completeness=cast(
+                ObservationCompleteness,
+                normalized["observation_completeness"],
+            ),
+            retry_safety=cast(RetrySafety, normalized["retry_safety"]),
+            state_owner_outcome=cast(
+                StateOwnerOutcome,
+                normalized["state_owner_outcome"],
+            ),
+            primary_error_category=cast(
+                str | None,
+                normalized["primary_error_category"],
+            ),
+        )
+
+
+def _make_transition_evidence(
+    *,
+    plan_revision_id: PlanRevisionId,
+    task_id: TaskId,
+    operation_id: OperationId | None,
+    task_revision: int,
+    operation_revision: int | None,
+    attempt_number: int,
+    fencing_generation: int,
+    previous_task_status: TaskStatus,
+    next_task_status: TaskStatus,
+    previous_operation_status: OperationStatus | None,
+    next_operation_status: OperationStatus | None,
+    reason_code: str,
+    budget: BudgetSnapshot,
+    outcome: OperationOutcome | None,
+    started_at: datetime | None,
+    completed_at: datetime | None,
+    now: datetime,
+) -> TaskTransitionEvidence:
+    elapsed_seconds = (
+        0.0 if started_at is None else max(0.0, (now - started_at).total_seconds())
+    )
+    if outcome is None:
+        effect_state = EffectState.NONE
+        transport_completion = TransportCompletion.NOT_SENT
+        observation_completeness = ObservationCompleteness.COMPLETE
+        retry_safety = RetrySafety.SAFE
+        state_owner_outcome = StateOwnerOutcome.NOT_APPLICABLE
+        primary_error_category = None
+    else:
+        effect_state = outcome.effect_state
+        transport_completion = outcome.transport_completion
+        observation_completeness = outcome.observation_completeness
+        retry_safety = outcome.retry_safety
+        state_owner_outcome = outcome.state_owner_outcome
+        primary_error_category = outcome.error_category
+    return TaskTransitionEvidence(
+        plan_revision_id=plan_revision_id,
+        task_id=task_id,
+        operation_id=operation_id,
+        task_revision=task_revision,
+        operation_revision=operation_revision,
+        attempt_number=attempt_number,
+        fencing_generation=fencing_generation,
+        previous_task_status=previous_task_status,
+        next_task_status=next_task_status,
+        previous_operation_status=previous_operation_status,
+        next_operation_status=next_operation_status,
+        reason_code=reason_code,
+        committed_units=budget.committed_units,
+        reserved_units=budget.reserved_units,
+        unresolved_units=budget.unresolved_units,
+        available_units=budget.available_units,
+        elapsed_seconds=elapsed_seconds,
+        effect_state=effect_state,
+        transport_completion=transport_completion,
+        observation_completeness=observation_completeness,
+        retry_safety=retry_safety,
+        state_owner_outcome=state_owner_outcome,
+        primary_error_category=primary_error_category,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class TerminalTaskFacts:
     """Bounded terminal evidence retained when a task crosses revisions."""
 
@@ -2669,6 +3041,39 @@ class TerminalTaskFacts:
             completed_at=operation.completed_at,
         )
 
+    @classmethod
+    def from_outcome(
+        cls,
+        task_status: TaskStatus,
+        outcome: OperationOutcome,
+        *,
+        operation_id: OperationId | None = None,
+        completed_at: datetime | None = None,
+    ) -> TerminalTaskFacts:
+        """Create terminal facts when no operation record was started."""
+
+        if not isinstance(outcome, OperationOutcome) or not outcome.operation_status.is_terminal:
+            raise TaskStoreValidationError(
+                "terminal task facts require terminal operation evidence"
+            )
+        return cls(
+            task_status=task_status,
+            operation_status=outcome.operation_status,
+            outcome_digest=_operation_outcome_digest(outcome),
+            effect_state=outcome.effect_state,
+            transport_completion=outcome.transport_completion,
+            observation_completeness=outcome.observation_completeness,
+            retry_safety=outcome.retry_safety,
+            state_owner_outcome=outcome.state_owner_outcome,
+            operation_id=operation_id,
+            reason_code=outcome.reason_code,
+            observed_units=outcome.observed_units,
+            observed_usage=outcome.observed_usage,
+            budget_unmeasured=outcome.budget_unmeasured,
+            budget_exceeded=outcome.budget_exceeded,
+            completed_at=completed_at,
+        )
+
     @property
     def is_clean_success(self) -> bool:
         return (
@@ -2777,6 +3182,19 @@ class TerminalTaskFacts:
         )
 
 
+def _terminal_facts_proven_no_effect(facts: TerminalTaskFacts) -> bool:
+    return (
+        facts.operation_status is OperationStatus.CANCELLED
+        and facts.effect_state is EffectState.NONE
+        and facts.transport_completion
+        in {TransportCompletion.NOT_SENT, TransportCompletion.NOT_APPLICABLE}
+        and facts.observation_completeness is ObservationCompleteness.COMPLETE
+        and facts.retry_safety is RetrySafety.SAFE
+        and facts.state_owner_outcome
+        in {StateOwnerOutcome.COMPLETED, StateOwnerOutcome.NOT_APPLICABLE}
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class TaskSnapshot:
     """Current task status plus bounded ownership and recovery metadata."""
@@ -2794,6 +3212,7 @@ class TaskSnapshot:
     predecessor_spec_digest: str | None = None
     terminal_facts: TerminalTaskFacts | None = None
     cumulative_budget: BudgetVector = BudgetVector()
+    transition_evidence: TaskTransitionEvidence | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task", _canonical_task(self.task))
@@ -2887,18 +3306,27 @@ class TaskSnapshot:
                 )
             else:
                 raise TaskStoreValidationError("terminal task facts are invalid")
-        if self.terminal_facts is not None:
-            if (
-                self.predecessor_identity is None
-                and self.current_operation_id is None
-            ):
-                raise TaskStoreValidationError(
-                    "terminal task facts require a current operation or predecessor identity"
-                )
-            if self.terminal_facts.task_status is not self.task.status:
-                raise TaskStoreValidationError(
-                    "terminal task facts status does not match task status"
-                )
+        if (
+            self.terminal_facts is not None
+            and self.predecessor_identity is None
+            and self.current_operation_id is None
+            and (
+                self.task.status is not TaskStatus.CANCELLED
+                or self.terminal_facts.operation_id is not None
+                or self.terminal_facts.operation_status is not OperationStatus.CANCELLED
+                or not _terminal_facts_proven_no_effect(self.terminal_facts)
+            )
+        ):
+            raise TaskStoreValidationError(
+                "terminal task facts require a current operation or predecessor identity"
+            )
+        if (
+            self.terminal_facts is not None
+            and self.terminal_facts.task_status is not self.task.status
+        ):
+            raise TaskStoreValidationError(
+                "terminal task facts status does not match task status"
+            )
         if type(self.cumulative_budget) is not BudgetVector:
             if isinstance(self.cumulative_budget, Mapping):
                 object.__setattr__(
@@ -2908,6 +3336,28 @@ class TaskSnapshot:
                 )
             else:
                 raise TaskStoreValidationError("cumulative task budget is invalid")
+        if (
+            self.transition_evidence is not None
+            and type(self.transition_evidence) is not TaskTransitionEvidence
+        ):
+            if isinstance(self.transition_evidence, Mapping):
+                object.__setattr__(
+                    self,
+                    "transition_evidence",
+                    TaskTransitionEvidence.from_dict(self.transition_evidence),
+                )
+            else:
+                raise TaskStoreValidationError("task transition evidence is invalid")
+        if (
+            self.transition_evidence is not None
+            and (
+                self.transition_evidence.plan_revision_id != self.plan_revision_id
+                or self.transition_evidence.task_id != self.task_id
+                or self.transition_evidence.task_revision != self.revision
+                or self.transition_evidence.next_task_status is not self.task.status
+            )
+        ):
+            raise TaskStoreCorruptError("task transition evidence does not match task")
         if self.task.status is TaskStatus.RUNNING:
             if (
                 self.current_operation_id is None
@@ -2972,6 +3422,11 @@ class TaskSnapshot:
                 self.terminal_facts.to_dict() if self.terminal_facts is not None else None
             ),
             "cumulative_budget": self.cumulative_budget.to_dict(),
+            "transition_evidence": (
+                self.transition_evidence.to_dict()
+                if self.transition_evidence is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -2999,6 +3454,7 @@ class TaskSnapshot:
                     "predecessor_spec_digest",
                     "terminal_facts",
                     "cumulative_budget",
+                    "transition_evidence",
                 }
             ),
             label="task snapshot",
@@ -3015,6 +3471,9 @@ class TaskSnapshot:
         raw_budget = normalized.get("cumulative_budget")
         if raw_budget is not None and not isinstance(raw_budget, Mapping):
             raise TaskStoreValidationError("cumulative task budget must be an object")
+        raw_transition = normalized.get("transition_evidence")
+        if raw_transition is not None and not isinstance(raw_transition, Mapping):
+            raise TaskStoreValidationError("task transition evidence must be an object")
         return cls(
             task=Task.from_dict(_as_mapping(normalized["task"], "task")),
             attempt_number=cast(int, normalized["attempt_number"]),
@@ -3057,6 +3516,11 @@ class TaskSnapshot:
                 BudgetVector.from_dict(raw_budget)
                 if raw_budget is not None
                 else BudgetVector()
+            ),
+            transition_evidence=(
+                TaskTransitionEvidence.from_dict(raw_transition)
+                if raw_transition is not None
+                else None
             ),
         )
 
@@ -3171,7 +3635,6 @@ class OperationRecord:
             raise TaskStoreValidationError("operation start precedes acceptance")
         if self.completed_at is not None and self.completed_at < self.accepted_at:
             raise TaskStoreValidationError("operation completion precedes acceptance")
-
     @property
     def task_id(self) -> TaskId:
         return self.task_identity.task_id
@@ -3581,11 +4044,21 @@ class TaskStoreSnapshot:
                         "task carry-forward fields are incomplete"
                     )
                 if task.terminal_facts is not None:
-                    if task.status not in carried_statuses or task.current_operation_id is None:
+                    if task.status not in carried_statuses or (
+                        task.current_operation_id is None
+                        and not (
+                            task.status is TaskStatus.CANCELLED
+                            and task.terminal_facts.operation_id is None
+                            and _terminal_facts_proven_no_effect(task.terminal_facts)
+                        )
+                    ):
                         raise TaskStoreCorruptError(
                             "terminal task facts are not bound to a current operation"
                         )
-                    if task.terminal_facts.operation_id != task.current_operation_id:
+                    if (
+                        task.current_operation_id is not None
+                        and task.terminal_facts.operation_id != task.current_operation_id
+                    ):
                         raise TaskStoreCorruptError(
                             "terminal task facts operation identity does not match task"
                         )
@@ -3596,20 +4069,30 @@ class TaskStoreSnapshot:
                         raise TaskStoreCorruptError(
                             "succeeded task lacks clean terminal facts"
                         )
-                    operation = operations_by_id.get(task.current_operation_id)
-                    if operation is not None:
-                        if task.terminal_facts != TerminalTaskFacts.from_operation(
-                            task.status,
-                            operation,
-                        ):
+                    if task.current_operation_id is not None:
+                        operation = operations_by_id.get(task.current_operation_id)
+                        if operation is not None:
+                            if task.terminal_facts != TerminalTaskFacts.from_operation(
+                                task.status,
+                                operation,
+                            ):
+                                raise TaskStoreCorruptError(
+                                    "terminal task facts do not match retained operation"
+                                )
+                        elif task.current_operation_id not in normalized_expired:
                             raise TaskStoreCorruptError(
-                                "terminal task facts do not match retained operation"
+                                "terminal task facts operation is neither retained nor expired"
                             )
-                    elif task.current_operation_id not in normalized_expired:
-                        raise TaskStoreCorruptError(
-                            "terminal task facts operation is neither retained nor expired"
-                        )
-                if task.current_operation_id is None and task.status in carried_statuses:
+                if (
+                    task.current_operation_id is None
+                    and task.status in carried_statuses
+                    and (
+                        task.status is not TaskStatus.CANCELLED
+                        or task.terminal_facts is None
+                        or task.terminal_facts.operation_id is not None
+                        or not _terminal_facts_proven_no_effect(task.terminal_facts)
+                    )
+                ):
                     raise TaskStoreCorruptError(
                         "non-running terminal task lacks carry-forward facts"
                     )
@@ -3750,6 +4233,16 @@ class TaskStoreSnapshot:
                     )
             elif active_operation is not None:
                 raise TaskStoreValidationError("non-running task has an active operation")
+        for task in self.tasks:
+            evidence = task.transition_evidence
+            if evidence is not None:
+                _validate_transition_evidence_against_snapshot(
+                    self,
+                    task,
+                    evidence,
+                    operations_by_id,
+                    normalized_expired,
+                )
 
     @property
     def plan_revision_id(self) -> PlanRevisionId:
@@ -3926,6 +4419,7 @@ class OperationPollingProjection:
     lease_expires_at: datetime
     reservation_state: BudgetReservationState
     outcome: OperationOutcome | None = None
+    transition_evidence: TaskTransitionEvidence | None = None
 
     @property
     def terminal(self) -> bool:
@@ -3972,6 +4466,7 @@ class OperationPollingProjection:
             lease_expires_at=operation.lease_expires_at,
             reservation_state=snapshot.budget.reservation(operation.reservation_id).state,
             outcome=operation.outcome,
+            transition_evidence=task.transition_evidence,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -3991,6 +4486,11 @@ class OperationPollingProjection:
             "lease_expires_at": _datetime_to_text(self.lease_expires_at),
             "reservation_state": self.reservation_state.value,
             "outcome": self.outcome.to_dict() if self.outcome else None,
+            "transition_evidence": (
+                self.transition_evidence.to_dict()
+                if self.transition_evidence is not None
+                else None
+            ),
         }
 
 
@@ -4182,6 +4682,13 @@ class TaskStore(Protocol):
         *,
         expected_revision: int,
         reason: TaskTransitionReason,
+    ) -> TaskSnapshot: ...
+
+    def cancel_ready_task(
+        self,
+        identity: TaskIdentity,
+        *,
+        expected_revision: int,
     ) -> TaskSnapshot: ...
 
     def claim_ready_task(
@@ -4574,6 +5081,29 @@ def _prune_history(
     return retained_operations, retained_attempts, tuple(expired)
 
 
+def _refresh_transition_budget_evidence(
+    tasks: tuple[TaskSnapshot, ...],
+    budget: BudgetSnapshot,
+) -> tuple[TaskSnapshot, ...]:
+    return tuple(
+        replace(
+            task,
+            transition_evidence=(
+                replace(
+                    task.transition_evidence,
+                    committed_units=budget.committed_units,
+                    reserved_units=budget.reserved_units,
+                    unresolved_units=budget.unresolved_units,
+                    available_units=budget.available_units,
+                )
+                if task.transition_evidence is not None
+                else None
+            ),
+        )
+        for task in tasks
+    )
+
+
 def _candidate_snapshot(
     current: TaskStoreSnapshot,
     *,
@@ -4597,12 +5127,26 @@ def _candidate_snapshot(
         retained_attempts,
         limits=limits,
     )
+    resolved_tasks = current.tasks if tasks is None else tasks
+    newly_expired = set(retained_expired).difference(current.expired_operation_ids)
+    if newly_expired:
+        resolved_tasks = tuple(
+            replace(item, transition_evidence=None)
+            if (
+                item.transition_evidence is not None
+                and item.transition_evidence.operation_id in newly_expired
+            )
+            else item
+            for item in resolved_tasks
+        )
+    resolved_budget = current.budget if budget is None else budget
+    resolved_tasks = _refresh_transition_budget_evidence(resolved_tasks, resolved_budget)
     return TaskStoreSnapshot(
         plan=current.plan,
-        tasks=current.tasks if tasks is None else tasks,
+        tasks=resolved_tasks,
         operations=retained_operations,
         attempts=retained_attempts,
-        budget=current.budget if budget is None else budget,
+        budget=resolved_budget,
         revision=current.revision + 1,
         next_operation_sequence=(
             current.next_operation_sequence
@@ -4637,6 +5181,293 @@ def _find_operation_for_task(
     if task.current_operation_id != operation_id:
         raise TaskStoreIdentityError("operation is not the current task operation")
     return snapshot.operation(operation_id)
+
+
+def _validate_transition_evidence_against_snapshot(
+    snapshot: TaskStoreSnapshot,
+    task: TaskSnapshot,
+    evidence: TaskTransitionEvidence,
+    operations_by_id: Mapping[OperationId, OperationRecord],
+    expired_operation_ids: tuple[OperationId, ...],
+) -> None:
+    def corrupt(message: str) -> NoReturn:
+        raise TaskStoreCorruptError(f"task transition evidence {message}")
+
+    if evidence.plan_revision_id != task.plan_revision_id or evidence.task_id != task.task_id:
+        corrupt("identity does not match task")
+    if evidence.task_revision != task.revision:
+        corrupt("revision does not match task")
+    if evidence.next_task_status is not task.status:
+        corrupt("next status does not match task")
+    if evidence.fencing_generation != task.fencing_generation:
+        corrupt("fencing generation does not match task")
+    if evidence.attempt_number != task.attempt_number:
+        corrupt("attempt number does not match task")
+    budget = snapshot.budget
+    if (
+        evidence.committed_units != budget.committed_units
+        or evidence.reserved_units != budget.reserved_units
+        or evidence.unresolved_units != budget.unresolved_units
+    ):
+        corrupt("budget counters do not match snapshot")
+    if evidence.available_units != budget.available_units:
+        corrupt("budget availability does not match snapshot")
+
+    def validate_outcome_projection(
+        *,
+        outcome: OperationOutcome | None = None,
+        terminal_facts: TerminalTaskFacts | None = None,
+        require_safe_retry: bool = False,
+    ) -> None:
+        expected: tuple[
+            EffectState,
+            TransportCompletion,
+            ObservationCompleteness,
+            RetrySafety,
+            StateOwnerOutcome,
+            str | None,
+        ]
+        if require_safe_retry:
+            expected = (
+                EffectState.NONE,
+                TransportCompletion.NOT_SENT,
+                ObservationCompleteness.COMPLETE,
+                RetrySafety.SAFE,
+                StateOwnerOutcome.NOT_APPLICABLE,
+                None,
+            )
+        elif outcome is not None:
+            expected = (
+                outcome.effect_state,
+                outcome.transport_completion,
+                outcome.observation_completeness,
+                outcome.retry_safety,
+                outcome.state_owner_outcome,
+                outcome.error_category,
+            )
+        elif terminal_facts is not None:
+            expected = (
+                terminal_facts.effect_state,
+                terminal_facts.transport_completion,
+                terminal_facts.observation_completeness,
+                terminal_facts.retry_safety,
+                terminal_facts.state_owner_outcome,
+                None,
+            )
+        else:
+            expected = (
+                EffectState.NONE,
+                TransportCompletion.NOT_SENT,
+                ObservationCompleteness.COMPLETE,
+                RetrySafety.SAFE,
+                StateOwnerOutcome.NOT_APPLICABLE,
+                None,
+            )
+        actual = (
+            evidence.effect_state,
+            evidence.transport_completion,
+            evidence.observation_completeness,
+            evidence.retry_safety,
+            evidence.state_owner_outcome,
+            evidence.primary_error_category,
+        )
+        if actual != expected:
+            corrupt("outcome projection does not match durable state")
+
+    if evidence.operation_id is None:
+        if (
+            task.current_operation_id is not None
+            or evidence.operation_revision is not None
+            or evidence.previous_operation_status is not None
+            or evidence.next_operation_status is not None
+        ):
+            corrupt("contains an operation reference without an operation")
+        if task.status is TaskStatus.READY:
+            expected_reasons = {
+                TaskStatus.PENDING: TaskTransitionReason.DEPENDENCIES_SUCCEEDED.value,
+                TaskStatus.FAILED: TaskTransitionReason.EXPLICIT_RETRY.value,
+                TaskStatus.BLOCKED: TaskTransitionReason.EXPLICIT_RESOLUTION.value,
+                TaskStatus.CANCELLED: TaskTransitionReason.EXPLICIT_RESUME.value,
+            }
+            expected_reason = expected_reasons.get(evidence.previous_task_status)
+            if expected_reason is None:
+                corrupt("ready transition has an invalid previous task status")
+            terminal_facts = None
+        elif (
+            task.status is TaskStatus.CANCELLED
+            and task.terminal_facts is not None
+            and task.terminal_facts.operation_id is None
+        ):
+            if evidence.previous_task_status is not TaskStatus.READY:
+                corrupt("task-only cancellation previous status is inconsistent")
+            expected_reason = TaskReasonCode.CANCELLATION_REQUESTED.value
+            terminal_facts = task.terminal_facts
+        else:
+            corrupt("does not identify a valid operation-free transition")
+        if (
+            evidence.reason_code != expected_reason
+        ):
+            corrupt("task-only transition fields are inconsistent")
+        validate_outcome_projection(terminal_facts=terminal_facts)
+        return
+
+    operation_id = evidence.operation_id
+    operation = operations_by_id.get(operation_id)
+    if operation is None:
+        if operation_id in expired_operation_ids:
+            corrupt("references an expired operation without a bounded tombstone")
+        corrupt("references an operation that is not retained")
+    if operation.task_identity != task.identity:
+        corrupt("operation identity does not match task")
+    if (
+        task.current_operation_id != operation_id
+        and not (
+            task.status is TaskStatus.READY
+            and task.current_operation_id is None
+            and operation.status is OperationStatus.STALE
+        )
+    ):
+        corrupt("operation reference is not current for task")
+    if evidence.operation_revision != operation.operation_revision:
+        corrupt("operation revision does not match operation")
+    if evidence.attempt_number != operation.attempt_number:
+        corrupt("attempt number does not match operation")
+    if task.attempt_number != operation.attempt_number:
+        corrupt("attempt number does not match task")
+    if task.revision < operation.task_revision or task.revision - operation.task_revision > 1:
+        corrupt("operation task revision is inconsistent")
+    if operation.fencing_generation not in {
+        task.fencing_generation,
+        task.fencing_generation - 1,
+    }:
+        corrupt("operation fencing generation is inconsistent")
+    if evidence.next_operation_status is not operation.status:
+        corrupt("next operation status does not match operation")
+
+    if operation.status is OperationStatus.ACCEPTED:
+        if (
+            task.status is not TaskStatus.RUNNING
+            or task.current_operation_id != operation_id
+            or evidence.previous_task_status is not TaskStatus.READY
+            or evidence.previous_operation_status is not None
+            or evidence.reason_code != TaskTransitionReason.OWNER_CLAIMED.value
+        ):
+            corrupt("accepted operation transition fields are inconsistent")
+        validate_outcome_projection()
+        return
+
+    if operation.status is OperationStatus.RUNNING:
+        expected_reason = (
+            TaskReasonCode.OPERATION_STARTED.value
+            if evidence.previous_operation_status is OperationStatus.ACCEPTED
+            else TaskReasonCode.LEASE_RENEWED.value
+        )
+        if (
+            task.status is not TaskStatus.RUNNING
+            or task.current_operation_id != operation_id
+            or evidence.previous_task_status is not TaskStatus.RUNNING
+            or evidence.previous_operation_status
+            not in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}
+            or evidence.reason_code != expected_reason
+        ):
+            corrupt("running operation transition fields are inconsistent")
+        validate_outcome_projection()
+        return
+
+    if operation.outcome is None:
+        corrupt("terminal operation has no outcome")
+    if (
+        task.current_operation_id == operation_id
+        and task.terminal_facts is not None
+        and task.terminal_facts != TerminalTaskFacts.from_operation(task.status, operation)
+    ):
+        corrupt("terminal facts do not match operation")
+
+    if task.status is TaskStatus.READY:
+        if (
+            operation.status is not OperationStatus.STALE
+            or task.current_operation_id is not None
+            or task.terminal_facts is not None
+            or evidence.previous_task_status is not TaskStatus.STALE
+            or evidence.previous_operation_status is not OperationStatus.STALE
+            or evidence.reason_code != "safe_retry"
+        ):
+            corrupt("safe stale recovery transition fields are inconsistent")
+        validate_outcome_projection(require_safe_retry=True)
+        return
+
+    if task.status is TaskStatus.CANCELLED:
+        if (
+            operation.status is not OperationStatus.CANCELLED
+            or evidence.previous_task_status is not TaskStatus.RUNNING
+            or evidence.previous_operation_status
+            not in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}
+            or evidence.reason_code
+            != (
+                operation.outcome.reason_code
+                or TaskTransitionReason.CANCELLATION_OBSERVED.value
+            )
+        ):
+            corrupt("cancelled operation transition fields are inconsistent")
+        validate_outcome_projection(outcome=operation.outcome)
+        return
+
+    if task.status is TaskStatus.STALE:
+        if (
+            operation.status is not OperationStatus.STALE
+            or evidence.previous_task_status is not TaskStatus.RUNNING
+            or evidence.previous_operation_status is not OperationStatus.RUNNING
+            or evidence.reason_code
+            != (operation.outcome.reason_code or TaskReasonCode.LEASE_EXPIRED.value)
+        ):
+            corrupt("expired operation transition fields are inconsistent")
+        validate_outcome_projection(outcome=operation.outcome)
+        return
+
+    if task.status is TaskStatus.BLOCKED and operation.status is OperationStatus.STALE:
+        if evidence.previous_task_status is TaskStatus.STALE:
+            valid_reasons = {
+                "unknown_effect",
+                "observation_incomplete",
+                "retry_not_safe",
+                "recovery_required",
+            }
+            if (
+                evidence.previous_operation_status is not OperationStatus.STALE
+                or evidence.reason_code not in valid_reasons
+            ):
+                corrupt("stale reconciliation transition fields are inconsistent")
+        elif evidence.previous_task_status is TaskStatus.RUNNING:
+            if evidence.previous_operation_status not in {
+                OperationStatus.ACCEPTED,
+                OperationStatus.RUNNING,
+            }:
+                corrupt("uncertain operation transition fields are inconsistent")
+            expected_reason = operation.outcome.reason_code or (
+                TaskReasonCode.OPERATION_START_UNCERTAIN.value
+                if evidence.previous_operation_status is OperationStatus.ACCEPTED
+                else TaskReasonCode.UNKNOWN_EFFECT.value
+            )
+            if evidence.reason_code != expected_reason:
+                corrupt("uncertain operation reason does not match outcome")
+        else:
+            corrupt("blocked stale transition has an invalid previous task status")
+        validate_outcome_projection(outcome=operation.outcome)
+        return
+
+    expected_reason = operation.outcome.reason_code or {
+        TaskStatus.SUCCEEDED: TaskTransitionReason.OPERATION_SUCCEEDED.value,
+        TaskStatus.FAILED: TaskTransitionReason.OPERATION_FAILED.value,
+        TaskStatus.CANCELLED: TaskTransitionReason.CANCELLATION_OBSERVED.value,
+        TaskStatus.BLOCKED: TaskTransitionReason.RECOVERY_REQUIRED.value,
+    }.get(task.status)
+    if (
+        evidence.previous_task_status is not TaskStatus.RUNNING
+        or evidence.previous_operation_status is not OperationStatus.RUNNING
+        or evidence.reason_code != expected_reason
+    ):
+        corrupt("terminal operation transition fields are inconsistent")
+    validate_outcome_projection(outcome=operation.outcome)
 
 
 def _require_expected_revision(task: TaskSnapshot, expected_revision: int) -> None:
@@ -4806,7 +5637,19 @@ def _expired_before_start_outcome() -> OperationOutcome:
         observation_completeness=ObservationCompleteness.COMPLETE,
         retry_safety=RetrySafety.SAFE,
         state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
-        reason_code="lease_expired_before_start",
+        reason_code=TaskReasonCode.LEASE_EXPIRED_BEFORE_START.value,
+    )
+
+
+def _preclaim_cancellation_outcome() -> OperationOutcome:
+    return OperationOutcome(
+        operation_status=OperationStatus.CANCELLED,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_SENT,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+        reason_code=TaskReasonCode.CANCELLATION_REQUESTED.value,
     )
 
 
@@ -4818,7 +5661,7 @@ def _expired_running_outcome() -> OperationOutcome:
         observation_completeness=ObservationCompleteness.UNAVAILABLE,
         retry_safety=RetrySafety.REQUIRES_RECONCILIATION,
         state_owner_outcome=StateOwnerOutcome.UNKNOWN,
-        reason_code="lease_expired",
+        reason_code=TaskReasonCode.LEASE_EXPIRED.value,
     )
 
 
@@ -4847,10 +5690,12 @@ def _finish_accepted_operation(
         last_reason_code=outcome.reason_code or reason.value,
         last_error_category=outcome.error_category,
         last_diagnostic=outcome.diagnostic,
+        transition_evidence=None,
     )
     operation_replacement = replace(
         operation,
         status=OperationStatus.CANCELLED,
+        task_revision=new_task.revision,
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
         outcome=outcome,
@@ -4877,9 +5722,31 @@ def _finish_accepted_operation(
         reason_code="parent_terminal_child_unresolved",
         now=now,
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=operation.operation_id,
+        task_revision=new_task.revision,
+        operation_revision=operation_replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=operation.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=TaskStatus.CANCELLED,
+        previous_operation_status=operation.status,
+        next_operation_status=operation_replacement.status,
+        reason_code=outcome.reason_code or reason.value,
+        budget=budget,
+        outcome=outcome,
+        started_at=operation.started_at,
+        completed_at=now,
+        now=now,
+    )
     candidate = _candidate_snapshot(
         current,
-        tasks=_replace_task(current, task_replacement),
+        tasks=_replace_task(
+            current,
+            replace(task_replacement, transition_evidence=evidence),
+        ),
         operations=_replace_operation(current, operation_replacement),
         attempts=_replace_attempt(current, attempt_replacement),
         budget=budget,
@@ -4989,10 +5856,12 @@ def _finish_running_operation(
         last_reason_code=effective_outcome.reason_code or effective_reason.value,
         last_error_category=effective_outcome.error_category,
         last_diagnostic=effective_outcome.diagnostic,
+        transition_evidence=None,
     )
     operation_replacement = replace(
         operation,
         status=effective_outcome.operation_status,
+        task_revision=new_task.revision,
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
         outcome=effective_outcome,
@@ -5004,6 +5873,26 @@ def _finish_running_operation(
             operation_replacement,
         ),
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=operation.operation_id,
+        task_revision=new_task.revision,
+        operation_revision=operation_replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=operation.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=effective_task_status,
+        previous_operation_status=operation.status,
+        next_operation_status=operation_replacement.status,
+        reason_code=effective_outcome.reason_code or effective_reason.value,
+        budget=budget,
+        outcome=effective_outcome,
+        started_at=operation.started_at,
+        completed_at=now,
+        now=now,
+    )
+    task_replacement = replace(task_replacement, transition_evidence=evidence)
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     candidate = _candidate_snapshot(
         current,
@@ -5023,6 +5912,7 @@ def _apply_task_transition(
     *,
     expected_revision: int,
     reason: TaskTransitionReason,
+    clock: Clock,
     limits: TaskStoreLimits,
 ) -> tuple[TaskStoreSnapshot, TaskSnapshot]:
     identity = _canonical_task_identity(identity)
@@ -5064,14 +5954,59 @@ def _apply_task_transition(
             "this task transition requires its explicit ownership or recovery method"
         )
     new_task = task.task.transition(status, expected_revision=expected_revision, reason=reason)
+    now = _clock_now(clock)
+    cancellation_outcome = (
+        _preclaim_cancellation_outcome()
+        if task.status is TaskStatus.READY and status is TaskStatus.CANCELLED
+        else None
+    )
+    terminal_facts = (
+        TerminalTaskFacts.from_outcome(
+            TaskStatus.CANCELLED,
+            cancellation_outcome,
+            completed_at=now,
+        )
+        if cancellation_outcome is not None
+        else None
+    )
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=None,
+        task_revision=new_task.revision,
+        operation_revision=None,
+        attempt_number=task.attempt_number,
+        fencing_generation=task.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=status,
+        previous_operation_status=None,
+        next_operation_status=None,
+        reason_code=(
+            cancellation_outcome.reason_code
+            if cancellation_outcome is not None and cancellation_outcome.reason_code is not None
+            else reason.value
+        ),
+        budget=current.budget,
+        outcome=cancellation_outcome,
+        started_at=None,
+        completed_at=now,
+        now=now,
+    )
     replacement = replace(
         task,
         task=new_task,
         current_operation_id=None if status is TaskStatus.READY else task.current_operation_id,
-        terminal_facts=None if status is TaskStatus.READY else task.terminal_facts,
+        terminal_facts=(
+            terminal_facts
+            if terminal_facts is not None
+            else None
+            if status is TaskStatus.READY
+            else task.terminal_facts
+        ),
         last_reason_code=reason.value,
         last_error_category=None,
         last_diagnostic=None,
+        transition_evidence=evidence,
     )
     candidate = _candidate_snapshot(
         current,
@@ -5079,6 +6014,28 @@ def _apply_task_transition(
         limits=limits,
     )
     return candidate, replacement
+
+
+def _cancel_ready_task(
+    current: TaskStoreSnapshot,
+    identity: TaskIdentity,
+    *,
+    expected_revision: int,
+    clock: Clock,
+    limits: TaskStoreLimits,
+) -> tuple[TaskStoreSnapshot, TaskSnapshot]:
+    task = _find_task(current, identity)
+    if task.status is not TaskStatus.READY:
+        raise TaskStoreConflictError("only a ready task may be cancelled before claim")
+    return _apply_task_transition(
+        current,
+        identity,
+        TaskStatus.CANCELLED,
+        expected_revision=expected_revision,
+        reason=TaskTransitionReason.CANCELLATION_REQUESTED,
+        clock=clock,
+        limits=limits,
+    )
 
 
 def _claim_ready_task(
@@ -5141,6 +6098,7 @@ def _claim_ready_task(
         last_reason_code=TaskTransitionReason.OWNER_CLAIMED.value,
         last_error_category=None,
         last_diagnostic=None,
+        transition_evidence=None,
     )
     operation = OperationRecord(
         operation_id=operation_id,
@@ -5158,6 +6116,27 @@ def _claim_ready_task(
     )
     attempt = AttemptRecord.from_operation(operation)
     budget = current.budget.reserve(reservation, now=now)
+    evidence = _make_transition_evidence(
+        plan_revision_id=identity.plan_revision_id,
+        task_id=identity.task_id,
+        operation_id=operation_id,
+        task_revision=new_task.revision,
+        operation_revision=operation.operation_revision,
+        attempt_number=attempt_number,
+        fencing_generation=fence,
+        previous_task_status=task.status,
+        next_task_status=TaskStatus.RUNNING,
+        previous_operation_status=None,
+        next_operation_status=OperationStatus.ACCEPTED,
+        reason_code=TaskTransitionReason.OWNER_CLAIMED.value,
+        budget=budget,
+        outcome=None,
+        started_at=None,
+        completed_at=None,
+        now=now,
+    )
+    task_replacement = replace(task_replacement, transition_evidence=evidence)
+    attempt = AttemptRecord.from_operation(operation)
     candidate = _candidate_snapshot(
         current,
         tasks=_replace_task(current, task_replacement),
@@ -5213,9 +6192,30 @@ def _start_operation(
         operation_revision=operation.operation_revision + 1,
         started_at=now,
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=identity.plan_revision_id,
+        task_id=identity.task_id,
+        operation_id=operation.operation_id,
+        task_revision=task.revision,
+        operation_revision=replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=operation.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=task.status,
+        previous_operation_status=operation.status,
+        next_operation_status=replacement.status,
+        reason_code=TaskReasonCode.OPERATION_STARTED.value,
+        budget=current.budget,
+        outcome=None,
+        started_at=replacement.started_at,
+        completed_at=None,
+        now=now,
+    )
+    task_replacement = replace(task, transition_evidence=evidence)
     attempt = AttemptRecord.from_operation(replacement)
     candidate = _candidate_snapshot(
         current,
+        tasks=_replace_task(current, task_replacement),
         operations=_replace_operation(current, replacement),
         attempts=_replace_attempt(current, attempt),
         limits=limits,
@@ -5253,13 +6253,38 @@ def _renew_lease(
     _require_active_lease(task, operation, now=now)
     expiry = now + lease_duration
     new_task = replace(task.task, revision=task.revision + 1)
-    task_replacement = replace(task, task=new_task, lease_expires_at=expiry)
+    task_replacement = replace(
+        task,
+        task=new_task,
+        lease_expires_at=expiry,
+        transition_evidence=None,
+    )
     operation_replacement = replace(
         operation,
         task_revision=new_task.revision,
         operation_revision=operation.operation_revision + 1,
         lease_expires_at=expiry,
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=identity.plan_revision_id,
+        task_id=identity.task_id,
+        operation_id=operation.operation_id,
+        task_revision=new_task.revision,
+        operation_revision=operation_replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=operation.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=task.status,
+        previous_operation_status=operation.status,
+        next_operation_status=operation_replacement.status,
+        reason_code=TaskReasonCode.LEASE_RENEWED.value,
+        budget=current.budget,
+        outcome=None,
+        started_at=operation.started_at,
+        completed_at=None,
+        now=now,
+    )
+    task_replacement = replace(task_replacement, transition_evidence=evidence)
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     candidate = _candidate_snapshot(
         current,
@@ -5358,13 +6383,15 @@ def _expire_lease(
         owner_id=None,
         lease_expires_at=None,
         fencing_generation=task.fencing_generation + 1,
-        last_reason_code="lease_expired",
+        last_reason_code=TaskReasonCode.LEASE_EXPIRED.value,
         last_error_category=None,
         last_diagnostic=None,
+        transition_evidence=None,
     )
     operation_replacement = replace(
         operation,
         status=OperationStatus.STALE,
+        task_revision=stale_task.revision,
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
         outcome=_expired_running_outcome(),
@@ -5381,7 +6408,7 @@ def _expire_lease(
     budget = current.budget.settle(
         operation.reservation_id,
         BudgetReservationState.UNRESOLVED,
-        reason_code="lease_expired",
+        reason_code=TaskReasonCode.LEASE_EXPIRED.value,
         now=now,
     )
     budget = _unresolve_linked_reserved_consumers(
@@ -5391,6 +6418,26 @@ def _expire_lease(
         reason_code="parent_lease_expired",
         now=now,
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=operation.operation_id,
+        task_revision=stale_task.revision,
+        operation_revision=operation_replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=task_replacement.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=TaskStatus.STALE,
+        previous_operation_status=operation.status,
+        next_operation_status=operation_replacement.status,
+        reason_code="lease_expired",
+        budget=budget,
+        outcome=operation_replacement.outcome,
+        started_at=operation.started_at,
+        completed_at=now,
+        now=now,
+    )
+    task_replacement = replace(task_replacement, transition_evidence=evidence)
     candidate = _candidate_snapshot(
         current,
         tasks=_replace_task(current, task_replacement),
@@ -5495,13 +6542,17 @@ def _recover_uncertain_operation(
             owner_id=None,
             lease_expires_at=None,
             fencing_generation=task.fencing_generation + 1,
-            last_reason_code=outcome.reason_code or "operation_start_uncertain",
+            last_reason_code=(
+                outcome.reason_code or TaskReasonCode.OPERATION_START_UNCERTAIN.value
+            ),
             last_error_category=outcome.error_category,
             last_diagnostic=outcome.diagnostic,
+            transition_evidence=None,
         )
         operation_replacement = replace(
             operation,
             status=outcome.operation_status,
+            task_revision=blocked_task.revision,
             operation_revision=operation.operation_revision + 1,
             completed_at=now,
             outcome=outcome,
@@ -5516,7 +6567,9 @@ def _recover_uncertain_operation(
         budget = current.budget.settle(
             operation.reservation_id,
             BudgetReservationState.UNRESOLVED,
-            reason_code=outcome.reason_code or "operation_start_uncertain",
+            reason_code=(
+                outcome.reason_code or TaskReasonCode.OPERATION_START_UNCERTAIN.value
+            ),
         )
         budget = _unresolve_linked_reserved_consumers(
             budget,
@@ -5525,9 +6578,31 @@ def _recover_uncertain_operation(
             reason_code="parent_start_recovery_uncertain",
             now=now,
         )
+        evidence = _make_transition_evidence(
+            plan_revision_id=task.plan_revision_id,
+            task_id=task.task_id,
+            operation_id=operation.operation_id,
+            task_revision=blocked_task.revision,
+            operation_revision=operation_replacement.operation_revision,
+            attempt_number=operation.attempt_number,
+            fencing_generation=task_replacement.fencing_generation,
+            previous_task_status=task.status,
+            next_task_status=TaskStatus.BLOCKED,
+            previous_operation_status=operation.status,
+            next_operation_status=operation_replacement.status,
+            reason_code=outcome.reason_code or "operation_start_uncertain",
+            budget=budget,
+            outcome=outcome,
+            started_at=operation.started_at,
+            completed_at=now,
+            now=now,
+        )
         candidate = _candidate_snapshot(
             current,
-            tasks=_replace_task(current, task_replacement),
+            tasks=_replace_task(
+                current,
+                replace(task_replacement, transition_evidence=evidence),
+            ),
             operations=_replace_operation(current, operation_replacement),
             attempts=_replace_attempt(
                 current,
@@ -5555,13 +6630,15 @@ def _recover_uncertain_operation(
         owner_id=None,
         lease_expires_at=None,
         fencing_generation=task.fencing_generation + 1,
-        last_reason_code=outcome.reason_code or "unknown_effect",
+        last_reason_code=outcome.reason_code or TaskReasonCode.UNKNOWN_EFFECT.value,
         last_error_category=outcome.error_category,
         last_diagnostic=outcome.diagnostic,
+        transition_evidence=None,
     )
     operation_replacement = replace(
         operation,
         status=OperationStatus.STALE,
+        task_revision=blocked_task.revision,
         operation_revision=operation.operation_revision + 1,
         completed_at=now,
         outcome=outcome,
@@ -5577,7 +6654,7 @@ def _recover_uncertain_operation(
     budget = current.budget.settle(
         operation.reservation_id,
         BudgetReservationState.UNRESOLVED,
-        reason_code=outcome.reason_code or "unknown_effect",
+        reason_code=outcome.reason_code or TaskReasonCode.UNKNOWN_EFFECT.value,
     )
     budget = _unresolve_linked_reserved_consumers(
         budget,
@@ -5586,9 +6663,31 @@ def _recover_uncertain_operation(
         reason_code="parent_recovery_uncertain",
         now=now,
     )
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=operation.operation_id,
+        task_revision=blocked_task.revision,
+        operation_revision=operation_replacement.operation_revision,
+        attempt_number=operation.attempt_number,
+        fencing_generation=task_replacement.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=TaskStatus.BLOCKED,
+        previous_operation_status=operation.status,
+        next_operation_status=operation_replacement.status,
+        reason_code=outcome.reason_code or "unknown_effect",
+        budget=budget,
+        outcome=outcome,
+        started_at=operation.started_at,
+        completed_at=now,
+        now=now,
+    )
     candidate = _candidate_snapshot(
         current,
-        tasks=_replace_task(current, task_replacement),
+        tasks=_replace_task(
+            current,
+            replace(task_replacement, transition_evidence=evidence),
+        ),
         operations=_replace_operation(current, operation_replacement),
         attempts=_replace_attempt(current, attempt_replacement),
         budget=budget,
@@ -5620,6 +6719,7 @@ def _recover_stale_task(
     *,
     expected_revision: int,
     decision: StaleRecoveryDecision,
+    clock: Clock,
     limits: TaskStoreLimits,
 ) -> tuple[TaskStoreSnapshot, TaskStoreSnapshot]:
     identity = _canonical_task_identity(identity)
@@ -5678,7 +6778,29 @@ def _recover_stale_task(
         last_reason_code=decision.reason_code,
         last_error_category=decision.outcome.error_category,
         last_diagnostic=decision.outcome.diagnostic,
+        transition_evidence=None,
     )
+    now = _clock_now(clock)
+    evidence = _make_transition_evidence(
+        plan_revision_id=task.plan_revision_id,
+        task_id=task.task_id,
+        operation_id=operation.operation_id,
+        task_revision=new_task.revision,
+        operation_revision=operation.operation_revision,
+        attempt_number=task.attempt_number,
+        fencing_generation=task.fencing_generation,
+        previous_task_status=task.status,
+        next_task_status=target,
+        previous_operation_status=operation.status,
+        next_operation_status=operation.status,
+        reason_code=decision.reason_code,
+        budget=budget,
+        outcome=decision.outcome,
+        started_at=operation.started_at,
+        completed_at=operation.completed_at,
+        now=now,
+    )
+    task_replacement = replace(task_replacement, transition_evidence=evidence)
     candidate = _candidate_snapshot(
         current,
         tasks=_replace_task(current, task_replacement),
@@ -6133,6 +7255,25 @@ class _TaskStoreOperations:
                 status,
                 expected_revision=expected_revision,
                 reason=reason,
+                clock=self._clock,
+                limits=self._limits,
+            ),
+        )
+
+    def cancel_ready_task(
+        self,
+        identity: TaskIdentity,
+        *,
+        expected_revision: int,
+    ) -> TaskSnapshot:
+        identity = _canonical_task_identity(identity)
+        return self._mutate(
+            identity.plan_revision_id,
+            lambda current: _cancel_ready_task(
+                current,
+                identity,
+                expected_revision=expected_revision,
+                clock=self._clock,
                 limits=self._limits,
             ),
         )
@@ -6310,6 +7451,7 @@ class _TaskStoreOperations:
                 operation_id,
                 expected_revision=expected_revision,
                 decision=decision,
+                clock=self._clock,
                 limits=self._limits,
             ),
         )
@@ -8209,10 +9351,12 @@ __all__ = [
     "TASK_SNAPSHOT_SCHEMA_VERSION",
     "TASK_STORE_SCHEMA_VERSION",
     "TaskClaim",
+    "TaskReasonCode",
     "TaskSnapshot",
     "TaskStore",
     "TaskStoreLimits",
     "TaskStoreSnapshot",
+    "TaskTransitionEvidence",
     "TerminalTaskFacts",
     "TransportCompletion",
     "UsageMeasurement",

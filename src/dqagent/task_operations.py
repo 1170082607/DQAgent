@@ -7,12 +7,14 @@ one claimed operation attempt.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+from enum import StrEnum
 from threading import BoundedSemaphore, Event, Lock, Thread, current_thread
 from time import monotonic
 from typing import Protocol, cast
@@ -39,7 +41,7 @@ from dqagent.errors import (
     TaskStoreValidationError,
 )
 from dqagent.execution import RunContext
-from dqagent.lifecycle import RunCoordinator
+from dqagent.lifecycle import RunCoordinator, RunScope
 from dqagent.task_store import (
     AttemptRecord,
     BudgetReservation,
@@ -55,9 +57,11 @@ from dqagent.task_store import (
     StateOwnerOutcome,
     TaskBudgetController,
     TaskClaim,
+    TaskReasonCode,
     TaskSnapshot,
     TaskStore,
     TaskStoreSnapshot,
+    TaskTransitionEvidence,
     TransportCompletion,
     UsageMeter,
 )
@@ -76,6 +80,12 @@ _MAX_REFERENCE_CHARACTERS = 256
 _MAX_KNOWLEDGE_KEYS = 32
 _MAX_DELAY_SECONDS = 3_600.0
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+_MAX_NOTIFICATION_OBSERVATIONS = 128
+_MAX_NOTIFICATION_REASON_CHARACTERS = 128
+_SAFE_NOTIFICATION_REASON_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789_.:-"
+)
+logger = logging.getLogger(__name__)
 
 
 def _bounded_text(
@@ -97,6 +107,27 @@ def _bounded_text(
         )
     if "\x00" in text or any(ord(character) < 32 or ord(character) == 127 for character in text):
         raise TaskStoreValidationError(f"{label} contains a control character")
+    return text
+
+
+def _notification_reason_code(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TaskStoreValidationError("notification reason code must be a string")
+    text = str.__str__(value)
+    if (
+        not text.strip()
+        or text != text.strip()
+        or len(text) > _MAX_NOTIFICATION_REASON_CHARACTERS
+        or not text.isascii()
+        or not text[0].isalnum()
+        or not text[-1].isalnum()
+        or any(character not in _SAFE_NOTIFICATION_REASON_CHARACTERS for character in text)
+    ):
+        raise TaskStoreValidationError(
+            "notification reason code must be a sanitized diagnostic code"
+        )
     return text
 
 
@@ -215,6 +246,14 @@ class TaskOutcomeDecision:
 
     task_status: TaskStatus
     reason: TaskTransitionReason
+
+
+class _OperationCancelled(RunCancelledError):
+    """Cancellation carrying adapter-owned effect evidence to the scheduler."""
+
+    def __init__(self, outcome: OperationOutcome) -> None:
+        super().__init__("operation cancelled")
+        self.operation_outcome = outcome
 
 
 def _has_proven_no_effect(outcome: OperationOutcome) -> bool:
@@ -353,9 +392,12 @@ class DeterministicOperationExecutor:
             )
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
-        context.check_active()
-        if self._delay_seconds:
-            context.wait(self._delay_seconds)
+        try:
+            context.check_active()
+            if self._delay_seconds:
+                context.wait(self._delay_seconds)
+        except RunCancelledError as exc:
+            raise _OperationCancelled(_cooperative_cancellation_outcome(no_effect=True)) from exc
         if self._factory is not None:
             result = self._factory(attempt, context)
         elif self._outcomes is not None:
@@ -379,6 +421,116 @@ class OperationNotification:
     operation_revision: int
     attempt_number: int
     reason_code: str | None
+    transition_evidence: TaskTransitionEvidence | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.handle, OperationHandle):
+            raise TaskStoreValidationError("operation notification requires an operation handle")
+        if not isinstance(self.task_status, TaskStatus):
+            try:
+                object.__setattr__(self, "task_status", TaskStatus(str(self.task_status)))
+            except (TypeError, ValueError) as exc:
+                raise TaskStoreValidationError(
+                    "operation notification task status is invalid"
+                ) from exc
+        if not isinstance(self.operation_status, OperationStatus):
+            try:
+                object.__setattr__(
+                    self,
+                    "operation_status",
+                    OperationStatus(str(self.operation_status)),
+                )
+            except (TypeError, ValueError) as exc:
+                raise TaskStoreValidationError(
+                    "operation notification operation status is invalid"
+                ) from exc
+        if not self.operation_status.is_terminal:
+            raise TaskStoreValidationError(
+                "operation notification status must be terminal"
+            )
+        for field_name, value in (
+            ("task revision", self.task_revision),
+            ("operation revision", self.operation_revision),
+            ("attempt number", self.attempt_number),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise TaskStoreValidationError(
+                    f"operation notification {field_name} is invalid"
+                )
+        object.__setattr__(self, "reason_code", _notification_reason_code(self.reason_code))
+        if self.transition_evidence is not None and not isinstance(
+            self.transition_evidence,
+            TaskTransitionEvidence,
+        ):
+            raise TaskStoreValidationError(
+                "operation notification transition evidence is invalid"
+            )
+        evidence = self.transition_evidence
+        if evidence is not None and (
+            evidence.plan_revision_id != self.handle.plan_revision_id
+            or evidence.operation_id != self.handle.operation_id
+            or evidence.next_task_status is not self.task_status
+            or evidence.next_operation_status is not self.operation_status
+            or evidence.task_revision != self.task_revision
+            or evidence.operation_revision != self.operation_revision
+            or evidence.attempt_number != self.attempt_number
+        ):
+            raise TaskStoreValidationError(
+                "operation notification transition evidence does not match projection"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "handle": self.handle.to_dict(),
+            "task_status": self.task_status.value,
+            "operation_status": self.operation_status.value,
+            "task_revision": self.task_revision,
+            "operation_revision": self.operation_revision,
+            "attempt_number": self.attempt_number,
+            "reason_code": self.reason_code,
+            "transition_evidence": (
+                self.transition_evidence.to_dict()
+                if self.transition_evidence is not None
+                else None
+            ),
+        }
+
+
+class NotificationDeliveryStatus(StrEnum):
+    """Process-local observation of one best-effort notification attempt."""
+
+    CALLBACK_COMPLETED = "callback_completed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationDeliveryObservation:
+    """Bounded observer evidence; it is never task state or recovery authority."""
+
+    handle: OperationHandle
+    status: NotificationDeliveryStatus
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.handle, OperationHandle):
+            raise TaskStoreValidationError("notification observation requires an operation handle")
+        if not isinstance(self.status, NotificationDeliveryStatus):
+            try:
+                object.__setattr__(
+                    self,
+                    "status",
+                    NotificationDeliveryStatus(str(self.status)),
+                )
+            except (TypeError, ValueError) as exc:
+                raise TaskStoreValidationError(
+                    "notification observation status is invalid"
+                ) from exc
+        if self.reason_code is not None:
+            object.__setattr__(
+                self,
+                "reason_code",
+                _notification_reason_code(self.reason_code),
+            )
 
 
 class NotificationSink(Protocol):
@@ -400,6 +552,7 @@ def _notification_from_projection(
         operation_revision=projection.operation_revision,
         attempt_number=projection.attempt_number,
         reason_code=projection.outcome.reason_code if projection.outcome else None,
+        transition_evidence=projection.transition_evidence,
     )
 
 
@@ -410,6 +563,7 @@ class _LeaseState:
     stop: Event = field(default_factory=Event)
     lock: Lock = field(default_factory=Lock)
     lost: bool = False
+    expired_snapshot: TaskStoreSnapshot | None = None
 
 
 class LocalBoundedScheduler:
@@ -488,9 +642,22 @@ class LocalBoundedScheduler:
         self._cancel_requests: dict[OperationHandle, str] = {}
         self._lease_states: dict[OperationHandle, _LeaseState] = {}
         self._lease_threads: dict[OperationHandle, Thread] = {}
+        self._notification_observations: dict[
+            OperationHandle,
+            NotificationDeliveryObservation,
+        ] = {}
+        self._notification_slots = BoundedSemaphore(max_active_operations)
+        self._notification_threads: set[Thread] = set()
 
     def supports(self, executor_ref: str) -> bool:
         return executor_ref in self._executors
+
+    @property
+    def notification_observations(self) -> tuple[NotificationDeliveryObservation, ...]:
+        """Return bounded local delivery observations, never durable task truth."""
+
+        with self._lock:
+            return tuple(self._notification_observations.values())
 
     def submit(
         self,
@@ -566,7 +733,8 @@ class LocalBoundedScheduler:
         if future is None:
             return self.poll(handle)
         try:
-            return future.result(timeout=timeout)
+            future.result(timeout=timeout)
+            return self.poll(handle)
         except TimeoutError:
             raise
         finally:
@@ -595,6 +763,38 @@ class LocalBoundedScheduler:
                     owner_id=projection.owner_id,
                     fencing_generation=projection.fencing_generation,
                 )
+            except TaskLeaseExpiredError:
+                try:
+                    snapshot = self._store.expire_lease(
+                        TaskIdentity(handle.plan_revision_id, projection.task_id),
+                        handle.operation_id,
+                        expected_revision=projection.task_revision,
+                    )
+                except TaskStoreConflictError:
+                    try:
+                        projection = self.poll(handle)
+                    except TaskStoreError as exc:
+                        raise OperationSubmissionError(
+                            "accepted operation expiry outcome could not be observed"
+                        ) from exc
+                    if projection.terminal:
+                        return projection
+                    if projection.operation_status is OperationStatus.RUNNING:
+                        self._cancel_context(handle, reason)
+                        try:
+                            return self.poll(handle)
+                        except TaskStoreError as exc:
+                            raise OperationSubmissionError(
+                                "operation cancellation outcome could not be observed"
+                            ) from exc
+                    if projection.operation_status is OperationStatus.ACCEPTED:
+                        return self._recover_accepted_cleanup_failure(handle)
+                    return projection
+                except TaskStoreError:
+                    return self._recover_accepted_cleanup_failure(handle)
+                terminal = self._projection_from_snapshot(snapshot, handle)
+                self._notify(handle, terminal)
+                return terminal
             except TaskStoreConflictError:
                 try:
                     projection = self.poll(handle)
@@ -634,6 +834,7 @@ class LocalBoundedScheduler:
             claims = tuple(self._claims.values())
             lease_states = tuple(self._lease_states.values())
             lease_threads = tuple(self._lease_threads.values())
+            notification_threads = tuple(self._notification_threads)
         for context in contexts:
             context.cancel("scheduler shutdown")
         for lease_state in lease_states:
@@ -660,6 +861,13 @@ class LocalBoundedScheduler:
                 if lease_thread is not current_thread():
                     with suppress(Exception):
                         lease_thread.join(timeout=remaining)
+            for notification_thread in notification_threads:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                if notification_thread is not current_thread():
+                    with suppress(Exception):
+                        notification_thread.join(timeout=remaining)
         cleanup_error: OperationSubmissionError | None = None
         for claim in claims:
             try:
@@ -686,6 +894,7 @@ class LocalBoundedScheduler:
         with self._lock:
             self._claims.pop(handle, None)
         attempt = OperationAttempt.from_claim(claim)
+        slot_released = False
         try:
             try:
                 started_operation = self._store.start_operation(
@@ -703,7 +912,7 @@ class LocalBoundedScheduler:
                 )
             except TaskLeaseExpiredError:
                 try:
-                    self._store.expire_lease(
+                    snapshot = self._store.expire_lease(
                         attempt.identity,
                         attempt.operation.operation_id,
                         expected_revision=attempt.task.revision,
@@ -714,7 +923,11 @@ class LocalBoundedScheduler:
                         attempt,
                         allow_pre_start_release=False,
                     )
-                return self.poll(handle)
+                terminal = self._projection_from_snapshot(snapshot, handle)
+                self._slots.release()
+                slot_released = True
+                self._notify(handle, terminal)
+                return terminal
             except TaskStoreConflictError:
                 return self._recover_start_failure(
                     handle,
@@ -761,9 +974,16 @@ class LocalBoundedScheduler:
 
             try:
                 executor = self._executors[attempt.task.task.spec.executor_ref]
+                adapter_invoked = False
+
+                def invoke(scope: RunScope) -> OperationOutcome:
+                    nonlocal adapter_invoked
+                    adapter_invoked = True
+                    return executor.execute(attempt, scope.context)
+
                 try:
                     coordinated = self._run_coordinator.execute(
-                        lambda scope: executor.execute(attempt, scope.context),
+                        invoke,
                         context=context,
                     )
                     outcome = coordinated.value
@@ -772,17 +992,37 @@ class LocalBoundedScheduler:
                     if outcome.operation_status is OperationStatus.STALE:
                         raise TypeError("operation executor cannot return a stale outcome")
                 except Exception as exc:
-                    outcome = _outcome_from_exception(exc)
-                return self._commit_outcome(handle, attempt, lease_state, outcome)
+                    outcome = _outcome_from_exception(
+                        exc,
+                        operation_invoked=adapter_invoked,
+                    )
+                projection = self._commit_outcome(
+                    handle,
+                    attempt,
+                    lease_state,
+                    outcome,
+                    notify=False,
+                )
+                self._slots.release()
+                slot_released = True
+                self._notify(handle, projection)
+                return projection
             finally:
-                self._stop_lease(handle, lease_state, lease_thread)
+                try:
+                    self._stop_lease(handle, lease_state, lease_thread)
+                except Exception:
+                    logger.exception(
+                        "operation cleanup failed",
+                        extra={"operation_id": attempt.operation.operation_id.value},
+                    )
         finally:
             with self._lock:
                 self._contexts.pop(handle, None)
                 self._cancel_requests.pop(handle, None)
                 self._lease_states.pop(handle, None)
                 self._lease_threads.pop(handle, None)
-            self._slots.release()
+            if not slot_released:
+                self._slots.release()
 
     def _commit_outcome(
         self,
@@ -790,9 +1030,19 @@ class LocalBoundedScheduler:
         attempt: OperationAttempt,
         lease_state: _LeaseState,
         outcome: OperationOutcome,
+        *,
+        notify: bool = True,
     ) -> OperationPollingProjection:
         with lease_state.lock:
             expected_revision = lease_state.revision
+            if lease_state.lost:
+                return self._recover_fence_loss(
+                    handle,
+                    attempt,
+                    lease_state,
+                    expected_revision,
+                    notify=notify,
+                )
             try:
                 snapshot = self._task_service.terminal_commit(
                     attempt.identity,
@@ -841,7 +1091,62 @@ class LocalBoundedScheduler:
                         "operation terminal commit failed; no automatic retry was attempted"
                     ) from recovery_error
         projection = self._projection_from_snapshot(snapshot, handle)
-        self._notify(handle, projection)
+        if notify:
+            self._notify(handle, projection)
+        return projection
+
+    def _recover_fence_loss(
+        self,
+        handle: OperationHandle,
+        attempt: OperationAttempt,
+        lease_state: _LeaseState,
+        expected_revision: int,
+        *,
+        notify: bool = True,
+    ) -> OperationPollingProjection:
+        try:
+            current = self.poll(handle)
+        except TaskStoreError as exc:
+            raise OperationTerminalCommitError(
+                "operation fence loss could not be observed; no automatic retry was attempted"
+            ) from exc
+        if current.operation_status.is_terminal:
+            if lease_state.expired_snapshot is not None:
+                lease_state.expired_snapshot = None
+                if notify:
+                    self._notify(handle, current)
+            return current
+        try:
+            snapshot = self._store.recover_uncertain_operation(
+                attempt.identity,
+                attempt.operation.operation_id,
+                expected_revision=expected_revision,
+                owner_id=attempt.operation.owner_id,
+                fencing_generation=attempt.operation.fencing_generation,
+                outcome=_fence_loss_outcome(),
+            )
+        except TaskStoreConflictError:
+            try:
+                current = self.poll(handle)
+            except TaskStoreError as exc:
+                raise OperationTerminalCommitError(
+                    "operation fence loss outcome could not be observed; "
+                    "no automatic retry was attempted"
+                ) from exc
+            if current.operation_status.is_terminal:
+                return current
+            raise OperationTerminalCommitError(
+                "operation fence loss rejected terminal recovery; "
+                "no automatic retry was attempted"
+            ) from None
+        except TaskStoreError as exc:
+            raise OperationTerminalCommitError(
+                "operation fence loss recovery failed; no automatic retry was attempted"
+            ) from exc
+        lease_state.expired_snapshot = None
+        projection = self._projection_from_snapshot(snapshot, handle)
+        if notify:
+            self._notify(handle, projection)
         return projection
 
     def _recover_start_failure(
@@ -858,6 +1163,7 @@ class LocalBoundedScheduler:
                 "operation start outcome could not be observed"
             ) from exc
         if projection.terminal:
+            self._notify(handle, projection)
             return projection
         if allow_pre_start_release and projection.operation_status is OperationStatus.ACCEPTED:
             try:
@@ -876,6 +1182,7 @@ class LocalBoundedScheduler:
                         "operation start outcome could not be observed"
                     ) from poll_error
                 if projection.terminal:
+                    self._notify(handle, projection)
                     return projection
             except TaskStoreError:
                 pass
@@ -926,6 +1233,7 @@ class LocalBoundedScheduler:
                 "accepted operation cleanup outcome could not be observed"
             ) from exc
         if projection.terminal:
+            self._notify(handle, projection)
             return projection
         if projection.operation_status is OperationStatus.ACCEPTED:
             outcome = _uncertain_start_outcome()
@@ -950,6 +1258,7 @@ class LocalBoundedScheduler:
                     "accepted operation cleanup outcome could not be observed"
                 ) from exc
             if current.terminal:
+                self._notify(handle, current)
                 return current
             raise OperationSubmissionError(
                 "accepted operation cleanup could not be confirmed"
@@ -993,7 +1302,7 @@ class LocalBoundedScheduler:
                     lease_state.revision = task.revision
                 except TaskLeaseExpiredError:
                     with suppress(TaskStoreError):
-                        self._store.expire_lease(
+                        lease_state.expired_snapshot = self._store.expire_lease(
                             attempt.identity,
                             attempt.operation.operation_id,
                             expected_revision=lease_state.revision,
@@ -1020,12 +1329,17 @@ class LocalBoundedScheduler:
             lease_thread.join(timeout=max(0.1, self._lease_renewal_interval * 2))
 
     def _cancel_context(self, handle: OperationHandle, reason: str) -> None:
+        cancellation_reason = TaskReasonCode.CANCELLATION_REQUESTED.value
         with self._lock:
             context = self._contexts.get(handle)
             if context is None:
-                self._cancel_requests[handle] = reason
+                if handle not in self._claims and handle not in self._futures:
+                    raise OperationUnavailableError(
+                        "operation is not owned by this scheduler"
+                    )
+                self._cancel_requests[handle] = cancellation_reason
                 return
-        context.cancel(reason)
+        context.cancel(cancellation_reason)
 
     def _release_accepted(self, claim: TaskClaim) -> OperationPollingProjection:
         handle = OperationHandle(claim.task.plan_revision_id, claim.operation.operation_id)
@@ -1047,11 +1361,107 @@ class LocalBoundedScheduler:
         sink = self._notification_sink
         if sink is None:
             return
+        if not projection.operation_status.is_terminal:
+            return
         try:
-            sink.notify(_notification_from_projection(handle, projection))
+            authoritative = self.poll(handle)
+        except TaskStoreError:
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_delivery_failure",
+            )
+            return
+        if not authoritative.operation_status.is_terminal:
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_commit_not_observed",
+            )
+            return
+        try:
+            notification = _notification_from_projection(handle, authoritative)
+        except Exception:
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_delivery_failure",
+            )
+            return
+        if not self._notification_slots.acquire(blocking=False):
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_delivery_failure",
+            )
+            return
+        worker = Thread(
+            target=self._deliver_notification,
+            args=(handle, notification),
+            name=f"dqagent-notification-{handle.operation_id.value}",
+            daemon=True,
+        )
+        with self._lock:
+            self._notification_threads.add(worker)
+        try:
+            worker.start()
+        except Exception:
+            with self._lock:
+                self._notification_threads.discard(worker)
+            self._notification_slots.release()
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_delivery_failure",
+            )
+
+    def _deliver_notification(
+        self,
+        handle: OperationHandle,
+        notification: OperationNotification,
+    ) -> None:
+        sink = self._notification_sink
+        try:
+            if sink is None:
+                return
+            sink.notify(notification)
         except Exception:
             # Notification is an observation hint and cannot change committed state.
-            return
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.FAILED,
+                reason_code="notification_delivery_failure",
+            )
+        else:
+            self._record_notification_observation(
+                handle,
+                NotificationDeliveryStatus.CALLBACK_COMPLETED,
+            )
+        finally:
+            self._notification_slots.release()
+            with self._lock:
+                self._notification_threads.discard(current_thread())
+
+    def _record_notification_observation(
+        self,
+        handle: OperationHandle,
+        status: NotificationDeliveryStatus,
+        *,
+        reason_code: str | None = None,
+    ) -> None:
+        observation = NotificationDeliveryObservation(
+            handle=handle,
+            status=status,
+            reason_code=reason_code,
+        )
+        with self._lock:
+            if (
+                handle not in self._notification_observations
+                and len(self._notification_observations) >= _MAX_NOTIFICATION_OBSERVATIONS
+            ):
+                oldest = next(iter(self._notification_observations))
+                self._notification_observations.pop(oldest, None)
+            self._notification_observations[handle] = observation
 
     @staticmethod
     def _projection_from_snapshot(
@@ -1062,28 +1472,94 @@ class LocalBoundedScheduler:
         return OperationPollingProjection.from_snapshot(snapshot, operation)
 
 
-def _outcome_from_exception(error: BaseException) -> OperationOutcome:
+def _outcome_from_exception(
+    error: BaseException,
+    *,
+    operation_invoked: bool = True,
+) -> OperationOutcome:
+    operation_outcome = getattr(error, "operation_outcome", None)
+    if isinstance(operation_outcome, OperationOutcome):
+        return operation_outcome
     if isinstance(error, RunCancelledError):
-        reason = "operation_cancelled"
-        category = error.category.value
-    elif isinstance(error, RunDeadlineExceededError):
+        if operation_invoked:
+            return _cooperative_cancellation_outcome(no_effect=False)
+        return _cooperative_cancellation_outcome(no_effect=True)
+    if isinstance(error, RunDeadlineExceededError):
         reason = "operation_timeout"
         category = error.category.value
+        status = OperationStatus.BLOCKED
+        effect_state = EffectState.UNKNOWN
+        transport_completion = TransportCompletion.MAYBE_SENT
+        observation_completeness = ObservationCompleteness.UNAVAILABLE
+        retry_safety = RetrySafety.REQUIRES_RECONCILIATION
+        state_owner_outcome = StateOwnerOutcome.UNKNOWN
     elif isinstance(error, DQAgentError):
         reason = "operation_execution_failed"
         category = error.category.value
+        status = OperationStatus.BLOCKED
+        effect_state = EffectState.UNKNOWN
+        transport_completion = TransportCompletion.MAYBE_SENT
+        observation_completeness = ObservationCompleteness.UNAVAILABLE
+        retry_safety = RetrySafety.REQUIRES_RECONCILIATION
+        state_owner_outcome = StateOwnerOutcome.UNKNOWN
     else:
         reason = "operation_execution_failed"
         category = "internal"
+        status = OperationStatus.BLOCKED
+        effect_state = EffectState.UNKNOWN
+        transport_completion = TransportCompletion.MAYBE_SENT
+        observation_completeness = ObservationCompleteness.UNAVAILABLE
+        retry_safety = RetrySafety.REQUIRES_RECONCILIATION
+        state_owner_outcome = StateOwnerOutcome.UNKNOWN
     return OperationOutcome(
-        operation_status=OperationStatus.BLOCKED,
+        operation_status=status,
+        effect_state=effect_state,
+        transport_completion=transport_completion,
+        observation_completeness=observation_completeness,
+        retry_safety=retry_safety,
+        state_owner_outcome=state_owner_outcome,
+        reason_code=reason,
+        error_category=category,
+    )
+
+
+def _cooperative_cancellation_outcome(
+    *,
+    no_effect: bool,
+    error_category: str | None = "cancelled",
+) -> OperationOutcome:
+    if no_effect:
+        return OperationOutcome(
+            operation_status=OperationStatus.CANCELLED,
+            effect_state=EffectState.NONE,
+            transport_completion=TransportCompletion.NOT_SENT,
+            observation_completeness=ObservationCompleteness.COMPLETE,
+            retry_safety=RetrySafety.SAFE,
+            state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+            reason_code=TaskReasonCode.OPERATION_CANCELLED.value,
+            error_category=error_category,
+        )
+    return OperationOutcome(
+        operation_status=OperationStatus.CANCELLED,
         effect_state=EffectState.UNKNOWN,
         transport_completion=TransportCompletion.MAYBE_SENT,
         observation_completeness=ObservationCompleteness.UNAVAILABLE,
         retry_safety=RetrySafety.REQUIRES_RECONCILIATION,
         state_owner_outcome=StateOwnerOutcome.UNKNOWN,
-        reason_code=reason,
-        error_category=category,
+        reason_code=TaskReasonCode.OPERATION_CANCELLED_POSSIBLE_EFFECT.value,
+        error_category=error_category,
+    )
+
+
+def _fence_loss_outcome() -> OperationOutcome:
+    return OperationOutcome(
+        operation_status=OperationStatus.STALE,
+        effect_state=EffectState.UNKNOWN,
+        transport_completion=TransportCompletion.MAYBE_SENT,
+        observation_completeness=ObservationCompleteness.UNAVAILABLE,
+        retry_safety=RetrySafety.REQUIRES_RECONCILIATION,
+        state_owner_outcome=StateOwnerOutcome.UNKNOWN,
+        reason_code=TaskReasonCode.STALE_FENCE.value,
     )
 
 
@@ -1290,7 +1766,11 @@ class WorkflowOperationExecutor:
                     ),
                 )
             return _workflow_unavailable("workflow_state_owner_unavailable")
-        except (RunCancelledError, RunDeadlineExceededError) as exc:
+        except RunCancelledError as exc:
+            raise _OperationCancelled(
+                _cooperative_cancellation_outcome(no_effect=not execution_started)
+            ) from exc
+        except RunDeadlineExceededError as exc:
             return OperationOutcome(
                 operation_status=OperationStatus.BLOCKED,
                 effect_state=EffectState.UNKNOWN,
@@ -1502,7 +1982,11 @@ class SessionOperationExecutor:
             return _session_unavailable("session_state_owner_unavailable")
         except (TaskBudgetError, BudgetExceededError) as exc:
             return _session_budget_exceeded(error_category=exc.category.value)
-        except (RunCancelledError, RunDeadlineExceededError) as exc:
+        except RunCancelledError as exc:
+            raise _OperationCancelled(
+                _cooperative_cancellation_outcome(no_effect=not execution_started)
+            ) from exc
+        except RunDeadlineExceededError as exc:
             return OperationOutcome(
                 operation_status=OperationStatus.BLOCKED,
                 effect_state=EffectState.UNKNOWN,
@@ -1588,6 +2072,8 @@ def _session_budget_exceeded(*, error_category: str | None = None) -> OperationO
 __all__ = [
     "DeterministicOperationExecutor",
     "LocalBoundedScheduler",
+    "NotificationDeliveryObservation",
+    "NotificationDeliveryStatus",
     "NotificationSink",
     "OperationAttempt",
     "OperationExecutor",

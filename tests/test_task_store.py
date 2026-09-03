@@ -223,7 +223,7 @@ def test_p11_t2_expected_revision_conflict_is_atomic(
     clock = ManualClock()
     store = make_store(kind, tmp_path, clock)
     plan = make_plan("task-1")
-    store.create_plan(plan)
+    store.create_plan(plan, budget=BudgetSnapshot(capacity_units=3))
 
     changed = store.apply_task_transition(
         identity(plan, "task-1"),
@@ -690,6 +690,7 @@ def test_p11_t3_sqlite_load_rejects_cancelled_unknown_effect(tmp_path: Path) -> 
         ),
         owner_id=None,
         lease_expires_at=None,
+        transition_evidence=None,
     )
     attempt_replacement = AttemptRecord.from_operation(operation_replacement)
     budget = current.budget.settle(
@@ -1413,6 +1414,205 @@ def test_p11_t3_safe_no_effect_recovery_is_distinct_from_unknown_effect_blocking
     assert blocked.task("unknown-task").last_reason_code == "unknown_effect"
     assert blocked.budget.unresolved_units == 1
     assert unknown_decision.action is StaleRecoveryAction.BLOCKED
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t8_stale_recovery_elapsed_evidence_uses_store_clock(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan)
+    operation_id, running_revision = prepare_running(store, plan)
+
+    clock.current = NOW + timedelta(seconds=30)
+    stale = store.expire_lease(
+        identity(plan, "task-1"),
+        operation_id,
+        expected_revision=running_revision,
+    )
+    recovered = store.recover_stale_task(
+        identity(plan, "task-1"),
+        operation_id,
+        expected_revision=stale.task("task-1").revision,
+        decision=StaleRecoveryDecision.bind(
+            stale.operation(operation_id),
+            OperationOutcome(
+                operation_status=OperationStatus.STALE,
+                effect_state=EffectState.NONE,
+                transport_completion=TransportCompletion.NOT_SENT,
+                observation_completeness=ObservationCompleteness.COMPLETE,
+                retry_safety=RetrySafety.SAFE,
+                state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+            ),
+        ),
+    )
+
+    evidence = recovered.task("task-1").transition_evidence
+    assert evidence is not None
+    assert evidence.elapsed_seconds == pytest.approx(30.0)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t8_transition_evidence_is_cross_validated(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan)
+    operation_id, running_revision = prepare_running(store, plan)
+    running_task = store.load_task(identity(plan, "task-1"))
+    terminal = store.terminal_commit(
+        identity(plan, "task-1"),
+        operation_id,
+        expected_revision=running_revision,
+        owner_id="owner-a",
+        fencing_generation=running_task.fencing_generation,
+        outcome=successful_outcome(),
+        task_status=TaskStatus.SUCCEEDED,
+        reason=TaskTransitionReason.OPERATION_SUCCEEDED,
+    )
+    task = terminal.task("task-1")
+    evidence = task.transition_evidence
+    assert evidence is not None
+    forged_evidence = replace(
+        evidence,
+        operation_id=OperationId("forged-operation"),
+        previous_task_status=TaskStatus.PENDING,
+        committed_units=terminal.budget.committed_units + 1,
+    )
+    forged_task = replace(task, transition_evidence=forged_evidence)
+
+    if kind == "memory":
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            replace(terminal, tasks=(forged_task,))
+    else:
+        path = tmp_path / "tasks.sqlite3"
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                """
+                UPDATE task_tasks SET task_json=?
+                WHERE plan_id=? AND plan_revision=? AND task_id=?
+                """,
+                (
+                    json.dumps(forged_task.to_dict(), sort_keys=True, separators=(",", ":")),
+                    plan.plan_id.value,
+                    plan.revision,
+                    "task-1",
+                ),
+            )
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            store.load_snapshot(plan.revision_id)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t8_transition_evidence_rejects_self_consistent_wrong_budget(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan, budget=BudgetSnapshot(capacity_units=3))
+    operation_id, running_revision = prepare_running(store, plan)
+    running_task = store.load_task(identity(plan, "task-1"))
+    terminal = store.terminal_commit(
+        identity(plan, "task-1"),
+        operation_id,
+        expected_revision=running_revision,
+        owner_id="owner-a",
+        fencing_generation=running_task.fencing_generation,
+        outcome=successful_outcome(),
+        task_status=TaskStatus.SUCCEEDED,
+        reason=TaskTransitionReason.OPERATION_SUCCEEDED,
+    )
+    task = terminal.task("task-1")
+    evidence = task.transition_evidence
+    assert evidence is not None
+    forged_committed = evidence.committed_units + 1
+    forged_evidence = replace(
+        evidence,
+        committed_units=forged_committed,
+        available_units=(
+            terminal.budget.capacity_units
+            - forged_committed
+            - evidence.reserved_units
+            - evidence.unresolved_units
+        ),
+    )
+    forged_task = replace(task, transition_evidence=forged_evidence)
+
+    if kind == "memory":
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            replace(terminal, tasks=(forged_task,))
+    else:
+        path = tmp_path / "tasks.sqlite3"
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                """
+                UPDATE task_tasks SET task_json=?
+                WHERE plan_id=? AND plan_revision=? AND task_id=?
+                """,
+                (
+                    json.dumps(forged_task.to_dict(), sort_keys=True, separators=(",", ":")),
+                    plan.plan_id.value,
+                    plan.revision,
+                    "task-1",
+                ),
+            )
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            store.load_snapshot(plan.revision_id)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t8_operation_free_transition_evidence_binds_status_and_attempt(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan)
+    mark_ready(store, plan, "task-1")
+    cancelled = store.cancel_ready_task(
+        identity(plan, "task-1"),
+        expected_revision=1,
+    )
+    task = cancelled
+    evidence = task.transition_evidence
+    assert evidence is not None
+    forged_evidence = replace(
+        evidence,
+        previous_task_status=TaskStatus.RUNNING,
+        attempt_number=999,
+    )
+    forged_task = replace(task, transition_evidence=forged_evidence)
+    snapshot = store.load_snapshot(plan.revision_id)
+
+    if kind == "memory":
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            replace(snapshot, tasks=(forged_task,))
+    else:
+        path = tmp_path / "tasks.sqlite3"
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                """
+                UPDATE task_tasks SET task_json=?
+                WHERE plan_id=? AND plan_revision=? AND task_id=?
+                """,
+                (
+                    json.dumps(forged_task.to_dict(), sort_keys=True, separators=(",", ":")),
+                    plan.plan_id.value,
+                    plan.revision,
+                    "task-1",
+                ),
+            )
+        with pytest.raises(TaskStoreCorruptError, match="transition evidence"):
+            store.load_snapshot(plan.revision_id)
 
 
 def test_p11_t3_forged_safe_retry_decision_is_rejected() -> None:

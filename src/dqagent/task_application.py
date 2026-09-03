@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import cast
 
-from dqagent.errors import OperationSubmissionError, TaskNotReadyError
+from dqagent.errors import (
+    OperationSubmissionError,
+    TaskNotReadyError,
+    TaskStoreConflictError,
+)
 from dqagent.planning import (
     PlanAndExecuteStrategy,
     PlanningAuthority,
@@ -106,6 +110,17 @@ class TaskService:
             outcome=outcome,
             task_status=decision.task_status,
             reason=decision.reason,
+        )
+
+    def cancel_ready_task(self, identity: TaskIdentity) -> TaskSnapshot:
+        """Cancel a ready task before any operation claim can win."""
+
+        task = self._store.load_task(identity)
+        if task.status is not TaskStatus.READY:
+            raise TaskStoreConflictError("only a ready task may be cancelled before claim")
+        return self._store.cancel_ready_task(
+            identity,
+            expected_revision=task.revision,
         )
 
 
@@ -329,6 +344,43 @@ class TaskApplication:
         reason: str = "operation cancellation requested",
     ) -> OperationPollingProjection:
         return self._scheduler.cancel(handle, reason=reason)
+
+    def cancel_task(
+        self,
+        plan_revision_id: PlanRevisionId,
+        task_id: TaskId | str,
+        *,
+        reason: str = "cancellation_requested",
+    ) -> TaskSnapshot:
+        """Cancel a task through its current ready or running lifecycle."""
+
+        identity = TaskIdentity(
+            plan_revision_id,
+            task_id if isinstance(task_id, TaskId) else TaskId(task_id),
+        )
+        for _ in range(3):
+            task = self._store.load_task(identity)
+            if task.status is TaskStatus.PENDING:
+                try:
+                    self._service.ensure_ready(identity)
+                except TaskStoreConflictError:
+                    continue
+                continue
+            if task.status is TaskStatus.READY:
+                try:
+                    return self._service.cancel_ready_task(identity)
+                except TaskStoreConflictError:
+                    continue
+            if task.status is TaskStatus.RUNNING:
+                if task.current_operation_id is None:
+                    raise TaskStoreConflictError("running task is missing its operation identity")
+                self._scheduler.cancel(
+                    OperationHandle(plan_revision_id, task.current_operation_id),
+                    reason=reason,
+                )
+                return self._store.load_task(identity)
+            return task
+        raise TaskStoreConflictError("task cancellation lost its ready/claim race")
 
     def close(self, *, wait: bool = True, timeout: float | None = None) -> None:
         if self._owns_scheduler:
