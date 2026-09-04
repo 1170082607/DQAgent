@@ -9,12 +9,13 @@ within its bounded v1 coding-harness scope, and Phase 10 is complete within its 
 scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
 deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
-host/process isolation readiness. Phase 11 T4-T9 are implemented in the current worktree:
+ host/process isolation readiness. Phase 11 T4-T10 are implemented in the current worktree:
 the bounded local operation/state-owner path now includes aggregate hard-count reservations,
 provider-neutral observed usage, fail-closed unmeasured evidence, opt-in planning strategies,
 safe-point replanning, bounded reflection, cancellation/notification observability, and a
-versioned deterministic task-control-plane smoke evaluator. Representative baseline comparison,
-later evaluation checkpoints, and Phase 11 release/production-readiness claims remain out of scope.
+versioned deterministic task-control-plane smoke evaluator, and a 15-case representative suite with
+a committed deterministic baseline. T11 closure, live-model quality, and Phase 11
+release/production-readiness claims remain out of scope.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -64,6 +65,10 @@ workspace actions, bounded diffs, trusted validators, and deterministic regressi
 - A versioned disposable coding-evaluation substrate with fixture digests, fresh temporary
   repositories, production-path execution, direct predicates, bounded reports, cleanup status, and a
   committed 10-case credential-free representative baseline.
+- A versioned Phase 11 task-control-plane evaluation suite with production-path dependency,
+  ownership/recovery, handle, workflow/session, budget, replanning, and strategy cases plus a
+  committed 15-case deterministic baseline. The suite uses controlled local fixtures and does not
+  claim live planning quality, distributed recovery, isolation, rollback, or exactly-once effects.
 - A bounded model/tool/observation loop with repeated-call protection.
 - Structured recovery observations for invalid arguments, unknown tools, timeouts, and tool errors.
 - Built-in `current_time` and deterministic `get_weather` demonstration tools.
@@ -459,7 +464,8 @@ src/dqagent/runtime.py Observable agent runtime and retry policy
 src/dqagent/execution.py Run identity, deadline, and cancellation context
 src/dqagent/events.py Shared agent/workflow lifecycle events
 src/dqagent/evaluation.py Behavioral case loader, runner, checks, and reports
-src/dqagent/task_evaluation.py Versioned Phase 11 task-control-plane smoke runner and reports
+src/dqagent/task_evaluation.py Versioned Phase 11 task-control-plane smoke/representative runner
+and reports
 src/dqagent/task_evaluation_cli.py `dqagent-task-eval` command-line entry point
 src/dqagent/context.py Prompt assembly, knowledge loading, budgets, and compaction
 src/dqagent/repository_context.py Contained instructions, skill catalog/body loading, and provenance
@@ -511,7 +517,10 @@ dqagent-memory-eval
 dqagent-coding-eval --mode deterministic
 dqagent-mcp-eval --mode deterministic \
   --suite evaluations/cases/phase-10-mcp-baseline-v1.json
-dqagent-task-eval --mode deterministic
+dqagent-task-eval --mode deterministic \
+  --suite evaluations/cases/phase-11-task-smoke-v1.json
+dqagent-task-eval --mode deterministic \
+  --suite evaluations/cases/phase-11-task-baseline-v1.json
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
@@ -523,6 +532,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Architecture Decision Records](docs/adr/README.md)
 - [Learning Notes](docs/learning/README.md)
 - [Phase 10 Closure Record](docs/learning/phase-10-closure.md)
+- [Phase 11 Detailed Design](docs/phase-11-detailed-design.md)
+- [Phase 11 Planning and Task Comparison](docs/learning/phase-11-planning-task-comparison.md)
 - [Behavioral Evaluations](evaluations/README.md)
 
 ## License

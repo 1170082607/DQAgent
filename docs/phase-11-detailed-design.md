@@ -1,7 +1,7 @@
 # Phase 11 Detailed Design: Durable Planning and Long-Running Task Control
 
-- Status: Proposed implementation contract; T4-T7 source implementation is present in the current
-  worktree, while T8-T11 remain unimplemented
+- Status: Proposed implementation contract; T4-T10 source implementation is present in the current
+  worktree, while T11 remains unimplemented
 - Date: 2026-08-28
 - Roadmap status: Phase 11 `Planned`
 - Scope: bounded Phase 11 v1 only
@@ -12,10 +12,11 @@
 This document turns the Phase 11 roadmap outcome and ADR-0015 into the smallest coherent
 implementation contract. The roadmap remains the source of truth for project direction. ADR-0015
 is the durable architecture decision. This document defines the behavioral boundary that a future
-implementation must prove. The T4-T7 implementation and tests are task-local evidence only; they
-do not establish Phase 11 completion, release readiness, production readiness, or later checkpoint
-capabilities. T7 adds strategy and replan implementation evidence only; it does not establish
-strategy comparison, Phase 11 completion, release readiness, or production readiness.
+implementation must prove. The T4-T10 implementation, tests, evaluator, and baseline are
+task-local evidence only; they do not establish Phase 11 completion, release readiness, production
+readiness, or later checkpoint capabilities. T7 adds strategy and replan implementation evidence;
+T9-T10 add deterministic production-path evaluation and a representative baseline. These task-local
+artifacts do not establish Phase 11 completion, release readiness, or production readiness.
 
 The design must add a task control plane without turning `AgentRuntime` into a scheduler, merging
 task state with workflow checkpoints, or making a model-generated plan an authority source.
@@ -81,8 +82,9 @@ Phase 11 v1 does not add:
 - a public plugin marketplace, a new provider SDK boundary, or a framework-specific task runtime;
 - a live-model quality claim or production-readiness certification.
 
-The first implementation also does not commit to a new task CLI shape. An application API and
-deterministic evaluator are required before a CLI is justified.
+The bounded T9/T10 implementation exposes `dqagent-task-eval` for the smoke and representative
+suites. This CLI writes only the bounded evaluator report; it does not create a worker service,
+durable notification channel, or production operations interface.
 
 ## 2. Existing Architecture and Ownership
 
@@ -101,8 +103,8 @@ Phase 11 extends the current boundaries instead of replacing them:
 | Evaluation and strategy comparison | evaluation layer above production execution | New Phase 11 cases and reports |
 
 The design baseline did not have a task module, task store, operation handle, planner boundary,
-lease/fencing contract, or cross-operation budget ledger. The current T4-T7 implementation now
-provides those bounded task-store and budget boundaries. The existing word "task" in coding
+lease/fencing contract, or cross-operation budget ledger. The current T4-T10 implementation now
+provides those bounded task-store, budget, planning, and evaluation boundaries. The existing word "task" in coding
 observation and validator APIs describes a bounded coding request, not a durable task aggregate.
 
 ### 2.1 TaskService and TaskStore authority split
@@ -1186,7 +1188,9 @@ Phase 11 is complete only when:
 - unknown effects are never automatically retried;
 - aggregate task budgets stop work at their configured boundary without treating unknown usage as
   zero;
-- ReAct/current-loop, plan-and-execute, and reflection are compared through the production path;
+- T10 records descriptor and fixture-controlled overhead evidence for ReAct/current-loop,
+  plan-and-execute, and reflection; this is descriptor/overhead-only evidence and does not compare
+  task outcomes or strategy superiority;
 - current Phase 3 through Phase 10 deterministic baselines remain green;
 - focused and full tests, Ruff, strict mypy, evaluation, documentation, credential, and generated-
   artifact gates pass;
@@ -1224,6 +1228,7 @@ and documentation.
 - [ADR-0008: Coordinate the End-to-End Run Above `AgentRuntime`](adr/0008-coordinate-end-to-end-run-above-agent-runtime.md)
 - [ADR-0011: Govern Tool Actions Before Side Effects](adr/0011-govern-tool-actions-before-side-effects.md)
 - [Phase 5 LangGraph and EINO Workflow Comparison](learning/phase-5-langgraph-eino-workflow-comparison.md)
+- [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
 - [Roadmap Reassessment After Phase 3](learning/roadmap-reassessment-after-phase-3.md)
 - [Phase 10 Detailed Design](phase-10-detailed-design.md)
 
@@ -1244,5 +1249,6 @@ The initial boundary is based on existing project decisions and source-reading c
   evidence outside the model loop.
 
 A Phase 11 source-reading comparison and versioned implementation evidence are required at T10/T11.
-This design does not adopt a framework, copy an external task model, or claim that any planning
-strategy is superior before the production-path evaluation is complete.
+The T10 comparison and representative baseline are now present, but this design does not adopt a
+framework, copy an external task model, or claim that any planning strategy is superior from the
+controlled deterministic cases.

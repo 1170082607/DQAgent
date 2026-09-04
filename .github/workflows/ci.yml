@@ -41,6 +41,14 @@ jobs:
             --mode deterministic \
             --suite evaluations/cases/phase-10-mcp-baseline-v1.json \
             --output phase-10-mcp-evaluation-report.json
+          dqagent-task-eval \
+            --mode deterministic \
+            --suite evaluations/cases/phase-11-task-smoke-v1.json \
+            --output phase-11-task-smoke-evaluation-report.json
+          dqagent-task-eval \
+            --mode deterministic \
+            --suite evaluations/cases/phase-11-task-baseline-v1.json \
+            --output phase-11-task-baseline-evaluation-report.json
 
       - name: Upload evaluation report
         if: always()
@@ -54,4 +62,6 @@ jobs:
             memory-evaluation-report.json
             phase-9-coding-evaluation-report.json
             phase-10-mcp-evaluation-report.json
+            phase-11-task-smoke-evaluation-report.json
+            phase-11-task-baseline-evaluation-report.json
           retention-days: 30

@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from threading import Event
@@ -39,17 +40,23 @@ from dqagent.errors import (
     PlanAdmissionError,
     PlanningAuthorityError,
     PlanningSafePointError,
+    TaskBudgetError,
     TaskNotReadyError,
     TaskPlanNotFoundError,
+    TaskStoreConflictError,
 )
 from dqagent.events import RunEvent, RunEventType
 from dqagent.execution import RunContext
 from dqagent.models import Completion, ConversationItem, TokenUsage, ToolDefinition
 from dqagent.planning import (
+    CurrentLoopStrategy,
     PlanAndExecuteStrategy,
     PlanningAuthority,
     PlanningContext,
     PlanningService,
+    ReflectionNote,
+    ReflectionResult,
+    ReflectionStrategy,
     SafePoint,
     StrategyProposal,
 )
@@ -67,8 +74,11 @@ from dqagent.task_operations import (
 )
 from dqagent.task_store import (
     AttemptRecord,
+    BudgetConsumerKind,
     BudgetLimits,
+    BudgetReservationState,
     BudgetSnapshot,
+    BudgetVector,
     InMemoryTaskStore,
     ObservationCompleteness,
     OperationId,
@@ -78,7 +88,9 @@ from dqagent.task_store import (
     OperationStatus,
     RetrySafety,
     SqliteTaskStore,
+    StaleRecoveryDecision,
     StateOwnerOutcome,
+    TaskBudgetController,
     TaskStore,
     TaskStoreLimits,
     TaskStoreSnapshot,
@@ -89,11 +101,13 @@ from dqagent.tasks import (
     PlanId,
     PlanProposal,
     PlanRevisionId,
+    TaskGraphLimits,
     TaskId,
     TaskIdentity,
     TaskSpec,
     TaskStatus,
     TaskTransitionReason,
+    compute_task_spec_digest,
 )
 from dqagent.tool_governance import EffectState
 from dqagent.tools import ToolRegistry
@@ -121,6 +135,7 @@ __all__ = [
     "TaskEvaluationSuite",
     "compute_task_fixture_digest",
     "load_task_evaluation_suite",
+    "validate_task_evaluation_baseline",
 ]
 
 
@@ -138,6 +153,8 @@ _MAX_REPORT_ITEMS = 256
 _MAX_REPORT_CHECKS = 512
 _MAX_REPORT_TEXT = 256
 _MAX_REPORT_CHARACTERS = 1_000_000
+_MAX_REPORT_JSON_DEPTH = 16
+_MAX_REPORT_JSON_NODES = 4_096
 _MAX_EVALUATION_TIMEOUT_SECONDS = 30.0
 _MAX_WAIT_SECONDS = 10.0
 _CASE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
@@ -145,6 +162,42 @@ _CODE_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _REPORT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _REPORT_CODE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 _REPORT_CHECK_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+_SECRET_SHAPED_TEXT_PATTERN = re.compile(
+    r"(?:secret|token|password|credential|api[-_]?key|private[-_]?key)",
+    re.IGNORECASE,
+)
+_SECRET_SHAPED_IDENTIFIER_PATTERN = re.compile(
+    r"(?:secret|password|credential|api[-_]?key|private[-_]?key)(?:[-_]|[0-9]|$)",
+    re.IGNORECASE,
+)
+_SECRET_PUBLIC_TEXT_FIELDS = frozenset(
+    {
+        "id",
+        "plan_id",
+        "task_id",
+        "operation_id",
+        "owner_id",
+        "session_id",
+        "workflow_id",
+        "reason_code",
+        "executor_ref",
+    }
+)
+_SECRET_PUBLIC_IDENTIFIER_FIELDS = frozenset({"suite_id", "case_id"})
+_SECRET_PUBLIC_TEXT_COLLECTION_FIELDS = frozenset(
+    {
+        "plan_ids",
+        "operation_ids",
+        "run_ids",
+        "state_owner_refs",
+        "skipped_case_ids",
+        "executor_refs",
+        "allowed_executor_refs",
+    }
+)
+_SECRET_PUBLIC_DYNAMIC_KEY_FIELDS = frozenset(
+    {"task_statuses", "operation_statuses", "errors", "store_absent", "outcomes"}
+)
 _REPORT_CHECK_DETAIL = "direct predicate evaluated"
 _BASE_LIMITATIONS = (
     "deterministic_fixture",
@@ -153,15 +206,21 @@ _BASE_LIMITATIONS = (
 )
 _SCENARIOS = frozenset(
     {
+        "checklist_plan_boundary",
         "dependency_order",
         "invalid_plan_rejection",
+        "oversized_plan_rejection",
         "dependency_failure",
+        "recovery_matrix",
         "start_expiry_fence",
         "handle_polling",
+        "session_resume",
         "workflow_resume",
+        "budget_matrix",
         "budget_controls",
         "revision_replan",
         "authority_rejection",
+        "strategy_comparison",
     }
 )
 _FIXTURE_KEYS = frozenset(
@@ -175,11 +234,19 @@ _FIXTURE_KEYS = frozenset(
         "operation_history_limit",
         "max_reservations",
         "authority",
+        "request",
         "plan",
         "secondary_plan",
+        "checklist",
+        "cancel_plan",
+        "conflict_plan",
+        "metered_plan",
+        "replan_plan",
+        "budget_matrix",
         "successor_plan",
         "live_plan",
         "live_successor_plan",
+        "carry_forward",
         "proposal",
         "proposals",
         "outcomes",
@@ -198,12 +265,18 @@ _EXPECTED_KEYS = frozenset(
         "dependency_order",
         "plan_revisions",
         "rejection",
+        "planning",
+        "session",
+        "recovery",
         "lease",
         "handles",
         "workflow",
         "budget",
+        "budget_detail",
         "replan",
+        "carry_forward",
         "authority",
+        "strategy_comparison",
         "notifications",
         "metrics",
         "limitations",
@@ -214,12 +287,18 @@ _EXACT_MAP_KEYS = frozenset(
         "task_statuses",
         "operation_statuses",
         "rejection",
+        "planning",
+        "session",
+        "recovery",
         "lease",
         "handles",
         "workflow",
         "budget",
+        "budget_detail",
         "replan",
+        "carry_forward",
         "authority",
+        "strategy_comparison",
     }
 )
 _EXPECTED_ARRAY_KEYS = frozenset(
@@ -228,6 +307,48 @@ _EXPECTED_ARRAY_KEYS = frozenset(
 _EXPECTED_DYNAMIC_MAP_KEYS = frozenset({"task_statuses", "operation_statuses"})
 _EXPECTED_FIXED_MAP_KEYS: Mapping[str, frozenset[str]] = {
     "rejection": frozenset({"errors", "store_absent", "all_rejected"}),
+    "planning": frozenset(
+        {
+            "checklist_plan_present",
+            "durable_plan_present",
+            "current_loop_plan_required",
+            "current_loop_additional_model_work",
+            "durable_plan_revision",
+            "durable_task_status",
+        }
+    ),
+    "session": frozenset(
+        {
+            "session_id",
+            "first_task_status",
+            "second_task_status",
+            "first_operation_status",
+            "second_operation_status",
+            "fresh_applications",
+            "transcript_items",
+            "session_revision",
+            "state_owner_durable",
+        }
+    ),
+    "recovery": frozenset(
+        {
+            "claim_cas_error",
+            "claim_released_operation",
+            "safe_stale_operation",
+            "safe_recovery_task",
+            "safe_retry_task",
+            "unsafe_task",
+            "unavailable_task",
+            "unknown_effect_task",
+            "cancel_task",
+            "cancel_operation",
+            "cancel_reason",
+            "terminal_conflict_task",
+            "terminal_conflict_operation",
+            "terminal_conflict_reservation",
+            "process_crash_window",
+        }
+    ),
     "lease": frozenset(
         {
             "accepted_operation_status",
@@ -269,6 +390,22 @@ _EXPECTED_FIXED_MAP_KEYS: Mapping[str, frozenset[str]] = {
             "unknown_unmeasured_dimensions",
         }
     ),
+    "budget_detail": frozenset(
+        {
+            "time_claim_error",
+            "time_task_status",
+            "time_operation_absent",
+            "metered_consumer_reservations",
+            "metered_model_requests",
+            "metered_reflections",
+            "metered_total_tokens",
+            "metered_cost",
+            "metered_budget_unmeasured",
+            "metered_budget_exceeded",
+            "replan_reservation_state",
+            "replan_committed_replans",
+        }
+    ),
     "replan": frozenset(
         {
             "predecessor_revision",
@@ -282,6 +419,14 @@ _EXPECTED_FIXED_MAP_KEYS: Mapping[str, frozenset[str]] = {
             "in_flight_error",
         }
     ),
+    "carry_forward": frozenset(
+        {
+            "completed_task_carried",
+            "spec_digest_preserved",
+            "predecessor_spec_digest",
+            "successor_spec_digest",
+        }
+    ),
     "authority": frozenset(
         {
             "strategy_invocations",
@@ -290,6 +435,25 @@ _EXPECTED_FIXED_MAP_KEYS: Mapping[str, frozenset[str]] = {
             "store_plan_present",
             "allowed_executor_refs",
             "authority_unchanged",
+        }
+    ),
+    "strategy_comparison": frozenset(
+        {
+            "current_loop_kind",
+            "current_loop_plan_required",
+            "current_loop_additional_model_work",
+            "plan_execute_kind",
+            "plan_execute_plan_required",
+            "plan_execute_additional_model_work",
+            "plan_execute_plan_revision",
+            "plan_execute_task_status",
+            "plan_execute_planner_calls",
+            "reflection_kind",
+            "reflection_plan_required",
+            "reflection_additional_model_work",
+            "reflection_plan_revision",
+            "reflection_task_status",
+            "reflection_steps",
         }
     ),
 }
@@ -306,7 +470,23 @@ _EXPECTED_METRIC_KEYS = frozenset(
         "elapsed_ceiling",
     }
 )
+_STRATEGY_COMPARABLE_FIELDS = frozenset(
+    {
+        "current_loop_kind",
+        "current_loop_plan_required",
+        "current_loop_additional_model_work",
+        "plan_execute_kind",
+        "plan_execute_plan_required",
+        "plan_execute_additional_model_work",
+        "plan_execute_planner_calls",
+        "reflection_kind",
+        "reflection_plan_required",
+        "reflection_additional_model_work",
+        "reflection_steps",
+    }
+)
 _REQUIRED_EXPECTED_KEYS: Mapping[str, frozenset[str]] = {
+    "checklist_plan_boundary": frozenset({"planning", "limitations"}),
     "dependency_order": frozenset(
         {
             "rejection",
@@ -318,18 +498,24 @@ _REQUIRED_EXPECTED_KEYS: Mapping[str, frozenset[str]] = {
         }
     ),
     "invalid_plan_rejection": frozenset({"rejection", "limitations"}),
+    "oversized_plan_rejection": frozenset({"rejection", "limitations"}),
     "dependency_failure": frozenset(
         {"rejection", "task_statuses", "operation_statuses", "limitations"}
     ),
+    "recovery_matrix": frozenset({"recovery", "limitations"}),
     "start_expiry_fence": frozenset({"lease", "limitations"}),
     "handle_polling": frozenset({"task_statuses", "handles", "notifications", "limitations"}),
+    "session_resume": frozenset({"session", "limitations"}),
     "workflow_resume": frozenset(
         {"task_statuses", "operation_statuses", "workflow", "limitations"}
     ),
+    "budget_matrix": frozenset({"budget_detail", "limitations"}),
     "budget_controls": frozenset({"budget", "limitations"}),
     "revision_replan": frozenset({"replan", "limitations"}),
     "authority_rejection": frozenset({"authority", "limitations"}),
+    "strategy_comparison": frozenset({"strategy_comparison", "limitations"}),
 }
+_INVALID_PLAN_PROPOSAL_IDS = frozenset({"cycle", "unknown-executor"})
 _MISSING = object()
 _RUNNER_ISSUER = object()
 _RUNNER_CONSTRUCTION_TOKEN = object()
@@ -413,27 +599,67 @@ def _validate_raw_json(
     raise TaskEvaluationDefinitionError(f"{label} must use JSON-native values")
 
 
-def _freeze_report_json(value: object, label: str) -> object:
-    if isinstance(value, Mapping):
-        if len(value) > _MAX_REPORT_ITEMS:
-            raise ValueError(f"{label} exceeds its mapping bound")
+def _convert_report_json(
+    value: object,
+    label: str,
+    *,
+    freeze: bool,
+    depth: int = 0,
+    nodes: list[int] | None = None,
+    active_containers: set[int] | None = None,
+) -> object:
+    counter = nodes if nodes is not None else [0]
+    active = active_containers if active_containers is not None else set()
+    counter[0] += 1
+    if counter[0] > _MAX_REPORT_JSON_NODES:
+        raise ValueError(f"{label} exceeds its node bound")
+    if depth > _MAX_REPORT_JSON_DEPTH:
+        raise ValueError(f"{label} exceeds its nesting bound")
+
+    is_mapping = isinstance(value, Mapping)
+    is_sequence = type(value) is list or type(value) is tuple
+    if is_mapping or is_sequence:
+        container_id = id(value)
+        if container_id in active:
+            raise ValueError(f"{label} contains a cycle")
+        active.add(container_id)
         try:
-            items = tuple(value.items())
-        except Exception as error:
-            raise ValueError(f"{label} cannot be read") from error
-        frozen: dict[str, object] = {}
-        for key, item in items:
-            if not isinstance(key, str):
-                raise ValueError(f"{label} keys must be strings")
-            frozen[key] = _freeze_report_json(item, f"{label}.{key}")
-        return MappingProxyType(frozen)
-    if type(value) is list or type(value) is tuple:
-        if len(value) > _MAX_REPORT_ITEMS:
-            raise ValueError(f"{label} exceeds its array bound")
-        return tuple(
-            _freeze_report_json(item, f"{label}[{index}]")
-            for index, item in enumerate(value)
-        )
+            if is_mapping:
+                items = _bounded_mapping_items(cast(Mapping[object, object], value), label)
+                converted: dict[str, object] = {}
+                for key, item in items:
+                    if not isinstance(key, str):
+                        raise ValueError(f"{label} keys must be strings")
+                    if key in converted:
+                        raise ValueError(f"{label} keys must be unique")
+                    converted[key] = _convert_report_json(
+                        item,
+                        f"{label}.{key}",
+                        freeze=freeze,
+                        depth=depth + 1,
+                        nodes=counter,
+                        active_containers=active,
+                    )
+                return MappingProxyType(converted) if freeze else converted
+
+            sequence = cast(list[object] | tuple[object, ...], value)
+            if len(sequence) > _MAX_REPORT_ITEMS:
+                raise ValueError(f"{label} exceeds its array bound")
+            converted_array = [
+                _convert_report_json(
+                    item,
+                    f"{label}[{index}]",
+                    freeze=freeze,
+                    depth=depth + 1,
+                    nodes=counter,
+                    active_containers=active,
+                )
+                for index, item in enumerate(sequence)
+            ]
+            return tuple(converted_array) if freeze else converted_array
+        finally:
+            active.remove(container_id)
+
     if value is None or type(value) in {bool, int, float, str}:
         try:
             _validate_raw_json(value, label=label)
@@ -441,6 +667,13 @@ def _freeze_report_json(value: object, label: str) -> object:
             raise ValueError(str(error)) from error
         return value
     raise ValueError(f"{label} must use JSON-native values")
+
+
+def _freeze_report_json(value: object, label: str) -> object:
+    try:
+        return _convert_report_json(value, label, freeze=True)
+    except RecursionError as error:
+        raise ValueError(f"{label} exceeds its nesting bound") from error
 
 
 def _bounded_text(value: object, label: str, maximum: int) -> str:
@@ -456,6 +689,94 @@ def _bounded_code(value: object, label: str) -> str:
     if _CODE_PATTERN.fullmatch(text) is None:
         raise TaskEvaluationDefinitionError(f"{label} is not a bounded code")
     return text
+
+
+def _reject_secret_shaped_value(value: object, label: str) -> None:
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _reject_secret_shaped_value(item, label)
+        return
+    if type(value) is list or type(value) is tuple:
+        for item in value:
+            _reject_secret_shaped_value(item, label)
+        return
+    if type(value) is str and _SECRET_SHAPED_TEXT_PATTERN.search(value):
+        raise ValueError(f"{label} contains secret-shaped text")
+
+
+def _reject_secret_shaped_identifier(value: object, label: str) -> None:
+    if (
+        type(value) is str
+        and _SECRET_SHAPED_IDENTIFIER_PATTERN.search(value)
+    ):
+        raise ValueError(f"{label} contains secret-shaped text")
+
+
+def _reject_secret_shaped_public_text(
+    value: object,
+    label: str,
+    field_name: str | None = None,
+) -> None:
+    if isinstance(value, Mapping):
+        if field_name in _SECRET_PUBLIC_DYNAMIC_KEY_FIELDS:
+            for key in value:
+                if isinstance(key, str) and _SECRET_SHAPED_TEXT_PATTERN.search(key):
+                    raise ValueError(f"{label} contains secret-shaped text")
+        for key, item in value.items():
+            child_field = key if isinstance(key, str) else None
+            if (
+                child_field in _SECRET_PUBLIC_TEXT_FIELDS
+                or child_field in _SECRET_PUBLIC_TEXT_COLLECTION_FIELDS
+            ):
+                _reject_secret_shaped_value(item, label)
+            elif child_field in _SECRET_PUBLIC_IDENTIFIER_FIELDS:
+                _reject_secret_shaped_identifier(item, label)
+            else:
+                _reject_secret_shaped_public_text(item, label, child_field)
+        return
+    if type(value) is list or type(value) is tuple:
+        for item in value:
+            _reject_secret_shaped_public_text(item, label, field_name)
+        return
+    if (
+        field_name in _SECRET_PUBLIC_TEXT_FIELDS
+        and type(value) is str
+        and _SECRET_SHAPED_TEXT_PATTERN.search(value)
+    ):
+        raise ValueError(f"{label} contains secret-shaped text")
+    if field_name in _SECRET_PUBLIC_IDENTIFIER_FIELDS:
+        _reject_secret_shaped_identifier(value, label)
+
+
+def _validate_fixture_public_values(fixture: Mapping[str, object]) -> None:
+    try:
+        _reject_secret_shaped_public_text(fixture, "task evaluation fixture")
+    except ValueError as error:
+        raise TaskEvaluationDefinitionError(str(error)) from error
+
+
+def _bounded_mapping_items(
+    value: Mapping[object, object],
+    label: str,
+) -> tuple[tuple[object, object], ...]:
+    try:
+        iterator = iter(value.items())
+    except Exception as error:
+        raise ValueError(f"{label} cannot be read") from error
+    items: list[tuple[object, object]] = []
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            return tuple(items)
+        except Exception as error:
+            raise ValueError(f"{label} cannot be read") from error
+        if len(items) >= _MAX_REPORT_ITEMS:
+            raise ValueError(f"{label} exceeds its mapping bound")
+        if type(entry) is not tuple or len(entry) != 2:
+            raise ValueError(f"{label} items must be key-value pairs")
+        key, item = entry
+        items.append((key, item))
 
 
 def _raw_mapping(value: object, label: str) -> dict[str, object]:
@@ -575,8 +896,18 @@ class TaskEvaluationCase:
     fixture_digest: str
 
     def __post_init__(self) -> None:
-        if _CASE_ID_PATTERN.fullmatch(self.case_id) is None:
+        case_id = _bounded_text(
+            self.case_id,
+            "task evaluation case ID",
+            _MAX_CASE_ID_CHARACTERS,
+        )
+        if _CASE_ID_PATTERN.fullmatch(case_id) is None:
             raise TaskEvaluationDefinitionError("task evaluation case ID is malformed")
+        object.__setattr__(self, "case_id", case_id)
+        try:
+            _reject_secret_shaped_public_text({"case_id": self.case_id}, "task evaluation case")
+        except ValueError as error:
+            raise TaskEvaluationDefinitionError(str(error)) from error
         if not self.modes or any(
             mode is not TaskEvaluationMode.DETERMINISTIC for mode in self.modes
         ):
@@ -597,7 +928,12 @@ class TaskEvaluationSuite:
     cases: tuple[TaskEvaluationCase, ...]
 
     def __post_init__(self) -> None:
-        _bounded_text(self.suite_id, "task evaluation suite ID", 128)
+        suite_id = _bounded_text(self.suite_id, "task evaluation suite ID", 128)
+        object.__setattr__(self, "suite_id", suite_id)
+        try:
+            _reject_secret_shaped_public_text({"suite_id": self.suite_id}, "task evaluation suite")
+        except ValueError as error:
+            raise TaskEvaluationDefinitionError(str(error)) from error
         if self.schema_version != TASK_EVALUATION_SCHEMA_VERSION:
             raise TaskEvaluationDefinitionError("task evaluation schema version is unsupported")
         if not self.cases or len(self.cases) > _MAX_CASES:
@@ -656,12 +992,18 @@ class TaskEvaluationCaseResult:
     run_ids: tuple[str, ...] = ()
     state_owner_refs: tuple[str, ...] = ()
     rejection: Mapping[str, object] = field(default_factory=dict)
+    planning: Mapping[str, object] = field(default_factory=dict)
+    session: Mapping[str, object] = field(default_factory=dict)
+    recovery: Mapping[str, object] = field(default_factory=dict)
     lease: Mapping[str, object] = field(default_factory=dict)
     handles: Mapping[str, object] = field(default_factory=dict)
     workflow: Mapping[str, object] = field(default_factory=dict)
     budget: Mapping[str, object] = field(default_factory=dict)
+    budget_detail: Mapping[str, object] = field(default_factory=dict)
     replan: Mapping[str, object] = field(default_factory=dict)
+    carry_forward: Mapping[str, object] = field(default_factory=dict)
     authority: Mapping[str, object] = field(default_factory=dict)
+    strategy_comparison: Mapping[str, object] = field(default_factory=dict)
     notifications: tuple[str, ...] = ()
     event_types: tuple[str, ...] = ()
     observation_limitations: tuple[str, ...] = ()
@@ -699,7 +1041,12 @@ class TaskEvaluationCaseResult:
         return result
 
     def __post_init__(self) -> None:
-        _bounded_text(self.case_id, "task evaluation result case ID", _MAX_CASE_ID_CHARACTERS)
+        case_id = _bounded_text(
+            self.case_id,
+            "task evaluation result case ID",
+            _MAX_CASE_ID_CHARACTERS,
+        )
+        object.__setattr__(self, "case_id", case_id)
         _bounded_code(self.scenario, "task evaluation result scenario")
         if type(self.passed) is not bool:
             raise ValueError("task evaluation result passed flag must be a boolean")
@@ -787,12 +1134,18 @@ class TaskEvaluationCaseResult:
             ("task statuses", self.task_statuses),
             ("operation statuses", self.operation_statuses),
             ("rejection", self.rejection),
+            ("planning", self.planning),
+            ("session", self.session),
+            ("recovery", self.recovery),
             ("lease", self.lease),
             ("handles", self.handles),
             ("workflow", self.workflow),
             ("budget", self.budget),
+            ("budget detail", self.budget_detail),
             ("replan", self.replan),
+            ("carry forward", self.carry_forward),
             ("authority", self.authority),
+            ("strategy comparison", self.strategy_comparison),
             ("metrics", self.metrics),
         ):
             if not isinstance(value, Mapping):
@@ -827,14 +1180,16 @@ class TaskEvaluationCaseResult:
             raise ValueError("task evaluation result provenance does not match case")
         if self.error is not None and (self.passed or self.evaluation_passed):
             raise ValueError("task evaluation error cannot accompany a passing result")
-        _validate_report_result(self._projection())
+        projection = self._projection()
+        _reject_secret_shaped_public_text(projection, "task evaluation result")
+        _validate_report_result(projection)
         if isinstance(self._provenance, _TaskEvaluationProvenance) and (
-            _canonical_sha256(self._projection()) != self._provenance.projection_digest
+            _canonical_sha256(projection) != self._provenance.projection_digest
         ):
             raise ValueError("task evaluation result provenance does not match evidence")
 
     def _projection(self) -> dict[str, object]:
-        return {
+        projection: dict[str, object] = {
             "case_id": self.case_id,
             "scenario": self.scenario,
             "passed": self.passed,
@@ -873,6 +1228,21 @@ class TaskEvaluationCaseResult:
             if self.error is None
             else _report_json(self.error, "task evaluation error"),
         }
+        for key, value, label in (
+            ("planning", self.planning, "task evaluation planning"),
+            ("session", self.session, "task evaluation session"),
+            ("recovery", self.recovery, "task evaluation recovery"),
+            ("budget_detail", self.budget_detail, "task evaluation budget detail"),
+            ("carry_forward", self.carry_forward, "task evaluation carry forward"),
+            (
+                "strategy_comparison",
+                self.strategy_comparison,
+                "task evaluation strategy comparison",
+            ),
+        ):
+            if value:
+                projection[key] = _report_json(value, label)
+        return projection
 
     def to_dict(self) -> dict[str, object]:
         return self._projection()
@@ -945,13 +1315,9 @@ class TaskEvaluationReport:
         return report
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.suite_id, str)
-            or not self.suite_id.strip()
-            or len(self.suite_id) > 128
-            or "\x00" in self.suite_id
-        ):
-            raise ValueError("task evaluation report suite ID is invalid")
+        suite_id = _bounded_text(self.suite_id, "task evaluation report suite ID", 128)
+        object.__setattr__(self, "suite_id", suite_id)
+        _reject_secret_shaped_public_text({"suite_id": self.suite_id}, "task evaluation report")
         if self.suite_schema_version != TASK_EVALUATION_SCHEMA_VERSION:
             raise ValueError("task evaluation report schema version is unsupported")
         if self.mode is not TaskEvaluationMode.DETERMINISTIC:
@@ -977,6 +1343,10 @@ class TaskEvaluationReport:
             raise ValueError("task evaluation report skipped cases exceed their bound")
         if len(self.skipped_case_ids) != len(set(self.skipped_case_ids)):
             raise ValueError("task evaluation report skipped case IDs must be unique")
+        _reject_secret_shaped_public_text(
+            {"skipped_case_ids": list(self.skipped_case_ids)},
+            "task evaluation report",
+        )
         if set(result_case_ids).intersection(self.skipped_case_ids):
             raise ValueError("task evaluation report result and skipped cases overlap")
         if self._provenance is not _REPORT_CONSTRUCTION_TOKEN and not isinstance(
@@ -1020,11 +1390,9 @@ class TaskEvaluationReport:
 
     @property
     def deterministic_fingerprint(self) -> str:
-        payload = self.to_dict(include_fingerprint=False)
-        results = cast(list[dict[str, object]], payload["results"])
-        results.sort(key=lambda item: str(item.get("case_id", "")))
-        _drop_volatile(payload)
-        return _canonical_sha256(payload)
+        return _deterministic_report_fingerprint(
+            self.to_dict(include_fingerprint=False)
+        )
 
     def to_dict(self, *, include_fingerprint: bool = True) -> dict[str, object]:
         report: dict[str, object] = {
@@ -1069,12 +1437,18 @@ class _ScenarioObservation:
     run_ids: list[str] = field(default_factory=list)
     state_owner_refs: list[str] = field(default_factory=list)
     rejection: dict[str, object] = field(default_factory=dict)
+    planning: dict[str, object] = field(default_factory=dict)
+    session: dict[str, object] = field(default_factory=dict)
+    recovery: dict[str, object] = field(default_factory=dict)
     lease: dict[str, object] = field(default_factory=dict)
     handles: dict[str, object] = field(default_factory=dict)
     workflow: dict[str, object] = field(default_factory=dict)
     budget: dict[str, object] = field(default_factory=dict)
+    budget_detail: dict[str, object] = field(default_factory=dict)
     replan: dict[str, object] = field(default_factory=dict)
+    carry_forward: dict[str, object] = field(default_factory=dict)
     authority: dict[str, object] = field(default_factory=dict)
+    strategy_comparison: dict[str, object] = field(default_factory=dict)
     notifications: list[str] = field(default_factory=list)
     event_types: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=lambda: list(_BASE_LIMITATIONS))
@@ -1175,6 +1549,14 @@ class _StartGateStore(InMemoryTaskStore):
         )
 
 
+class _TerminalConflictStore(InMemoryTaskStore):
+    """Controlled store failure used to exercise terminal-commit recovery."""
+
+    def terminal_commit(self, *args: Any, **kwargs: Any) -> TaskStoreSnapshot:
+        del args, kwargs
+        raise TaskStoreConflictError("synthetic terminal commit conflict")
+
+
 class _GateExecutor:
     def __init__(self, outcome: OperationOutcome | None = None) -> None:
         self.entered = Event()
@@ -1234,6 +1616,25 @@ class _ScriptedLLM:
             self.provider_failures += 1
             raise item
         return item
+
+
+class _FixedUsageMeter:
+    """Trusted deterministic usage meter with complete token and cost evidence."""
+
+    def __init__(self, usage: UsageMeasurement) -> None:
+        self._usage = usage
+
+    @property
+    def identity(self) -> str:
+        return self._usage.meter_identity or "fixture-meter"
+
+    @property
+    def pricing_identity(self) -> str | None:
+        return self._usage.pricing_identity
+
+    def measure(self, completion: Completion) -> UsageMeasurement:
+        del completion
+        return self._usage
 
 
 @dataclass
@@ -1349,7 +1750,26 @@ def _authority(fixture: Mapping[str, object]) -> PlanningAuthority:
         raw.get("executor_refs", ["scripted"]),
         "allowed executor references",
     )
-    return PlanningAuthority(frozenset(operation_kinds), frozenset(executor_refs))
+    raw_graph_limits = raw.get("graph_limits")
+    graph_limits = TaskGraphLimits()
+    if raw_graph_limits is not None:
+        graph_limits_data = _raw_mapping(raw_graph_limits, "graph limits")
+        _validate_case_keys(
+            graph_limits_data,
+            frozenset({"max_tasks"}),
+            "graph limits",
+        )
+        graph_limits = TaskGraphLimits(
+            max_tasks=_positive_int(
+                graph_limits_data.get("max_tasks"),
+                "graph maximum tasks",
+            )
+        )
+    return PlanningAuthority(
+        frozenset(operation_kinds),
+        frozenset(executor_refs),
+        graph_limits=graph_limits,
+    )
 
 
 def _task_spec(raw: Mapping[str, object]) -> TaskSpec:
@@ -1401,17 +1821,49 @@ def _budget(raw: object | None) -> BudgetSnapshot | None:
     )
 
 
-def _admit(
+def _admit_with_budget(
     app: TaskApplication,
     fixture: Mapping[str, object],
     raw_plan: object,
+    *,
+    budget: BudgetSnapshot | None,
 ) -> TaskStoreSnapshot:
     proposal = _proposal(raw_plan)
     return app.admit_plan_proposal(
         proposal,
         plan_id=proposal.plan_id,
         authority=_authority(fixture),
+        budget=budget,
+    )
+
+
+def _admit(
+    app: TaskApplication,
+    fixture: Mapping[str, object],
+    raw_plan: object,
+) -> TaskStoreSnapshot:
+    return _admit_with_budget(
+        app,
+        fixture,
+        raw_plan,
         budget=_budget(fixture.get("budget")),
+    )
+
+
+def _fixed_usage(
+    *,
+    input_tokens: int = 1,
+    output_tokens: int = 1,
+    total_tokens: int = 2,
+    cost: str = "0.01",
+) -> UsageMeasurement:
+    return UsageMeasurement(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        cost=Decimal(cost),
+        meter_identity="fixture-meter",
+        pricing_identity="fixture-pricing",
     )
 
 
@@ -1546,6 +1998,109 @@ def _operation_absent(snapshot: TaskStoreSnapshot, operation_id: OperationId) ->
     return False
 
 
+def _plan_rejection_reason(error: PlanAdmissionError) -> str:
+    message = str(error)
+    if message.startswith("task graph must be acyclic:"):
+        return "cycle_detected"
+    if "executor reference" in message and "not allowlisted" in message:
+        return "unknown_executor"
+    if "exceeds task bound" in message:
+        return "graph_limit_exceeded"
+    return "plan_admission_rejected"
+
+
+def _require_named_plan_rejection(
+    scenario: str,
+    proposal_id: str,
+    error: PlanAdmissionError,
+) -> None:
+    expected = {
+        "invalid_plan_rejection": {
+            "cycle": "cycle_detected",
+            "unknown-executor": "unknown_executor",
+        },
+        "oversized_plan_rejection": {
+            "oversized": "graph_limit_exceeded",
+        },
+    }.get(scenario, {}).get(proposal_id)
+    if expected is None or _plan_rejection_reason(error) != expected:
+        raise TaskEvaluationDefinitionError(
+            f"{scenario} proposal {proposal_id!r} did not produce its named rejection cause"
+        )
+
+
+def _scenario_checklist_plan_boundary(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    checklist = _string_tuple(
+        fixture.get("checklist"),
+        "checklist items",
+        maximum=32,
+    )
+    executor = _scripted_executor(fixture, observation)
+    usage = _fixed_usage()
+    with _resources(fixture, {"scripted": executor}) as resources:
+        proposal = _proposal(fixture["plan"], "checklist durable plan")
+        authority = _authority(fixture)
+        current_loop = resources.app.planning.describe(CurrentLoopStrategy())
+        checklist_plan_present = not _plan_absent(
+            resources.store,
+            proposal.plan_id.value,
+        )
+
+        def propose(context: PlanningContext) -> StrategyProposal:
+            if context.untrusted_context != (f"checklist:{'|'.join(checklist)}",):
+                raise RuntimeError("checklist fixture was not projected as transient context")
+            return StrategyProposal(proposal, usage=usage)
+
+        snapshot = resources.app.plan_and_execute(
+            PlanAndExecuteStrategy(propose),
+            PlanningContext(
+                _bounded_text(
+                    fixture.get("request", "organize the requested work"),
+                    "checklist request",
+                    4_096,
+                ),
+                untrusted_context=(f"checklist:{'|'.join(checklist)}",),
+            ),
+            plan_id=proposal.plan_id,
+            authority=authority,
+            budget=_budget(fixture.get("budget")),
+            usage_meter=_FixedUsageMeter(usage),
+        )
+        handle = resources.app.submit(
+            snapshot.plan_revision_id,
+            snapshot.plan.tasks[0].task_id,
+            operation_id=OperationId("checklist-durable-operation"),
+        )
+        terminal = _wait(resources.app, handle, observation)
+        _snapshot_facts(
+            observation,
+            resources.store.load_snapshot(snapshot.plan_revision_id),
+        )
+        observation.plan_ids.append(proposal.plan_id.value)
+        observation.planning.update(
+            checklist_plan_present=checklist_plan_present,
+            durable_plan_present=not _plan_absent(
+                resources.store,
+                proposal.plan_id.value,
+            ),
+            current_loop_plan_required=current_loop.durable_plan_required,
+            current_loop_additional_model_work=current_loop.additional_model_work,
+            durable_plan_revision=snapshot.plan_revision_id.revision,
+            durable_task_status=terminal.task_status.value,
+        )
+    observation.metrics.update(
+        planner_calls=1,
+        submitted_operations=1,
+    )
+    observation.facts.update(
+        planning=observation.planning,
+        metrics=observation.metrics,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
 def _scenario_dependency_order(fixture: Mapping[str, object]) -> _ScenarioObservation:
     observation = _ScenarioObservation()
     executor = _scripted_executor(fixture, observation)
@@ -1619,8 +2174,48 @@ def _scenario_invalid_plan_rejection(fixture: Mapping[str, object]) -> _Scenario
                     authority=_authority(fixture),
                 )
             except PlanAdmissionError as error:
+                _require_named_plan_rejection(
+                    "invalid_plan_rejection",
+                    proposal_id,
+                    error,
+                )
                 errors[proposal_id] = type(error).__name__
             absent[proposal_id] = _plan_absent(resources.store, plan.plan_id.value)
+        observation.rejection = {
+            "errors": errors,
+            "store_absent": absent,
+            "all_rejected": len(errors) == len(absent),
+        }
+        observation.metrics["rejected_proposals"] = len(errors)
+    observation.facts.update(
+        rejection=observation.rejection,
+        metrics=observation.metrics,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
+def _scenario_oversized_plan_rejection(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    with _resources(fixture, {"scripted": DeterministicOperationExecutor()}) as resources:
+        proposal = _proposal(fixture["plan"], "oversized plan")
+        observation.plan_ids.append(proposal.plan_id.value)
+        errors: dict[str, object] = {}
+        absent: dict[str, object] = {}
+        try:
+            resources.app.admit_plan_proposal(
+                proposal,
+                plan_id=proposal.plan_id,
+                authority=_authority(fixture),
+            )
+        except PlanAdmissionError as error:
+            _require_named_plan_rejection(
+                "oversized_plan_rejection",
+                "oversized",
+                error,
+            )
+            errors["oversized"] = type(error).__name__
+        absent["oversized"] = _plan_absent(resources.store, proposal.plan_id.value)
         observation.rejection = {
             "errors": errors,
             "store_absent": absent,
@@ -1676,6 +2271,247 @@ def _scenario_dependency_failure(fixture: Mapping[str, object]) -> _ScenarioObse
         task_statuses=observation.task_statuses,
         operation_statuses=observation.operation_statuses,
         rejection=observation.rejection,
+        metrics=observation.metrics,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
+def _scenario_recovery_matrix(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    executor = _scripted_executor(fixture, observation)
+    owner_id = _bounded_text(
+        fixture.get("owner_id", "t10-evaluator"),
+        "recovery fixture owner ID",
+        128,
+    )
+    lease_seconds = _number(
+        fixture.get("lease_duration_seconds", 30),
+        "recovery lease duration",
+    )
+    with _resources(fixture, {"scripted": executor}) as resources:
+        snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["plan"],
+            budget=None,
+        )
+        _append_unique(
+            observation.plan_ids,
+            (snapshot.plan_revision_id.plan_id.value,),
+        )
+
+        claim_identity = TaskIdentity(
+            snapshot.plan_revision_id,
+            TaskId("claim"),
+        )
+        resources.store.apply_task_transition(
+            claim_identity,
+            TaskStatus.READY,
+            expected_revision=0,
+            reason=TaskTransitionReason.DEPENDENCIES_SUCCEEDED,
+        )
+        claim_cas_error: str | None = None
+        try:
+            resources.store.claim_ready_task(
+                claim_identity,
+                expected_revision=0,
+                owner_id=owner_id,
+                lease_duration=timedelta(seconds=lease_seconds),
+                operation_id=OperationId("claim-cas"),
+            )
+        except TaskStoreConflictError as error:
+            claim_cas_error = type(error).__name__
+        claim = resources.store.claim_ready_task(
+            claim_identity,
+            expected_revision=1,
+            owner_id=owner_id,
+            lease_duration=timedelta(seconds=lease_seconds),
+            operation_id=OperationId("claim-cas"),
+        )
+        observation.attempts.append(_attempt_projection(claim.attempt))
+        claim_released = resources.store.release_lease(
+            claim_identity,
+            claim.operation.operation_id,
+            expected_revision=claim.task.revision,
+            owner_id=claim.operation.owner_id,
+            fencing_generation=claim.operation.fencing_generation,
+        )
+
+        safe_identity = TaskIdentity(
+            snapshot.plan_revision_id,
+            TaskId("safe"),
+        )
+        resources.store.apply_task_transition(
+            safe_identity,
+            TaskStatus.READY,
+            expected_revision=0,
+            reason=TaskTransitionReason.DEPENDENCIES_SUCCEEDED,
+        )
+        safe_claim = resources.store.claim_ready_task(
+            safe_identity,
+            expected_revision=1,
+            owner_id=owner_id,
+            lease_duration=timedelta(seconds=lease_seconds),
+            operation_id=OperationId("safe-stale"),
+        )
+        resources.store.start_operation(
+            safe_identity,
+            safe_claim.operation.operation_id,
+            expected_revision=safe_claim.task.revision,
+            owner_id=owner_id,
+            fencing_generation=safe_claim.operation.fencing_generation,
+        )
+        observation.attempts.append(_attempt_projection(safe_claim.attempt))
+        resources.clock.advance(lease_seconds + 1)
+        stale_snapshot = resources.store.expire_lease(
+            safe_identity,
+            safe_claim.operation.operation_id,
+            expected_revision=resources.store.load_task(safe_identity).revision,
+        )
+        stale_projection = resources.store.poll_operation(
+            stale_snapshot.plan_revision_id,
+            safe_claim.operation.operation_id,
+        )
+        observation.add_projection(stale_projection)
+        safe_outcome = OperationOutcome(
+            operation_status=OperationStatus.STALE,
+            effect_state=EffectState.NONE,
+            transport_completion=TransportCompletion.NOT_SENT,
+            observation_completeness=ObservationCompleteness.COMPLETE,
+            retry_safety=RetrySafety.SAFE,
+            state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+            observed_units=1,
+        )
+        recovered_snapshot = resources.store.recover_stale_task(
+            safe_identity,
+            safe_claim.operation.operation_id,
+            expected_revision=stale_snapshot.task("safe").revision,
+            decision=StaleRecoveryDecision.bind(
+                stale_snapshot.operation("safe-stale"),
+                safe_outcome,
+            ),
+        )
+        safe_retry = _wait(
+            resources.app,
+            resources.app.submit(
+                recovered_snapshot.plan_revision_id,
+                "safe",
+                operation_id=OperationId("safe-retry"),
+            ),
+            observation,
+        )
+        for task_id, operation_id in (
+            ("unsafe", "unsafe-operation"),
+            ("unavailable", "unavailable-operation"),
+            ("unknown", "unknown-operation"),
+        ):
+            _wait(
+                resources.app,
+                resources.app.submit(
+                    snapshot.plan_revision_id,
+                    task_id,
+                    operation_id=OperationId(operation_id),
+                ),
+                observation,
+            )
+        _snapshot_facts(
+            observation,
+            resources.store.load_snapshot(snapshot.plan_revision_id),
+        )
+
+    cancel_executor = _GateExecutor()
+    cancel_store = InMemoryTaskStore(clock=_make_clock(fixture))
+    with _resources(
+        fixture,
+        {"scripted": cancel_executor},
+        store_override=cancel_store,
+    ) as cancel_resources:
+        try:
+            cancel_snapshot = _admit_with_budget(
+                cancel_resources.app,
+                fixture,
+                fixture["cancel_plan"],
+                budget=None,
+            )
+            _append_unique(
+                observation.plan_ids,
+                (cancel_snapshot.plan_revision_id.plan_id.value,),
+            )
+            cancel_handle = cancel_resources.app.submit(
+                cancel_snapshot.plan_revision_id,
+                "cancel",
+                operation_id=OperationId("cancel-operation"),
+            )
+            if not cancel_executor.entered.wait(_MAX_WAIT_SECONDS):
+                raise RuntimeError("cancellation fixture did not start")
+            cancel_resources.app.cancel(cancel_handle)
+            cancel_executor.release.set()
+            cancelled = _wait(cancel_resources.app, cancel_handle, observation)
+            _snapshot_facts(
+                observation,
+                cancel_resources.store.load_snapshot(cancel_snapshot.plan_revision_id),
+            )
+        finally:
+            cancel_executor.release.set()
+
+    conflict_store = _TerminalConflictStore(clock=_make_clock(fixture))
+    with _resources(
+        fixture,
+        {"scripted": DeterministicOperationExecutor()},
+        store_override=conflict_store,
+    ) as conflict_resources:
+        conflict_snapshot = _admit_with_budget(
+            conflict_resources.app,
+            fixture,
+            fixture["conflict_plan"],
+            budget=None,
+        )
+        _append_unique(
+            observation.plan_ids,
+            (conflict_snapshot.plan_revision_id.plan_id.value,),
+        )
+        conflict = _wait(
+            conflict_resources.app,
+            conflict_resources.app.submit(
+                conflict_snapshot.plan_revision_id,
+                "conflict",
+                operation_id=OperationId("terminal-conflict"),
+            ),
+            observation,
+        )
+        _snapshot_facts(
+            observation,
+            conflict_resources.store.load_snapshot(conflict_snapshot.plan_revision_id),
+        )
+
+    if claim_cas_error is None or cancelled.outcome is None or conflict.outcome is None:
+        raise RuntimeError("recovery fixture did not produce required evidence")
+    observation.recovery.update(
+        claim_cas_error=claim_cas_error,
+        claim_released_operation=claim_released.operation("claim-cas").status.value,
+        safe_stale_operation=stale_projection.operation_status.value,
+        safe_recovery_task=recovered_snapshot.task("safe").status.value,
+        safe_retry_task=safe_retry.task_status.value,
+        unsafe_task=observation.task_statuses.get("unsafe"),
+        unavailable_task=observation.task_statuses.get("unavailable"),
+        unknown_effect_task=observation.task_statuses.get("unknown"),
+        cancel_task=cancelled.task_status.value,
+        cancel_operation=cancelled.operation_status.value,
+        cancel_reason=cancelled.outcome.reason_code,
+        terminal_conflict_task=conflict.task_status.value,
+        terminal_conflict_operation=conflict.operation_status.value,
+        terminal_conflict_reservation=conflict.reservation_state.value,
+        process_crash_window="controlled_lease_expiry",
+    )
+    observation.limitations.extend(
+        ("local_lease_fence_only", "controlled_process_crash_window")
+    )
+    observation.metrics["submitted_operations"] = 6
+    observation.facts.update(
+        task_statuses=observation.task_statuses,
+        operation_statuses=observation.operation_statuses,
+        recovery=observation.recovery,
         metrics=observation.metrics,
         limitations=observation.limitations,
     )
@@ -1808,6 +2644,130 @@ def _scenario_handle_polling(fixture: Mapping[str, object]) -> _ScenarioObservat
         operation_statuses=observation.operation_statuses,
         handles=observation.handles,
         notifications=observation.notifications,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
+def _scenario_session_resume(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    raw_plan = _raw_mapping(fixture.get("plan"), "session resume plan")
+    raw_tasks = _raw_array(raw_plan.get("tasks"), "session resume tasks", 8)
+    if len(raw_tasks) < 2:
+        raise TaskEvaluationDefinitionError(
+            "session_resume fixture requires two session tasks"
+        )
+    first_input = _raw_mapping(
+        _raw_mapping(raw_tasks[0], "session resume first task").get("input"),
+        "session resume first input",
+    )
+    session_id = _bounded_text(
+        first_input.get("session_id"),
+        "session resume ID",
+        128,
+    )
+    session_store = InMemorySessionStore()
+    builder = _session_builder()
+    SessionAgentApplication.create(
+        AgentRuntime(
+            _ScriptedLLM(()),
+            ToolRegistry(),
+            retry_policy=RetryPolicy(max_attempts=1),
+        ),
+        session_store,
+        builder,
+        session_id=session_id,
+    )
+    llms = [
+        _ScriptedLLM((Completion("first session result"),)),
+        _ScriptedLLM((Completion("second session result"),)),
+    ]
+    applications: list[SessionAgentApplication] = []
+    events = _EventCollector()
+
+    def factory(requested_session_id: str) -> SessionAgentApplication:
+        if len(applications) >= len(llms):
+            raise RuntimeError("session fixture application count exceeded")
+        application = SessionAgentApplication.resume(
+            AgentRuntime(
+                llms[len(applications)],
+                ToolRegistry(),
+                retry_policy=RetryPolicy(max_attempts=1),
+                event_sinks=(events,),
+            ),
+            session_store,
+            builder,
+            requested_session_id,
+        )
+        applications.append(application)
+        return application
+
+    session_executor = SessionOperationExecutor(factory)
+    with _resources(fixture, {"session": session_executor}) as resources:
+        snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["plan"],
+            budget=None,
+        )
+        _append_unique(
+            observation.plan_ids,
+            (snapshot.plan_revision_id.plan_id.value,),
+        )
+        first = _wait(
+            resources.app,
+            resources.app.submit(
+                snapshot.plan_revision_id,
+                "first",
+                operation_id=OperationId("session-first"),
+            ),
+            observation,
+        )
+        second = _wait(
+            resources.app,
+            resources.app.submit(
+                snapshot.plan_revision_id,
+                "second",
+                operation_id=OperationId("session-second"),
+            ),
+            observation,
+        )
+        _snapshot_facts(
+            observation,
+            resources.store.load_snapshot(snapshot.plan_revision_id),
+        )
+
+    stored = session_store.load(session_id)
+    if stored is None:
+        raise RuntimeError("session resume fixture did not retain a session snapshot")
+    observation.state_owner_refs.append(session_id)
+    observation.run_ids.extend(
+        run_id
+        for llm in llms
+        for run_id in llm.run_ids
+    )
+    observation.event_types.extend(event.type.value for event in events.events)
+    observation.session.update(
+        session_id=session_id,
+        first_task_status=first.task_status.value,
+        second_task_status=second.task_status.value,
+        first_operation_status=first.operation_status.value,
+        second_operation_status=second.operation_status.value,
+        fresh_applications=len(applications),
+        transcript_items=len(stored.transcript),
+        session_revision=stored.revision,
+        state_owner_durable=True,
+    )
+    observation.metrics.update(
+        model_requests=sum(llm.calls for llm in llms),
+        submitted_operations=2,
+    )
+    observation.limitations.append("session_owner_process_local")
+    observation.facts.update(
+        task_statuses=observation.task_statuses,
+        operation_statuses=observation.operation_statuses,
+        session=observation.session,
+        metrics=observation.metrics,
         limitations=observation.limitations,
     )
     return observation
@@ -2136,6 +3096,153 @@ def _scenario_budget_controls(fixture: Mapping[str, object]) -> _ScenarioObserva
     return observation
 
 
+def _scenario_budget_matrix(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    matrix = _raw_mapping(fixture.get("budget_matrix"), "budget matrix fixture")
+
+    time_limits = BudgetLimits.from_dict(
+        _raw_mapping(matrix.get("time_limits"), "time budget limits")
+    )
+    time_budget = BudgetSnapshot(limits=time_limits)
+    time_operation_id = OperationId("budget-time")
+    with _resources(
+        fixture,
+        {"scripted": DeterministicOperationExecutor()},
+    ) as resources:
+        time_snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["plan"],
+            budget=time_budget,
+        )
+        _append_unique(
+            observation.plan_ids,
+            (time_snapshot.plan_revision_id.plan_id.value,),
+        )
+        if time_limits.max_wall_clock_seconds is None:
+            raise RuntimeError("time budget fixture is missing a wall-clock limit")
+        resources.clock.advance(time_limits.max_wall_clock_seconds + 1)
+        time_claim_error: str | None = None
+        try:
+            resources.app.submit(
+                time_snapshot.plan_revision_id,
+                time_snapshot.plan.tasks[0].task_id,
+                operation_id=time_operation_id,
+            )
+        except TaskBudgetError as error:
+            time_claim_error = type(error).__name__
+        time_after = resources.store.load_snapshot(time_snapshot.plan_revision_id)
+        time_task_status = time_after.task(time_snapshot.plan.tasks[0].task_id).status.value
+        time_operation_absent = _operation_absent(time_after, time_operation_id)
+
+    metered_limits = BudgetLimits.from_dict(
+        _raw_mapping(matrix.get("metered_limits"), "metered budget limits")
+    )
+    usage_one = _fixed_usage(
+        input_tokens=2,
+        output_tokens=3,
+        total_tokens=5,
+        cost="0.25",
+    )
+    usage_two = _fixed_usage(
+        input_tokens=1,
+        output_tokens=1,
+        total_tokens=2,
+        cost="0.10",
+    )
+    with _resources(
+        fixture,
+        {"scripted": DeterministicOperationExecutor()},
+    ) as resources:
+        metered_snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["metered_plan"],
+            budget=BudgetSnapshot(limits=metered_limits),
+        )
+        _append_unique(
+            observation.plan_ids,
+            (metered_snapshot.plan_revision_id.plan_id.value,),
+        )
+        controller = TaskBudgetController(resources.store, metered_snapshot.plan_revision_id)
+        planner_reservation = controller.reserve_consumer(
+            BudgetConsumerKind.PLANNER,
+            consumer_id="t10-planner",
+            reserved_dimensions=BudgetVector(model_requests=1),
+            requires_usage=True,
+            meter=_FixedUsageMeter(usage_one),
+        )
+        controller.settle_consumer(planner_reservation, usage=usage_one)
+        reflection_reservation = controller.reserve_consumer(
+            BudgetConsumerKind.REFLECTION,
+            consumer_id="t10-reflection",
+            reserved_dimensions=BudgetVector(model_requests=1, reflections=1),
+            requires_usage=True,
+            meter=_FixedUsageMeter(usage_two),
+        )
+        controller.settle_consumer(reflection_reservation, usage=usage_two)
+        metered_after = resources.store.load_snapshot(metered_snapshot.plan_revision_id)
+
+    replan_limits = BudgetLimits.from_dict(
+        _raw_mapping(matrix.get("replan_limits"), "replan budget limits")
+    )
+    with _resources(
+        fixture,
+        {"scripted": DeterministicOperationExecutor()},
+    ) as resources:
+        replan_snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["replan_plan"],
+            budget=BudgetSnapshot(limits=replan_limits),
+        )
+        _append_unique(
+            observation.plan_ids,
+            (replan_snapshot.plan_revision_id.plan_id.value,),
+        )
+        controller = TaskBudgetController(resources.store, replan_snapshot.plan_revision_id)
+        replan_reservation = controller.reserve_consumer(
+            BudgetConsumerKind.REPLAN,
+            consumer_id="t10-replan",
+            reserved_dimensions=BudgetVector(replans=1),
+        )
+        replan_settled = controller.settle_consumer(
+            replan_reservation,
+            observed_units=1,
+        )
+        replan_after = resources.store.load_snapshot(replan_snapshot.plan_revision_id)
+
+    if time_claim_error is None:
+        raise RuntimeError("time budget fixture did not reject the late claim")
+    observation.budget_detail.update(
+        time_claim_error=time_claim_error,
+        time_task_status=time_task_status,
+        time_operation_absent=time_operation_absent,
+        metered_consumer_reservations=len(metered_after.budget.reservations),
+        metered_model_requests=metered_after.budget.committed_dimensions.model_requests,
+        metered_reflections=metered_after.budget.committed_dimensions.reflections,
+        metered_total_tokens=metered_after.budget.committed_dimensions.total_tokens,
+        metered_cost=str(metered_after.budget.committed_dimensions.cost),
+        metered_budget_unmeasured=metered_after.budget.budget_unmeasured,
+        metered_budget_exceeded=metered_after.budget.budget_exceeded,
+        replan_reservation_state=replan_settled.state.value,
+        replan_committed_replans=replan_after.budget.committed_dimensions.replans,
+    )
+    observation.metrics.update(
+        model_requests=2,
+        planner_calls=1,
+        reflection_steps=1,
+        replans=1,
+    )
+    observation.limitations.append("provider_usage_is_fixture_controlled")
+    observation.facts.update(
+        budget_detail=observation.budget_detail,
+        metrics=observation.metrics,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
 def _scenario_revision_replan(fixture: Mapping[str, object]) -> _ScenarioObservation:
     observation = _ScenarioObservation()
     executor = _scripted_executor(fixture, observation)
@@ -2171,6 +3278,17 @@ def _scenario_revision_replan(fixture: Mapping[str, object]) -> _ScenarioObserva
             carried_attempt_budget_attempts=carried.cumulative_budget.attempts,
             new_task_status=successor.task("second").status.value,
         )
+        if fixture.get("carry_forward") is True:
+            predecessor_digest = carried.predecessor_spec_digest
+            successor_digest = compute_task_spec_digest(carried.task.spec)
+            if predecessor_digest is None:
+                raise RuntimeError("carry-forward fixture did not retain a specification digest")
+            observation.carry_forward.update(
+                completed_task_carried=carried.predecessor_identity is not None,
+                spec_digest_preserved=predecessor_digest == successor_digest,
+                predecessor_spec_digest=predecessor_digest,
+                successor_spec_digest=successor_digest,
+            )
         observation.metrics["replans"] = 1
 
     live_executor = _GateExecutor()
@@ -2210,7 +3328,127 @@ def _scenario_revision_replan(fixture: Mapping[str, object]) -> _ScenarioObserva
         )
         if isinstance(item, int) and item not in observation.plan_revisions
     )
-    observation.facts.update(replan=observation.replan, limitations=observation.limitations)
+    observation.facts.update(
+        replan=observation.replan,
+        carry_forward=observation.carry_forward,
+        limitations=observation.limitations,
+    )
+    return observation
+
+
+def _scenario_strategy_comparison(fixture: Mapping[str, object]) -> _ScenarioObservation:
+    observation = _ScenarioObservation()
+    usage = _fixed_usage()
+    executor = _scripted_executor(fixture, observation)
+    plan_calls = 0
+    with _resources(fixture, {"scripted": executor}) as resources:
+        proposal = _proposal(fixture["plan"], "strategy comparison plan")
+        authority = _authority(fixture)
+        current_loop = resources.app.planning.describe(CurrentLoopStrategy())
+
+        def propose(context: PlanningContext) -> StrategyProposal:
+            del context
+            nonlocal plan_calls
+            plan_calls += 1
+            return StrategyProposal(proposal, usage=usage)
+
+        plan_snapshot = resources.app.plan_and_execute(
+            PlanAndExecuteStrategy(propose),
+            PlanningContext("strategy comparison request"),
+            plan_id=proposal.plan_id,
+            authority=authority,
+            budget=BudgetSnapshot(
+                limits=BudgetLimits(max_model_requests=1),
+            ),
+            usage_meter=_FixedUsageMeter(usage),
+        )
+        terminal = _wait(
+            resources.app,
+            resources.app.submit(
+                plan_snapshot.plan_revision_id,
+                plan_snapshot.plan.tasks[0].task_id,
+                operation_id=OperationId("strategy-plan-operation"),
+            ),
+            observation,
+        )
+        _snapshot_facts(
+            observation,
+            resources.store.load_snapshot(plan_snapshot.plan_revision_id),
+        )
+
+    reflection_calls = 0
+    with _resources(
+        fixture,
+        {"scripted": DeterministicOperationExecutor()},
+    ) as resources:
+        reflection_snapshot = _admit_with_budget(
+            resources.app,
+            fixture,
+            fixture["plan"],
+            budget=BudgetSnapshot(
+                limits=BudgetLimits(
+                    max_model_requests=1,
+                    max_reflections=1,
+                ),
+            ),
+        )
+
+        def observe(context: PlanningContext) -> ReflectionResult:
+            if context.observation is None:
+                raise RuntimeError("reflection fixture did not receive task observation")
+            nonlocal reflection_calls
+            reflection_calls += 1
+            return ReflectionResult(
+                notes=(ReflectionNote("bounded_check", "bounded observation"),),
+                usage=usage,
+            )
+
+        resources.app.reflect(
+            ReflectionStrategy(observe),
+            reflection_snapshot.plan_revision_id,
+            authority=_authority(fixture),
+            usage_meter=_FixedUsageMeter(usage),
+        )
+        reflection_after = resources.store.load_snapshot(
+            reflection_snapshot.plan_revision_id
+        )
+
+    observation.plan_ids.append(proposal.plan_id.value)
+    observation.strategy_comparison.update(
+        current_loop_kind=current_loop.strategy_kind.value,
+        current_loop_plan_required=current_loop.durable_plan_required,
+        current_loop_additional_model_work=current_loop.additional_model_work,
+        plan_execute_kind=PlanAndExecuteStrategy(propose).strategy_kind.value,
+        plan_execute_plan_required=PlanAndExecuteStrategy(propose).descriptor.durable_plan_required,
+        plan_execute_additional_model_work=(
+            PlanAndExecuteStrategy(propose).descriptor.additional_model_work
+        ),
+        plan_execute_plan_revision=plan_snapshot.plan_revision_id.revision,
+        plan_execute_task_status=terminal.task_status.value,
+        plan_execute_planner_calls=plan_calls,
+        reflection_kind=ReflectionStrategy(observe).strategy_kind.value,
+        reflection_plan_required=ReflectionStrategy(observe).descriptor.durable_plan_required,
+        reflection_additional_model_work=(
+            ReflectionStrategy(observe).descriptor.additional_model_work
+        ),
+        reflection_plan_revision=reflection_after.plan_revision_id.revision,
+        reflection_task_status=reflection_after.task("task").status.value,
+        reflection_steps=reflection_calls,
+    )
+    observation.metrics.update(
+        model_requests=plan_calls + reflection_calls,
+        planner_calls=plan_calls,
+        submitted_operations=1,
+        reflection_steps=reflection_calls,
+    )
+    observation.limitations.append("strategy_fixture_controlled")
+    observation.facts.update(
+        task_statuses=observation.task_statuses,
+        operation_statuses=observation.operation_statuses,
+        strategy_comparison=observation.strategy_comparison,
+        metrics=observation.metrics,
+        limitations=observation.limitations,
+    )
     return observation
 
 
@@ -2269,15 +3507,21 @@ def _scenario_authority_rejection(fixture: Mapping[str, object]) -> _ScenarioObs
 
 
 _SCENARIO_RUNNERS: Mapping[str, Callable[[Mapping[str, object]], _ScenarioObservation]] = {
+    "checklist_plan_boundary": _scenario_checklist_plan_boundary,
     "dependency_order": _scenario_dependency_order,
     "invalid_plan_rejection": _scenario_invalid_plan_rejection,
+    "oversized_plan_rejection": _scenario_oversized_plan_rejection,
     "dependency_failure": _scenario_dependency_failure,
+    "recovery_matrix": _scenario_recovery_matrix,
     "start_expiry_fence": _scenario_start_expiry_fence,
     "handle_polling": _scenario_handle_polling,
+    "session_resume": _scenario_session_resume,
     "workflow_resume": _scenario_workflow_resume,
+    "budget_matrix": _scenario_budget_matrix,
     "budget_controls": _scenario_budget_controls,
     "revision_replan": _scenario_revision_replan,
     "authority_rejection": _scenario_authority_rejection,
+    "strategy_comparison": _scenario_strategy_comparison,
 }
 
 
@@ -2339,6 +3583,16 @@ def _evaluate_predicates(
                     passed = _json_equal(actual_metrics.get(metric, _MISSING), value)
                 checks.append(_safe_check(f"metrics.{metric}", passed))
             continue
+        if key == "strategy_comparison" and isinstance(expected_value, Mapping):
+            # Partial strategy trajectories remain inspectable, but do not become
+            # evidence of comparable outcomes or strategy quality.
+            actual_strategy = _safe_mapping(actual_value)
+            passed = all(
+                _json_equal(actual_strategy.get(field, _MISSING), expected_value.get(field))
+                for field in _STRATEGY_COMPARABLE_FIELDS
+            )
+            checks.append(_safe_check(key, passed))
+            continue
         if key == "limitations":
             checks.append(
                 _safe_check(
@@ -2396,6 +3650,129 @@ def _drop_volatile(value: object, path: tuple[object, ...] = ()) -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _drop_volatile(item, path + (index,))
+
+
+def _nonvolatile_report_payload(value: Mapping[str, object]) -> dict[str, object]:
+    payload = _plain_json(value)
+    if type(payload) is not dict:
+        raise ValueError("task evaluation baseline payload must be an object")
+    results = payload.get("results")
+    if type(results) is list:
+        results.sort(
+            key=lambda item: (
+                str(item.get("case_id", ""))
+                if isinstance(item, dict)
+                else ""
+            )
+        )
+    _drop_volatile(payload)
+    return cast(dict[str, object], payload)
+
+
+def _deterministic_report_fingerprint(report: Mapping[str, object]) -> str:
+    return _canonical_sha256(_nonvolatile_report_payload(report))
+
+
+def validate_task_evaluation_baseline(
+    report: TaskEvaluationReport,
+    baseline: Mapping[str, object],
+) -> None:
+    """Validate a stored report against the complete current report evidence."""
+
+    if not isinstance(report, TaskEvaluationReport):
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline requires a current report"
+        )
+    if type(baseline) is not dict:
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline must be a JSON object"
+        )
+    try:
+        baseline_data = cast(
+            dict[str, object],
+            _convert_report_json(baseline, "task evaluation baseline", freeze=False),
+        )
+    except ValueError as error:
+        raise TaskEvaluationDefinitionError(str(error)) from error
+    try:
+        _validate_raw_json(baseline_data, label="task evaluation baseline")
+        Draft202012Validator(_REPORT_SCHEMA).validate(baseline_data)
+    except TaskEvaluationDefinitionError:
+        raise
+    except ValidationError as error:
+        location = ".".join(str(item) for item in error.absolute_path) or "root"
+        raise TaskEvaluationDefinitionError(
+            f"invalid task evaluation baseline at {location}"
+        ) from error
+
+    fingerprint = baseline_data.get("deterministic_fingerprint")
+    if (
+        not isinstance(fingerprint, str)
+        or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+    ):
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline fingerprint is missing or malformed"
+        )
+    stored_without_fingerprint = dict(baseline_data)
+    stored_without_fingerprint.pop("deterministic_fingerprint", None)
+    stored_fingerprint = _deterministic_report_fingerprint(stored_without_fingerprint)
+    if stored_fingerprint != fingerprint:
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline fingerprint does not match its contents"
+        )
+
+    current_without_fingerprint = report.to_dict(include_fingerprint=False)
+    current_fingerprint = _deterministic_report_fingerprint(
+        current_without_fingerprint
+    )
+    if fingerprint != current_fingerprint:
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline fingerprint does not match the current report"
+        )
+    for key in (
+        "report_schema_version",
+        "suite_id",
+        "suite_schema_version",
+        "mode",
+        "summary",
+        "skipped_case_ids",
+    ):
+        if baseline_data.get(key) != current_without_fingerprint.get(key):
+            raise TaskEvaluationDefinitionError(
+                f"task evaluation baseline {key} does not match the current report"
+            )
+
+    def result_pairs(payload: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+        raw_results = payload.get("results")
+        if type(raw_results) is not list:
+            raise TaskEvaluationDefinitionError(
+                "task evaluation baseline results must be an array"
+            )
+        pairs: list[tuple[str, str]] = []
+        for item in raw_results:
+            if type(item) is not dict:
+                raise TaskEvaluationDefinitionError(
+                    "task evaluation baseline results must contain objects"
+                )
+            case_id = item.get("case_id")
+            fixture_digest = item.get("fixture_digest")
+            if not isinstance(case_id, str) or not isinstance(fixture_digest, str):
+                raise TaskEvaluationDefinitionError(
+                    "task evaluation baseline result identity is invalid"
+                )
+            pairs.append((case_id, fixture_digest))
+        return tuple(sorted(pairs))
+
+    if result_pairs(baseline_data) != result_pairs(current_without_fingerprint):
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline result identity does not match the current report"
+        )
+    if _nonvolatile_report_payload(stored_without_fingerprint) != (
+        _nonvolatile_report_payload(current_without_fingerprint)
+    ):
+        raise TaskEvaluationDefinitionError(
+            "task evaluation baseline result evidence does not match the current report"
+        )
 
 
 def _case_timeout(
@@ -2498,12 +3875,18 @@ class TaskEvaluationRunner:
                 run_ids=tuple(observation.run_ids),
                 state_owner_refs=tuple(observation.state_owner_refs),
                 rejection=observation.rejection,
+                planning=observation.planning,
+                session=observation.session,
+                recovery=observation.recovery,
                 lease=observation.lease,
                 handles=observation.handles,
                 workflow=observation.workflow,
                 budget=observation.budget,
+                budget_detail=observation.budget_detail,
                 replan=observation.replan,
+                carry_forward=observation.carry_forward,
                 authority=observation.authority,
+                strategy_comparison=observation.strategy_comparison,
                 notifications=tuple(observation.notifications),
                 event_types=tuple(observation.event_types),
                 observation_limitations=tuple(observation.limitations),
@@ -2598,24 +3981,42 @@ def _parse_case(raw: Mapping[str, object]) -> TaskEvaluationCase:
 
 
 def _validate_required_fixture_fields(scenario: str, fixture: Mapping[str, object]) -> None:
+    _validate_fixture_public_values(fixture)
     required: Mapping[str, frozenset[str]] = {
+        "checklist_plan_boundary": frozenset({"plan", "checklist", "budget"}),
         "dependency_order": frozenset({"plan"}),
         "invalid_plan_rejection": frozenset({"proposals"}),
+        "oversized_plan_rejection": frozenset({"plan"}),
         "dependency_failure": frozenset({"plan", "outcomes"}),
+        "recovery_matrix": frozenset(
+            {"plan", "cancel_plan", "conflict_plan", "outcomes"}
+        ),
         "start_expiry_fence": frozenset({"plan"}),
         "handle_polling": frozenset({"plan"}),
+        "session_resume": frozenset({"plan"}),
         "workflow_resume": frozenset({"plan", "workflow"}),
+        "budget_matrix": frozenset(
+            {"plan", "metered_plan", "replan_plan", "budget_matrix"}
+        ),
         "budget_controls": frozenset({"budget", "model"}),
         "revision_replan": frozenset(
             {"plan", "successor_plan", "live_plan", "live_successor_plan"}
         ),
         "authority_rejection": frozenset({"proposal", "authority"}),
+        "strategy_comparison": frozenset({"plan"}),
     }
     missing = required[scenario].difference(fixture)
     if missing:
         raise TaskEvaluationDefinitionError(
             f"{scenario} fixture is missing fields: {sorted(missing)}"
         )
+    if scenario == "checklist_plan_boundary":
+        if not _string_tuple(fixture.get("checklist"), "checklist items", 32):
+            raise TaskEvaluationDefinitionError(
+                "checklist_plan_boundary fixture requires checklist items"
+            )
+        _budget(fixture.get("budget"))
+        return
     if scenario == "invalid_plan_rejection":
         proposals = _raw_array(
             fixture.get("proposals"),
@@ -2625,6 +4026,29 @@ def _validate_required_fixture_fields(scenario: str, fixture: Mapping[str, objec
         if not proposals:
             raise TaskEvaluationDefinitionError(
                 "invalid_plan_rejection fixture requires at least one proposal"
+            )
+        proposal_ids = [
+            _bounded_text(
+                _raw_mapping(item, "invalid_plan_rejection proposal").get("id"),
+                "invalid_plan_rejection proposal ID",
+                64,
+            )
+            for item in proposals
+        ]
+        if set(proposal_ids) != _INVALID_PLAN_PROPOSAL_IDS or len(proposal_ids) != len(
+            _INVALID_PLAN_PROPOSAL_IDS
+        ):
+            raise TaskEvaluationDefinitionError(
+                "invalid_plan_rejection fixture requires exactly the cycle and "
+                "unknown-executor proposals"
+            )
+        return
+    if scenario == "oversized_plan_rejection":
+        proposal = _proposal(fixture.get("plan"), "oversized plan")
+        authority = _authority(fixture)
+        if len(proposal.tasks) <= authority.graph_limits.max_tasks:
+            raise TaskEvaluationDefinitionError(
+                "oversized_plan_rejection fixture must exceed its graph task limit"
             )
         return
     if scenario == "dependency_failure":
@@ -2714,6 +4138,147 @@ def _validate_required_fixture_fields(scenario: str, fixture: Mapping[str, objec
         raise TaskEvaluationDefinitionError(
             "authority_rejection fixture must trigger PlanningAuthorityError"
         )
+    if scenario == "recovery_matrix":
+        base_plan = _proposal(fixture.get("plan"), f"{scenario} plan")
+        required_task_ids = {
+            "claim",
+            "safe",
+            "unsafe",
+            "unavailable",
+            "unknown",
+        }
+        if not required_task_ids.issubset(
+            {task.task_id.value for task in base_plan.tasks}
+        ):
+            raise TaskEvaluationDefinitionError(
+                "recovery_matrix fixture is missing a required recovery task"
+            )
+        for label in ("plan", "cancel_plan", "conflict_plan"):
+            proposal = _proposal(fixture.get(label), f"{scenario} {label}")
+            expected_task_id = (
+                "cancel" if label == "cancel_plan" else "conflict"
+                if label == "conflict_plan"
+                else None
+            )
+            if expected_task_id is not None and (
+                len(proposal.tasks) != 1
+                or proposal.tasks[0].task_id.value != expected_task_id
+            ):
+                raise TaskEvaluationDefinitionError(
+                    f"recovery_matrix {label} must contain its named task"
+                )
+        outcomes = _raw_mapping(fixture.get("outcomes"), "recovery_matrix outcomes")
+        required_outcomes: Mapping[str, Mapping[str, str]] = {
+            "unsafe": {
+                "operation_status": OperationStatus.SUCCEEDED.value,
+                "effect_state": EffectState.NONE.value,
+                "observation_completeness": ObservationCompleteness.COMPLETE.value,
+                "retry_safety": RetrySafety.UNSAFE.value,
+            },
+            "unavailable": {
+                "operation_status": OperationStatus.SUCCEEDED.value,
+                "observation_completeness": ObservationCompleteness.UNAVAILABLE.value,
+            },
+            "unknown": {
+                "operation_status": OperationStatus.FAILED.value,
+                "effect_state": EffectState.UNKNOWN.value,
+                "retry_safety": RetrySafety.REQUIRES_RECONCILIATION.value,
+            },
+        }
+        for task_id, requirements in required_outcomes.items():
+            outcome = outcomes.get(task_id)
+            if type(outcome) is not dict or any(
+                outcome.get(key) != value
+                for key, value in requirements.items()
+            ):
+                raise TaskEvaluationDefinitionError(
+                    f"recovery_matrix fixture must preserve the {task_id} outcome boundary"
+                )
+        _outcomes(fixture)
+        return
+    if scenario == "session_resume":
+        plan = _raw_mapping(fixture.get("plan"), "session_resume plan")
+        tasks = _raw_array(plan.get("tasks"), "session_resume tasks", 8)
+        if len(tasks) < 2:
+            raise TaskEvaluationDefinitionError(
+                "session_resume fixture requires two tasks"
+            )
+        first = _raw_mapping(tasks[0], "session resume first task")
+        second = _raw_mapping(tasks[1], "session resume second task")
+        if (
+            first.get("id") != "first"
+            or second.get("id") != "second"
+            or first.get("operation_kind") != "session"
+            or second.get("operation_kind") != "session"
+            or first.get("executor_ref") != "session"
+            or second.get("executor_ref") != "session"
+            or "first" not in _raw_array(
+                second.get("dependencies", []),
+                "session resume second dependencies",
+                32,
+            )
+        ):
+            raise TaskEvaluationDefinitionError(
+                "session_resume fixture must preserve the ordered session dependency"
+            )
+        first_session = _bounded_text(
+            _raw_mapping(first.get("input"), "session resume first input").get(
+                "session_id"
+            ),
+            "session resume first session ID",
+            128,
+        )
+        second_session = _bounded_text(
+            _raw_mapping(second.get("input"), "session resume second input").get(
+                "session_id"
+            ),
+            "session resume second session ID",
+            128,
+        )
+        if first_session != second_session:
+            raise TaskEvaluationDefinitionError(
+                "session_resume fixture must use one durable session owner"
+            )
+        return
+    if scenario == "budget_matrix":
+        matrix = _raw_mapping(fixture.get("budget_matrix"), "budget matrix fixture")
+        parsed_limits: dict[str, BudgetLimits] = {}
+        for label in ("time_limits", "metered_limits", "replan_limits"):
+            try:
+                parsed_limits[label] = BudgetLimits.from_dict(
+                    _raw_mapping(matrix.get(label), f"{label} budget limits")
+                )
+            except (DQAgentError, TypeError, ValueError) as error:
+                raise TaskEvaluationDefinitionError(
+                    f"budget_matrix fixture has invalid {label}"
+                ) from error
+        if parsed_limits["time_limits"].max_wall_clock_seconds is None:
+            raise TaskEvaluationDefinitionError(
+                "budget_matrix fixture requires a wall-clock limit"
+            )
+        if any(
+            parsed_limits["metered_limits"].limit_for(dimension) is None
+            for dimension in (
+                "model_requests",
+                "reflections",
+                "total_tokens",
+                "cost",
+            )
+        ):
+            raise TaskEvaluationDefinitionError(
+                "budget_matrix fixture requires model, reflection, token, and cost limits"
+            )
+        if parsed_limits["replan_limits"].max_replans is None:
+            raise TaskEvaluationDefinitionError(
+                "budget_matrix fixture requires a replan limit"
+            )
+        _proposal(fixture.get("plan"), "time budget plan")
+        _proposal(fixture.get("metered_plan"), "metered budget plan")
+        _proposal(fixture.get("replan_plan"), "replan budget plan")
+        return
+    if scenario == "strategy_comparison":
+        _proposal(fixture.get("plan"), "strategy comparison plan")
+        return
 
 
 def _validate_required_expected_predicates(
@@ -2726,25 +4291,57 @@ def _validate_required_expected_predicates(
         raise TaskEvaluationDefinitionError(
             f"{scenario} expected predicates are missing: {sorted(missing)}"
         )
-    if scenario == "invalid_plan_rejection":
+    if scenario in {"invalid_plan_rejection", "oversized_plan_rejection"}:
         rejection = expected.get("rejection")
         if not isinstance(rejection, dict):
             raise TaskEvaluationDefinitionError(
-                "invalid_plan_rejection expected rejection must be an object"
+                f"{scenario} expected rejection must be an object"
             )
         errors = rejection.get("errors")
         store_absent = rejection.get("store_absent")
         if type(errors) is not dict or not errors:
             raise TaskEvaluationDefinitionError(
-                "invalid_plan_rejection expected rejection errors must not be empty"
+                f"{scenario} expected rejection errors must not be empty"
             )
         if type(store_absent) is not dict or not store_absent:
             raise TaskEvaluationDefinitionError(
-                "invalid_plan_rejection expected store absence must not be empty"
+                f"{scenario} expected store absence must not be empty"
             )
         if rejection.get("all_rejected") is not True:
             raise TaskEvaluationDefinitionError(
-                "invalid_plan_rejection expected rejection must require all proposals rejected"
+                f"{scenario} expected rejection must require all proposals rejected"
+            )
+        if scenario == "invalid_plan_rejection" and (
+            set(errors) != _INVALID_PLAN_PROPOSAL_IDS
+            or set(store_absent) != _INVALID_PLAN_PROPOSAL_IDS
+        ):
+            raise TaskEvaluationDefinitionError(
+                "invalid_plan_rejection expected rejection maps must contain exactly "
+                "cycle and unknown-executor"
+            )
+    fixed_fields: Mapping[str, tuple[str, frozenset[str]]] = {
+        "checklist_plan_boundary": ("planning", _EXPECTED_FIXED_MAP_KEYS["planning"]),
+        "oversized_plan_rejection": ("rejection", _EXPECTED_FIXED_MAP_KEYS["rejection"]),
+        "recovery_matrix": ("recovery", _EXPECTED_FIXED_MAP_KEYS["recovery"]),
+        "session_resume": ("session", _EXPECTED_FIXED_MAP_KEYS["session"]),
+        "budget_matrix": ("budget_detail", _EXPECTED_FIXED_MAP_KEYS["budget_detail"]),
+        "strategy_comparison": (
+            "strategy_comparison",
+            _EXPECTED_FIXED_MAP_KEYS["strategy_comparison"],
+        ),
+    }
+    if scenario in fixed_fields:
+        key, fields = fixed_fields[scenario]
+        value = expected.get(key)
+        if type(value) is not dict or set(value) != set(fields):
+            raise TaskEvaluationDefinitionError(
+                f"{scenario} expected {key} must contain its complete fixed shape"
+            )
+    if scenario == "strategy_comparison":
+        limitations = expected.get("limitations")
+        if type(limitations) is not list or "strategy_fixture_controlled" not in limitations:
+            raise TaskEvaluationDefinitionError(
+                "strategy_comparison expected limitations must declare fixture-controlled evidence"
             )
     if scenario == "authority_rejection":
         authority = expected.get("authority")
@@ -2806,6 +4403,15 @@ def _validate_required_expected_predicates(
         if rejection.get("all_rejected") is not True:
             raise TaskEvaluationDefinitionError(
                 "dependency_failure expected dependent admission must be rejected"
+            )
+    if scenario == "revision_replan" and fixture.get("carry_forward") is True:
+        carry_forward = expected.get("carry_forward")
+        if (
+            type(carry_forward) is not dict
+            or set(carry_forward) != set(_EXPECTED_FIXED_MAP_KEYS["carry_forward"])
+        ):
+            raise TaskEvaluationDefinitionError(
+                "revision_replan expected carry_forward must contain its complete fixed shape"
             )
 
 
@@ -2933,33 +4539,10 @@ _SUITE_SCHEMA: dict[str, object] = {
 }
 
 def _report_json(value: object, label: str) -> object:
-    if isinstance(value, Mapping):
-        if len(value) > _MAX_REPORT_ITEMS:
-            raise ValueError(f"{label} exceeds its mapping bound")
-        normalized: dict[str, object] = {}
-        try:
-            items = tuple(value.items())
-        except Exception as error:
-            raise ValueError(f"{label} cannot be read") from error
-        for key, item in items:
-            if not isinstance(key, str):
-                raise ValueError(f"{label} keys must be strings")
-            normalized[key] = _report_json(item, f"{label}.{key}")
-        return normalized
-    if type(value) is list or type(value) is tuple:
-        if len(value) > _MAX_REPORT_ITEMS:
-            raise ValueError(f"{label} exceeds its array bound")
-        return [
-            _report_json(item, f"{label}[{index}]")
-            for index, item in enumerate(value)
-        ]
-    if value is None or type(value) in {bool, int, float, str}:
-        try:
-            _validate_raw_json(value, label=label)
-        except TaskEvaluationDefinitionError as error:
-            raise ValueError(str(error)) from error
-        return value
-    raise ValueError(f"{label} must use JSON-native values")
+    try:
+        return _convert_report_json(value, label, freeze=False)
+    except RecursionError as error:
+        raise ValueError(f"{label} exceeds its nesting bound") from error
 
 
 def _enum_values(enum_type: type[StrEnum]) -> list[str]:
@@ -3058,6 +4641,179 @@ _REJECTION_SCHEMA: dict[str, object] = {
         "all_rejected": {"type": "boolean"},
     },
 }
+
+_PLANNING_SCHEMA = _report_optional_fixed_map(
+    {
+        "checklist_plan_present": {"type": "boolean"},
+        "durable_plan_present": {"type": "boolean"},
+        "current_loop_plan_required": {"type": "boolean"},
+        "current_loop_additional_model_work": {"type": "boolean"},
+        "durable_plan_revision": {"type": "integer", "minimum": 1},
+        "durable_task_status": _report_enum_schema(TaskStatus),
+    },
+    (
+        "checklist_plan_present",
+        "durable_plan_present",
+        "current_loop_plan_required",
+        "current_loop_additional_model_work",
+        "durable_plan_revision",
+        "durable_task_status",
+    ),
+)
+
+_SESSION_SCHEMA = _report_optional_fixed_map(
+    {
+        "session_id": _report_id_schema(),
+        "first_task_status": _report_enum_schema(TaskStatus),
+        "second_task_status": _report_enum_schema(TaskStatus),
+        "first_operation_status": _report_enum_schema(OperationStatus),
+        "second_operation_status": _report_enum_schema(OperationStatus),
+        "fresh_applications": {"type": "integer", "minimum": 0},
+        "transcript_items": {"type": "integer", "minimum": 0},
+        "session_revision": {"type": "integer", "minimum": 0},
+        "state_owner_durable": {"type": "boolean"},
+    },
+    (
+        "session_id",
+        "first_task_status",
+        "second_task_status",
+        "first_operation_status",
+        "second_operation_status",
+        "fresh_applications",
+        "transcript_items",
+        "session_revision",
+        "state_owner_durable",
+    ),
+)
+
+_RECOVERY_SCHEMA = _report_optional_fixed_map(
+    {
+        "claim_cas_error": _report_code_schema(),
+        "claim_released_operation": _report_enum_schema(OperationStatus),
+        "safe_stale_operation": _report_enum_schema(OperationStatus),
+        "safe_recovery_task": _report_enum_schema(TaskStatus),
+        "safe_retry_task": _report_enum_schema(TaskStatus),
+        "unsafe_task": _report_enum_schema(TaskStatus),
+        "unavailable_task": _report_enum_schema(TaskStatus),
+        "unknown_effect_task": _report_enum_schema(TaskStatus),
+        "cancel_task": _report_enum_schema(TaskStatus),
+        "cancel_operation": _report_enum_schema(OperationStatus),
+        "cancel_reason": _report_code_schema(),
+        "terminal_conflict_task": _report_enum_schema(TaskStatus),
+        "terminal_conflict_operation": _report_enum_schema(OperationStatus),
+        "terminal_conflict_reservation": _report_code_schema(),
+        "process_crash_window": _report_code_schema(),
+    },
+    (
+        "claim_cas_error",
+        "claim_released_operation",
+        "safe_stale_operation",
+        "safe_recovery_task",
+        "safe_retry_task",
+        "unsafe_task",
+        "unavailable_task",
+        "unknown_effect_task",
+        "cancel_task",
+        "cancel_operation",
+        "cancel_reason",
+        "terminal_conflict_task",
+        "terminal_conflict_operation",
+        "terminal_conflict_reservation",
+        "process_crash_window",
+    ),
+)
+
+_BUDGET_DETAIL_SCHEMA = _report_optional_fixed_map(
+    {
+        "time_claim_error": _report_code_schema(),
+        "time_task_status": _report_enum_schema(TaskStatus),
+        "time_operation_absent": {"type": "boolean"},
+        "metered_consumer_reservations": {"type": "integer", "minimum": 0},
+        "metered_model_requests": {"type": "integer", "minimum": 0},
+        "metered_reflections": {"type": "integer", "minimum": 0},
+        "metered_total_tokens": {"type": "integer", "minimum": 0},
+        "metered_cost": {
+            "type": "string",
+            "pattern": r"^[0-9]+(?:\.[0-9]+)?$",
+        },
+        "metered_budget_unmeasured": {"type": "boolean"},
+        "metered_budget_exceeded": {"type": "boolean"},
+        "replan_reservation_state": _report_enum_schema(BudgetReservationState),
+        "replan_committed_replans": {"type": "integer", "minimum": 0},
+    },
+    (
+        "time_claim_error",
+        "time_task_status",
+        "time_operation_absent",
+        "metered_consumer_reservations",
+        "metered_model_requests",
+        "metered_reflections",
+        "metered_total_tokens",
+        "metered_cost",
+        "metered_budget_unmeasured",
+        "metered_budget_exceeded",
+        "replan_reservation_state",
+        "replan_committed_replans",
+    ),
+)
+
+_CARRY_FORWARD_SCHEMA = _report_optional_fixed_map(
+    {
+        "completed_task_carried": {"type": "boolean"},
+        "spec_digest_preserved": {"type": "boolean"},
+        "predecessor_spec_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+        },
+        "successor_spec_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+        },
+    },
+    (
+        "completed_task_carried",
+        "spec_digest_preserved",
+        "predecessor_spec_digest",
+        "successor_spec_digest",
+    ),
+)
+
+_STRATEGY_COMPARISON_SCHEMA = _report_optional_fixed_map(
+    {
+        "current_loop_kind": _report_code_schema(),
+        "current_loop_plan_required": {"type": "boolean"},
+        "current_loop_additional_model_work": {"type": "boolean"},
+        "plan_execute_kind": _report_code_schema(),
+        "plan_execute_plan_required": {"type": "boolean"},
+        "plan_execute_additional_model_work": {"type": "boolean"},
+        "plan_execute_plan_revision": {"type": "integer", "minimum": 1},
+        "plan_execute_task_status": _report_enum_schema(TaskStatus),
+        "plan_execute_planner_calls": {"type": "integer", "minimum": 0},
+        "reflection_kind": _report_code_schema(),
+        "reflection_plan_required": {"type": "boolean"},
+        "reflection_additional_model_work": {"type": "boolean"},
+        "reflection_plan_revision": {"type": "integer", "minimum": 1},
+        "reflection_task_status": _report_enum_schema(TaskStatus),
+        "reflection_steps": {"type": "integer", "minimum": 0},
+    },
+    (
+        "current_loop_kind",
+        "current_loop_plan_required",
+        "current_loop_additional_model_work",
+        "plan_execute_kind",
+        "plan_execute_plan_required",
+        "plan_execute_additional_model_work",
+        "plan_execute_plan_revision",
+        "plan_execute_task_status",
+        "plan_execute_planner_calls",
+        "reflection_kind",
+        "reflection_plan_required",
+        "reflection_additional_model_work",
+        "reflection_plan_revision",
+        "reflection_task_status",
+        "reflection_steps",
+    ),
+)
 
 _ATTEMPT_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -3357,12 +5113,18 @@ _RESULT_SCHEMA: dict[str, object] = {
                 _REJECTION_SCHEMA,
             ]
         },
+        "planning": _PLANNING_SCHEMA,
+        "session": _SESSION_SCHEMA,
+        "recovery": _RECOVERY_SCHEMA,
         "lease": _LEASE_SCHEMA,
         "handles": _HANDLES_SCHEMA,
         "workflow": _WORKFLOW_SCHEMA,
         "budget": _BUDGET_SCHEMA,
+        "budget_detail": _BUDGET_DETAIL_SCHEMA,
         "replan": _REPLAN_SCHEMA,
+        "carry_forward": _CARRY_FORWARD_SCHEMA,
         "authority": _AUTHORITY_SCHEMA,
+        "strategy_comparison": _STRATEGY_COMPARISON_SCHEMA,
         "notifications": _report_array(
             {"type": "string", "enum": _enum_values(NotificationDeliveryStatus)}
         ),

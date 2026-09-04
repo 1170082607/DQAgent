@@ -29,6 +29,31 @@ elapsed timing, and check details are excluded from the deterministic fingerprin
 does not create a representative baseline, compare live-model quality, or claim distributed,
 production, rollback, exactly-once, or process/host isolation readiness.
 
+`cases/phase-11-task-baseline-v1.json` is the T10 representative deterministic suite. It contains
+15 cases: the nine T9 substrate cases plus checklist-versus-durable-plan, oversized-plan rejection,
+safe/unsafe/unknown recovery and cancellation windows, session state-owner resume, token/cost/time
+and consumer-budget evidence, completed-task specification-digest carry-forward, and current-loop/
+plan-and-execute/reflection descriptor and overhead evidence. This is descriptor/overhead-only
+evidence and does not compare task outcomes or strategy superiority.
+
+Run the representative suite locally with:
+
+```bash
+dqagent-task-eval \
+  --mode deterministic \
+  --suite evaluations/cases/phase-11-task-baseline-v1.json \
+  --output .local/evaluations/phase-11-task-baseline-report.json
+```
+
+`baselines/phase-11-task-deterministic-v1.json` is the committed deterministic baseline for this
+suite. It records 15/15 passed cases and fingerprint
+`199af321d6cd94a4c4c7398b9c5bff9243fde3d71b7eb98ab5cda599af4a70f0`. The report and baseline
+exclude generated IDs, timestamps, process IDs, raw prompts, model output, operation payloads, and
+elapsed measurements from the fingerprint; elapsed time is checked only as a case ceiling. The
+baseline is controlled local-fixture regression evidence. It does not establish live planning
+quality, distributed recovery, process/host isolation, rollback, exactly-once effects, durable
+notifications, or Phase 11 completion.
+
 This directory contains versioned behavioral, context, retrieval, memory, and disposable coding
 cases with committed baseline reports where a baseline has been accepted.
 Evaluations are kept separate from `tests/`: tests verify deterministic implementation contracts,

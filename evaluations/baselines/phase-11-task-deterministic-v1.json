@@ -1,0 +1,2246 @@
+{
+  "report_schema_version": 1,
+  "suite_id": "phase-11-task-baseline",
+  "suite_schema_version": 1,
+  "mode": "deterministic",
+  "generated_at": "2026-09-03T12:11:10.062437+00:00",
+  "summary": {
+    "passed": true,
+    "passed_cases": 15,
+    "failed_cases": 0,
+    "executed_cases": 15,
+    "skipped_cases": 0
+  },
+  "skipped_case_ids": [],
+  "results": [
+    {
+      "case_id": "valid-dependency-ready-order",
+      "scenario": "dependency_order",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "c3465891e27e8a7ab09d1ae5bf54b804332d2c02406ceeca102e6969ce4ca800",
+      "plan_ids": [
+        "t9-ready-order"
+      ],
+      "task_statuses": {
+        "first": "succeeded",
+        "second": "succeeded",
+        "third": "succeeded"
+      },
+      "operation_statuses": {
+        "dependency-first": "succeeded",
+        "dependency-second": "succeeded",
+        "dependency-third": "succeeded"
+      },
+      "dependency_order": [
+        "first",
+        "second",
+        "third"
+      ],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "dependency-first",
+        "dependency-second",
+        "dependency-third"
+      ],
+      "attempts": [
+        {
+          "task_id": "first",
+          "operation_id": "dependency-first",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "second",
+          "operation_id": "dependency-second",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "third",
+          "operation_id": "dependency-third",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "first",
+          "operation_id": "dependency-first",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "second",
+          "operation_id": "dependency-second",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "third",
+          "operation_id": "dependency-third",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "first",
+          "operation_id": "dependency-first",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "second",
+          "operation_id": "dependency-second",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "third",
+          "operation_id": "dependency-third",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "8f4dbd84-7a78-401e-9f09-f2dca1ba2989",
+        "8bb42379-0c3e-4183-8a3a-a66a3bf99785",
+        "bf2c9705-1b0d-4083-9889-ec41189225f1"
+      ],
+      "state_owner_refs": [],
+      "rejection": {
+        "errors": {
+          "second": "TaskNotReadyError"
+        },
+        "store_absent": {
+          "second": true
+        },
+        "all_rejected": true
+      },
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "submitted_operations": 3,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.10497109999778331,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "rejection",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "task_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "operation_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "dependency_order",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "plan_revisions",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.submitted_operations",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "cyclic-and-unknown-executor-atomic-rejection",
+      "scenario": "invalid_plan_rejection",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "cce361bd96f34dc78339c3392eb5ec432a1e5887adc1bca431efeae46e93c93b",
+      "plan_ids": [
+        "t9-cycle-plan",
+        "t9-unknown-executor-plan"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [],
+      "attempts": [],
+      "status_trajectory": [],
+      "run_ids": [],
+      "state_owner_refs": [],
+      "rejection": {
+        "errors": {
+          "cycle": "PlanAdmissionError",
+          "unknown-executor": "PlanAdmissionError"
+        },
+        "store_absent": {
+          "cycle": true,
+          "unknown-executor": true
+        },
+        "all_rejected": true
+      },
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "rejected_proposals": 2,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.0006804000004194677,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "rejection",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.rejected_proposals",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "dependency-failure-keeps-dependent-pending",
+      "scenario": "dependency_failure",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "3aae10a95a0ec0597c72394225ef868af30617dbd01105bdec5be271626bfe3a",
+      "plan_ids": [
+        "t9-dependency-failure"
+      ],
+      "task_statuses": {
+        "producer": "failed",
+        "dependent": "pending"
+      },
+      "operation_statuses": {
+        "failure-producer": "failed"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "failure-producer"
+      ],
+      "attempts": [
+        {
+          "task_id": "producer",
+          "operation_id": "failure-producer",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "producer",
+          "operation_id": "failure-producer",
+          "attempt_number": 1,
+          "status": "failed",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "producer",
+          "operation_id": "failure-producer",
+          "task_status": "failed",
+          "operation_status": "failed",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "fixture_failure",
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "0c012f83-bcdc-4406-a761-0e01d7db352f"
+      ],
+      "state_owner_refs": [],
+      "rejection": {
+        "errors": {
+          "dependent": "TaskNotReadyError"
+        },
+        "store_absent": {
+          "dependent": true
+        },
+        "all_rejected": true
+      },
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "submitted_operations": 1,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.0034917999983008485,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "task_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "operation_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "rejection",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.submitted_operations",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "accepted-expiry-and-stale-fence-race",
+      "scenario": "start_expiry_fence",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "4a5e7a9c9677bc1a801857c29e8f17b1f8997c47c2efb9ec059fafac5db06d8f",
+      "plan_ids": [
+        "t9-races"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [
+        "accepted-race",
+        "stale-race"
+      ],
+      "attempts": [],
+      "status_trajectory": [
+        {
+          "task_id": "task",
+          "operation_id": "accepted-race",
+          "task_status": "running",
+          "operation_status": "accepted",
+          "task_revision": 2,
+          "operation_revision": 0,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": null,
+          "transport_completion": null,
+          "observation_completeness": null,
+          "retry_safety": null,
+          "state_owner_outcome": null,
+          "budget_unmeasured": null,
+          "budget_exceeded": null
+        },
+        {
+          "task_id": "task",
+          "operation_id": "accepted-race",
+          "task_status": "cancelled",
+          "operation_status": "cancelled",
+          "task_revision": 3,
+          "operation_revision": 1,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "lease_expired_before_start",
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_sent",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "task",
+          "operation_id": "accepted-race",
+          "task_status": "cancelled",
+          "operation_status": "cancelled",
+          "task_revision": 3,
+          "operation_revision": 1,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "lease_expired_before_start",
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_sent",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "task",
+          "operation_id": "stale-race",
+          "task_status": "running",
+          "operation_status": "running",
+          "task_revision": 2,
+          "operation_revision": 1,
+          "attempt_number": 1,
+          "owner_id": "t9-stale-owner",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": null,
+          "transport_completion": null,
+          "observation_completeness": null,
+          "retry_safety": null,
+          "state_owner_outcome": null,
+          "budget_unmeasured": null,
+          "budget_exceeded": null
+        },
+        {
+          "task_id": "task",
+          "operation_id": "stale-race",
+          "task_status": "stale",
+          "operation_status": "stale",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-stale-owner",
+          "fencing_generation": 1,
+          "reason_code": "lease_expired",
+          "error_category": null,
+          "effect_state": "unknown",
+          "transport_completion": "maybe_sent",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "020494bd-cee2-41b6-aa9f-8a429319e0e7"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {
+        "accepted_operation_status": "accepted",
+        "accepted_task_status": "running",
+        "accepted_reservation_state": "released",
+        "accepted_terminal_status": "cancelled",
+        "stale_operation_status": "stale",
+        "stale_task_status": "stale",
+        "stale_reservation_state": "unresolved",
+        "late_commit_rejected": true,
+        "expired_task_status": "stale"
+      },
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "local_lease_fence_only"
+      ],
+      "metrics": {
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.0048023999988799915,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "lease",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "lost-notification-old-new-handle-polling",
+      "scenario": "handle_polling",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "139aef1140754578072a814bb8f98b1c7bc9ab037e2176991401e0f93c1d7814",
+      "plan_ids": [
+        "t9-handle-polling"
+      ],
+      "task_statuses": {
+        "first": "succeeded",
+        "second": "succeeded"
+      },
+      "operation_statuses": {
+        "new-handle": "succeeded"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "old-handle",
+        "new-handle"
+      ],
+      "attempts": [
+        {
+          "task_id": "first",
+          "operation_id": "old-handle",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "second",
+          "operation_id": "new-handle",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "second",
+          "operation_id": "new-handle",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "first",
+          "operation_id": "old-handle",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "second",
+          "operation_id": "new-handle",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "2f6e253b-1709-4a3c-b693-56eb226a8b27",
+        "8458e7c2-201d-49c8-8727-1e889c0b4178"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {
+        "old_poll": "history_expired",
+        "new_poll": "succeeded",
+        "notification_is_authoritative": false
+      },
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [
+        "failed",
+        "failed"
+      ],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "notification_delivery_best_effort"
+      ],
+      "metrics": {
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.005957400000625057,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "task_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "handles",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "notifications",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "workflow-checkpoint-resume",
+      "scenario": "workflow_resume",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "6aa7dc7ed3a2bb470881ff5172e5bc738394ec9c6a684a5f735d697eeb909b7a",
+      "plan_ids": [
+        "t9-workflow-plan"
+      ],
+      "task_statuses": {
+        "workflow-task": "succeeded"
+      },
+      "operation_statuses": {
+        "workflow-op-1": "blocked",
+        "workflow-op-2": "succeeded"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "workflow-op-1",
+        "workflow-op-2"
+      ],
+      "attempts": [
+        {
+          "task_id": "workflow-task",
+          "operation_id": "workflow-op-1",
+          "attempt_number": 1,
+          "status": "blocked",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "workflow-task",
+          "operation_id": "workflow-op-2",
+          "attempt_number": 2,
+          "status": "succeeded",
+          "task_revision": 6,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 2
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "workflow-task",
+          "operation_id": "workflow-op-1",
+          "task_status": "blocked",
+          "operation_status": "blocked",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "workflow_interrupted",
+          "error_category": null,
+          "effect_state": "unknown",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "incomplete",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "interrupted",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "workflow-task",
+          "operation_id": "workflow-op-2",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 6,
+          "operation_revision": 2,
+          "attempt_number": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 2,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "unsafe",
+          "state_owner_outcome": "completed",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "b47da19c-bd46-403e-8a3e-7116b1faa387",
+        "ebfe05d1-172c-4dd7-a9b1-8f8b4a9d585d"
+      ],
+      "state_owner_refs": [
+        "t9-workflow-1"
+      ],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {
+        "workflow_id": "t9-workflow-1",
+        "first_checkpoint_status": "interrupted",
+        "final_status": "completed",
+        "resumed": true,
+        "completed_nodes": [
+          "prepare",
+          "finish"
+        ],
+        "current_node": null,
+        "first_operation_status": "blocked"
+      },
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [
+        "run_started",
+        "checkpoint_saved",
+        "workflow_node_started",
+        "workflow_node_completed",
+        "workflow_transition_selected",
+        "checkpoint_saved",
+        "run_interrupted",
+        "run_started",
+        "checkpoint_saved",
+        "run_resumed",
+        "workflow_node_started",
+        "workflow_node_completed",
+        "workflow_transition_selected",
+        "checkpoint_saved",
+        "run_completed"
+      ],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "task_and_workflow_commits_are_separate"
+      ],
+      "metrics": {
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.005108999997901265,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "task_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "operation_statuses",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "workflow",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "budget-exhaustion-retry-and-unknown-usage",
+      "scenario": "budget_controls",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "76f888a4f15dab12768ca9b456eb6e8132caa0321f6978f7e428735530c68473",
+      "plan_ids": [
+        "t9-budget-retry",
+        "t9-budget-unknown"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [],
+      "attempts": [],
+      "status_trajectory": [],
+      "run_ids": [
+        "7fa22af9-e479-42d0-9b34-3242531916a9",
+        "16a1fdf9-c55c-4eee-836a-d76abd14709f"
+      ],
+      "state_owner_refs": [
+        "t9-budget-retry-session",
+        "t9-budget-unknown-session"
+      ],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {
+        "retry_task_status": "blocked",
+        "retry_operation_status": "blocked",
+        "retry_model_requests": 1,
+        "retry_provider_failures": 1,
+        "retry_scheduled": 1,
+        "retry_unused_completion": 1,
+        "retry_unresolved_model_requests": 1,
+        "unknown_task_status": "blocked",
+        "unknown_operation_status": "blocked",
+        "unknown_model_requests": 1,
+        "unknown_budget_unmeasured": true,
+        "unknown_unmeasured_dimensions": [
+          "cost",
+          "input_tokens",
+          "output_tokens",
+          "total_tokens"
+        ]
+      },
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [
+        "run_started",
+        "context_assembled",
+        "model_request_started",
+        "model_request_failed",
+        "retry_scheduled",
+        "model_request_failed",
+        "run_failed",
+        "run_started",
+        "context_assembled",
+        "model_request_started",
+        "model_request_failed",
+        "run_failed"
+      ],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "provider_usage_is_fixture_controlled"
+      ],
+      "metrics": {
+        "model_requests": 2,
+        "provider_failures": 1,
+        "retry_scheduled": 1,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.006781500000215601,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "budget",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.model_requests",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.provider_failures",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.retry_scheduled",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "revision-carry-forward-and-inflight-replan-rejection",
+      "scenario": "revision_replan",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "c26a87e7985d9b062511c59bf4e877046389c929fd541d1d268dc22c3c9d1c13",
+      "plan_ids": [
+        "t9-replan",
+        "t9-replan-live"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [
+        1,
+        2
+      ],
+      "operation_ids": [
+        "replan-first",
+        "replan-in-flight"
+      ],
+      "attempts": [
+        {
+          "task_id": "first",
+          "operation_id": "replan-first",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "first",
+          "operation_id": "replan-first",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "live",
+          "operation_id": "replan-in-flight",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "dqagent-local-scheduler",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "bd10e877-ad53-4272-a212-588bacc3c33d"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {
+        "predecessor_revision": 1,
+        "successor_revision": 2,
+        "carried_task_status": "succeeded",
+        "predecessor_task_id": "first",
+        "carried_attempts": 1,
+        "carried_attempt_budget_attempts": 1,
+        "new_task_status": "pending",
+        "in_flight_rejected": true,
+        "in_flight_error": "PlanningSafePointError"
+      },
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "replans": 1,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.006139199998870026,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "replan",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "carry_forward",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "carry_forward": {
+        "completed_task_carried": true,
+        "spec_digest_preserved": true,
+        "predecessor_spec_digest": "4b5072977e6b7b7114e9cfa7b340da672bfa562e2efcc6818b00eb20ef787f52",
+        "successor_spec_digest": "4b5072977e6b7b7114e9cfa7b340da672bfa562e2efcc6818b00eb20ef787f52"
+      }
+    },
+    {
+      "case_id": "invalid-plan-proposal-cannot-change-authority",
+      "scenario": "authority_rejection",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "7c4240ea435d1369ea0277940ab30dd6c20c46284e92dfdc9ea9518ab1e87e0e",
+      "plan_ids": [
+        "t9-authority-plan"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [],
+      "attempts": [],
+      "status_trajectory": [],
+      "run_ids": [],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {
+        "strategy_invocations": 1,
+        "proposal_rejected": true,
+        "error_type": "PlanningAuthorityError",
+        "store_plan_present": false,
+        "allowed_executor_refs": [
+          "scripted"
+        ],
+        "authority_unchanged": true
+      },
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "planner_calls": 1,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.0009492999997746665,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "authority",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.planner_calls",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "checklist-vs-durable-plan",
+      "scenario": "checklist_plan_boundary",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "b5175bc9c33744cb84b2c2add3c12511f830a65e9571694e8bcc14cf8306a4eb",
+      "plan_ids": [
+        "t10-checklist-plan",
+        "t10-checklist-plan"
+      ],
+      "task_statuses": {
+        "task": "succeeded"
+      },
+      "operation_statuses": {
+        "checklist-durable-operation": "succeeded"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "checklist-durable-operation"
+      ],
+      "attempts": [
+        {
+          "task_id": "task",
+          "operation_id": "checklist-durable-operation",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "task",
+          "operation_id": "checklist-durable-operation",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "task",
+          "operation_id": "checklist-durable-operation",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "ed8d769f-c0ac-4022-8266-d845146c03b4"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "planner_calls": 1,
+        "submitted_operations": 1,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.003097900000284426,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "planning",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "planning": {
+        "checklist_plan_present": false,
+        "durable_plan_present": true,
+        "current_loop_plan_required": false,
+        "current_loop_additional_model_work": false,
+        "durable_plan_revision": 1,
+        "durable_task_status": "succeeded"
+      }
+    },
+    {
+      "case_id": "oversized-plan-rejection",
+      "scenario": "oversized_plan_rejection",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "351e0d2e461868b8daec9e981d2b827daaac6a9df363591b7359a10ae7d62d2e",
+      "plan_ids": [
+        "t10-oversized-plan"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [],
+      "attempts": [],
+      "status_trajectory": [],
+      "run_ids": [],
+      "state_owner_refs": [],
+      "rejection": {
+        "errors": {
+          "oversized": "PlanAdmissionError"
+        },
+        "store_absent": {
+          "oversized": true
+        },
+        "all_rejected": true
+      },
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim"
+      ],
+      "metrics": {
+        "rejected_proposals": 1,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.0005003999976906925,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "rejection",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null
+    },
+    {
+      "case_id": "recovery-safety-and-cancel-window",
+      "scenario": "recovery_matrix",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "141064e20664a347f1df59c999b5c03f71b450342f6e54d38a2b476fb3869e94",
+      "plan_ids": [
+        "t10-recovery-plan",
+        "t10-cancel-plan",
+        "t10-conflict-plan"
+      ],
+      "task_statuses": {
+        "claim": "cancelled",
+        "safe": "succeeded",
+        "unsafe": "succeeded",
+        "unavailable": "blocked",
+        "unknown": "blocked",
+        "cancel": "blocked",
+        "conflict": "blocked"
+      },
+      "operation_statuses": {
+        "claim-cas": "cancelled",
+        "safe-stale": "stale",
+        "safe-retry": "succeeded",
+        "unsafe-operation": "succeeded",
+        "unavailable-operation": "succeeded",
+        "unknown-operation": "failed",
+        "cancel-operation": "cancelled",
+        "terminal-conflict": "stale"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "safe-stale",
+        "safe-retry",
+        "unsafe-operation",
+        "unavailable-operation",
+        "unknown-operation",
+        "claim-cas",
+        "cancel-operation",
+        "terminal-conflict"
+      ],
+      "attempts": [
+        {
+          "task_id": "claim",
+          "operation_id": "claim-cas",
+          "attempt_number": 1,
+          "status": "accepted",
+          "task_revision": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "safe",
+          "operation_id": "safe-stale",
+          "attempt_number": 1,
+          "status": "accepted",
+          "task_revision": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "safe",
+          "operation_id": "safe-retry",
+          "attempt_number": 2,
+          "status": "running",
+          "task_revision": 5,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 3
+        },
+        {
+          "task_id": "unsafe",
+          "operation_id": "unsafe-operation",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "unavailable",
+          "operation_id": "unavailable-operation",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "unknown",
+          "operation_id": "unknown-operation",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "claim",
+          "operation_id": "claim-cas",
+          "attempt_number": 1,
+          "status": "cancelled",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "safe",
+          "operation_id": "safe-stale",
+          "attempt_number": 1,
+          "status": "stale",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "safe",
+          "operation_id": "safe-retry",
+          "attempt_number": 2,
+          "status": "succeeded",
+          "task_revision": 6,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 3
+        },
+        {
+          "task_id": "unsafe",
+          "operation_id": "unsafe-operation",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "unavailable",
+          "operation_id": "unavailable-operation",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "unknown",
+          "operation_id": "unknown-operation",
+          "attempt_number": 1,
+          "status": "failed",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "cancel",
+          "operation_id": "cancel-operation",
+          "attempt_number": 1,
+          "status": "cancelled",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "conflict",
+          "operation_id": "terminal-conflict",
+          "attempt_number": 1,
+          "status": "stale",
+          "task_revision": 3,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "safe",
+          "operation_id": "safe-stale",
+          "task_status": "stale",
+          "operation_status": "stale",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "lease_expired",
+          "error_category": null,
+          "effect_state": "unknown",
+          "transport_completion": "maybe_sent",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "safe",
+          "operation_id": "safe-retry",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 6,
+          "operation_revision": 2,
+          "attempt_number": 2,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 3,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "unsafe",
+          "operation_id": "unsafe-operation",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "unsafe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "unavailable",
+          "operation_id": "unavailable-operation",
+          "task_status": "blocked",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "observation_unavailable",
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "unknown",
+          "operation_id": "unknown-operation",
+          "task_status": "blocked",
+          "operation_status": "failed",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "unknown_effect",
+          "error_category": null,
+          "effect_state": "unknown",
+          "transport_completion": "maybe_sent",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "cancel",
+          "operation_id": "cancel-operation",
+          "task_status": "blocked",
+          "operation_status": "cancelled",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "operation_cancelled_possible_effect",
+          "error_category": "cancelled",
+          "effect_state": "unknown",
+          "transport_completion": "maybe_sent",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "conflict",
+          "operation_id": "terminal-conflict",
+          "task_status": "blocked",
+          "operation_status": "stale",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t10-evaluator",
+          "fencing_generation": 1,
+          "reason_code": "terminal_commit_uncertain",
+          "error_category": null,
+          "effect_state": "unknown",
+          "transport_completion": "maybe_sent",
+          "observation_completeness": "unavailable",
+          "retry_safety": "requires_reconciliation",
+          "state_owner_outcome": "unknown",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "f15d6fb0-494b-4c83-a4cb-44508d6ad122",
+        "7196e383-4d3f-4e97-a6dd-ca6a0a1e736d",
+        "d3555da8-f1ec-42c9-9838-114d3010f551",
+        "2e5363a5-1425-4aca-8c97-674fbc47fca3"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "local_lease_fence_only",
+        "controlled_process_crash_window"
+      ],
+      "metrics": {
+        "submitted_operations": 6,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.02708150000034948,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "recovery",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "recovery": {
+        "claim_cas_error": "TaskStoreConflictError",
+        "claim_released_operation": "cancelled",
+        "safe_stale_operation": "stale",
+        "safe_recovery_task": "ready",
+        "safe_retry_task": "succeeded",
+        "unsafe_task": "succeeded",
+        "unavailable_task": "blocked",
+        "unknown_effect_task": "blocked",
+        "cancel_task": "blocked",
+        "cancel_operation": "cancelled",
+        "cancel_reason": "operation_cancelled_possible_effect",
+        "terminal_conflict_task": "blocked",
+        "terminal_conflict_operation": "stale",
+        "terminal_conflict_reservation": "unresolved",
+        "process_crash_window": "controlled_lease_expiry"
+      }
+    },
+    {
+      "case_id": "session-state-owner-resume",
+      "scenario": "session_resume",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "5278556ae67195a01778acfa6e290e143bb0a3a88e665c58c8101ed943a523d1",
+      "plan_ids": [
+        "t10-session-plan"
+      ],
+      "task_statuses": {
+        "first": "succeeded",
+        "second": "succeeded"
+      },
+      "operation_statuses": {
+        "session-first": "succeeded",
+        "session-second": "succeeded"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "session-first",
+        "session-second"
+      ],
+      "attempts": [
+        {
+          "task_id": "first",
+          "operation_id": "session-first",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "second",
+          "operation_id": "session-second",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "first",
+          "operation_id": "session-first",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "completed",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        },
+        {
+          "task_id": "second",
+          "operation_id": "session-second",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "completed",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "8e9e91dc-4ffe-4e0d-9144-1ff3ecd7c05c",
+        "0a3caf5f-25d8-4043-afac-4400700d008a"
+      ],
+      "state_owner_refs": [
+        "t10-session"
+      ],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [
+        "run_started",
+        "context_assembled",
+        "model_request_started",
+        "model_request_completed",
+        "run_completed",
+        "run_started",
+        "context_assembled",
+        "model_request_started",
+        "model_request_completed",
+        "run_completed"
+      ],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "session_owner_process_local"
+      ],
+      "metrics": {
+        "model_requests": 2,
+        "submitted_operations": 2,
+        "tool_calls": 0,
+        "replans": 0,
+        "reflection_steps": 0,
+        "elapsed_seconds": 0.006063400000130059,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "session",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "session": {
+        "session_id": "t10-session",
+        "first_task_status": "succeeded",
+        "second_task_status": "succeeded",
+        "first_operation_status": "succeeded",
+        "second_operation_status": "succeeded",
+        "fresh_applications": 2,
+        "transcript_items": 4,
+        "session_revision": 3,
+        "state_owner_durable": true
+      }
+    },
+    {
+      "case_id": "budget-consumers-time-token-cost",
+      "scenario": "budget_matrix",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "282842b13b524dcea983b2bcbb70649a1a673f13e38163fb150f24f4d1e7652c",
+      "plan_ids": [
+        "t10-time-plan",
+        "t10-metered-plan",
+        "t10-replan-budget-plan"
+      ],
+      "task_statuses": {},
+      "operation_statuses": {},
+      "dependency_order": [],
+      "plan_revisions": [],
+      "operation_ids": [],
+      "attempts": [],
+      "status_trajectory": [],
+      "run_ids": [],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "provider_usage_is_fixture_controlled"
+      ],
+      "metrics": {
+        "model_requests": 2,
+        "planner_calls": 1,
+        "reflection_steps": 1,
+        "replans": 1,
+        "tool_calls": 0,
+        "elapsed_seconds": 0.004057199999806471,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "budget_detail",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "budget_detail": {
+        "time_claim_error": "TaskBudgetError",
+        "time_task_status": "ready",
+        "time_operation_absent": true,
+        "metered_consumer_reservations": 2,
+        "metered_model_requests": 2,
+        "metered_reflections": 1,
+        "metered_total_tokens": 7,
+        "metered_cost": "0.35",
+        "metered_budget_unmeasured": false,
+        "metered_budget_exceeded": false,
+        "replan_reservation_state": "committed",
+        "replan_committed_replans": 1
+      }
+    },
+    {
+      "case_id": "strategy-comparison-current-plan-reflection",
+      "scenario": "strategy_comparison",
+      "passed": true,
+      "evaluation_passed": true,
+      "cleanup_passed": true,
+      "fixture_digest": "e7ce04b440ff53476e9ee876d53faf71c7fc2f743452fc73df1d776fd91a5219",
+      "plan_ids": [
+        "t10-strategy-plan",
+        "t10-strategy-plan"
+      ],
+      "task_statuses": {
+        "task": "succeeded"
+      },
+      "operation_statuses": {
+        "strategy-plan-operation": "succeeded"
+      },
+      "dependency_order": [],
+      "plan_revisions": [
+        1
+      ],
+      "operation_ids": [
+        "strategy-plan-operation"
+      ],
+      "attempts": [
+        {
+          "task_id": "task",
+          "operation_id": "strategy-plan-operation",
+          "attempt_number": 1,
+          "status": "running",
+          "task_revision": 2,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        },
+        {
+          "task_id": "task",
+          "operation_id": "strategy-plan-operation",
+          "attempt_number": 1,
+          "status": "succeeded",
+          "task_revision": 3,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1
+        }
+      ],
+      "status_trajectory": [
+        {
+          "task_id": "task",
+          "operation_id": "strategy-plan-operation",
+          "task_status": "succeeded",
+          "operation_status": "succeeded",
+          "task_revision": 3,
+          "operation_revision": 2,
+          "attempt_number": 1,
+          "owner_id": "t9-evaluator",
+          "fencing_generation": 1,
+          "reason_code": null,
+          "error_category": null,
+          "effect_state": "none",
+          "transport_completion": "not_applicable",
+          "observation_completeness": "complete",
+          "retry_safety": "safe",
+          "state_owner_outcome": "not_applicable",
+          "budget_unmeasured": false,
+          "budget_exceeded": false
+        }
+      ],
+      "run_ids": [
+        "54747cf4-9976-4da8-a68b-213e05731434"
+      ],
+      "state_owner_refs": [],
+      "rejection": {},
+      "lease": {},
+      "handles": {},
+      "workflow": {},
+      "budget": {},
+      "replan": {},
+      "authority": {},
+      "notifications": [],
+      "event_types": [],
+      "observation_limitations": [
+        "deterministic_fixture",
+        "local_scheduler",
+        "no_live_quality_claim",
+        "strategy_fixture_controlled"
+      ],
+      "metrics": {
+        "model_requests": 2,
+        "planner_calls": 1,
+        "submitted_operations": 1,
+        "reflection_steps": 1,
+        "tool_calls": 0,
+        "replans": 0,
+        "elapsed_seconds": 0.004394999999931315,
+        "elapsed_ceiling": 10.0
+      },
+      "checks": [
+        {
+          "name": "strategy_comparison",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "limitations.exact",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        },
+        {
+          "name": "metrics.elapsed_ceiling",
+          "passed": true,
+          "detail": "direct predicate evaluated"
+        }
+      ],
+      "error": null,
+      "strategy_comparison": {
+        "current_loop_kind": "current_loop",
+        "current_loop_plan_required": false,
+        "current_loop_additional_model_work": false,
+        "plan_execute_kind": "plan_and_execute",
+        "plan_execute_plan_required": true,
+        "plan_execute_additional_model_work": true,
+        "plan_execute_plan_revision": 1,
+        "plan_execute_task_status": "succeeded",
+        "plan_execute_planner_calls": 1,
+        "reflection_kind": "reflection",
+        "reflection_plan_required": false,
+        "reflection_additional_model_work": true,
+        "reflection_plan_revision": 1,
+        "reflection_task_status": "pending",
+        "reflection_steps": 1
+      }
+    }
+  ],
+  "deterministic_fingerprint": "199af321d6cd94a4c4c7398b9c5bff9243fde3d71b7eb98ab5cda599af4a70f0"
+}

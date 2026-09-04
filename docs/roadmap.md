@@ -308,6 +308,11 @@ is [ADR-0015](adr/0015-coordinate-long-running-work-through-a-durable-task-graph
 Planning is a policy choice, not a mandatory wrapper around every request. A plan must improve an
 observed outcome enough to justify extra latency and tokens.
 
+The current worktree contains the T4-T10 bounded implementation and deterministic evaluation
+evidence, including the representative task baseline. Phase 11 remains `Planned` until the
+separate T11 fresh audit and closure establish the phase-level decision; this evidence does not
+change ADR-0015 or authorize Phase 12 work.
+
 ### Phase 12: Multi-Agent Coordination
 
 **Status:** Planned

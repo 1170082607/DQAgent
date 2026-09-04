@@ -27,10 +27,11 @@ budget path: a local operation scheduler, opaque polling handles, atomic task te
 workflow checkpoint resume, explicit durable-session adapters, hard-count reservations,
 provider-neutral observed usage, fail-closed unmeasured evidence, and the T7 provider-neutral
 planning/replan/reflection boundary, T8 cancellation/notification observability, and the T9
-versioned deterministic production-path task smoke evaluator. The T9 evaluator uses direct bounded
-predicates and does not add a second task state machine, scheduler, planner validator, or agent
-loop. Representative Phase 11 baselines, live-model quality comparison, and later checkpoints
-remain outside this implementation.
+versioned deterministic production-path task smoke evaluator. T10 adds the 15-case representative
+task suite, committed deterministic baseline, CI/local command, documentation reconciliation, and
+the pinned source-reading comparison. The evaluator uses direct bounded predicates and does not add
+a second task state machine, scheduler, planner validator, or agent loop. Live-model quality
+comparison and later checkpoints remain outside this implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -340,11 +341,12 @@ separate no-result correctness value for empty-result semantics; no LLM judge is
 execution, interruption, recovery, and workflow events. `CheckpointStore` owns compare-and-swap
 persistence but does not execute nodes or infer retry safety.
 
-`TaskApplication` is the task composition root for the implemented T4-T7 path. `TaskService` owns
-readiness and normalized operation-outcome-to-task policy; `TaskStore` remains the authority for
-exact identity, lease/fence, budget reservation, and atomic persistence. `LocalBoundedScheduler` owns
-only local worker submission, fresh operation contexts, lease renewal, adapter invocation, and
-post-commit notification hints. It does not contain a model loop or task-state machine.
+`TaskApplication` is the task composition root for the implemented T4-T8 path and the production
+surface exercised by the T9/T10 evaluator. `TaskService` owns readiness and normalized
+operation-outcome-to-task policy; `TaskStore` remains the authority for exact identity, lease/fence,
+budget reservation, and atomic persistence. `LocalBoundedScheduler` owns only local worker
+submission, fresh operation contexts, lease renewal, adapter invocation, and post-commit notification
+hints. It does not contain a model loop or task-state machine.
 
 `OperationHandle` identifies one exact operation record and is not a serialized run context,
 workflow checkpoint, session transcript, or capability grant. Polling reads the task store, so
@@ -640,6 +642,27 @@ application, model fixture, approval fixture, and failure fixture; child process
 empty allowlist. The evaluator does not provide global-cache, process-tree, host-filesystem,
 network, credential, syscall, or workspace-only isolation; those guarantees remain Phase 13 scope.
 The case vocabulary remains domain-specific rather than a general policy or validator DSL.
+
+### Phase 11 task evaluation
+
+`TaskEvaluationRunner` executes the versioned Phase 11 cases through `TaskApplication`,
+`TaskStore`, `LocalBoundedScheduler`, operation adapters, planning admission, budget consumers,
+and polling projections. The evaluator substitutes only deterministic clocks, stores, model
+fixtures, operation outcomes, notification sinks, and controlled race fixtures. The T9 smoke suite
+remains available as a focused substrate check; the T10
+`evaluations/cases/phase-11-task-baseline-v1.json` suite adds 15 representative cases covering
+transient checklist versus durable plan, dependency and admission rejection, ownership/recovery,
+handles and notifications, workflow/session resume, budget consumers and usage, carry-forward,
+and descriptor/overhead-only strategy evidence. This is descriptor/overhead-only
+evidence and does not compare task outcomes or strategy superiority.
+
+Reports retain bounded task/operation trajectories, claim/fence/recovery facts, state-owner
+references, budget and strategy evidence, direct predicate results, and explicit limitations.
+Generated IDs, timestamps, process IDs, raw prompts, model output, operation payloads, and elapsed
+measurements are excluded from the deterministic fingerprint; elapsed time is checked only against
+a case ceiling. The committed baseline is deterministic harness-regression evidence. It does not
+measure live planning quality or prove distributed ownership, process/host isolation, rollback,
+exactly-once effects, or durable notification delivery.
 
 ## Workflow and Durable Execution
 
@@ -972,11 +995,11 @@ the runtime's model-attempt budget and defaults to three. All values are validat
 - Phase 11 T7 tests assert opt-in strategy representation, bounded proposal admission, authority
   rejection, dependency regression, safe-point and in-flight replan rejection, revision CAS,
   carry-forward identity/facts/budget, and one-shot reflection.
-- Phase 11 T9 evaluation tests assert production task application wiring, versioned case digests,
+- Phase 11 T9/T10 evaluation tests assert production task application wiring, versioned case digests,
   direct negative predicates, bounded content-free reports, deterministic fingerprints, dependency
-  and race behavior, handle polling, workflow resume, budget/usage boundaries, replan continuity,
-  and planner authority rejection. T9 is a smoke substrate and does not provide a representative
-  baseline or live quality claim.
+  and race behavior, handle polling, workflow/session resume, budget/usage boundaries, carry-forward,
+  planner authority, and strategy descriptor/overhead evidence. T9 is a smoke substrate; T10 adds the
+  representative baseline. Neither suite provides a live quality claim.
 - Context tests assert prompt ownership, allowlisted on-demand knowledge, whole-turn trimming, tool
   pairing, structural/model summary provenance, overflow errors, deterministic context reports,
   lower-authority memory projection, atomic memory omission, RAG separation, and disabled-path
@@ -1049,12 +1072,12 @@ nondeterminism make it an unsuitable correctness gate.
   behavior. The store is unencrypted, logical forget is not forensic erase, corrected superseded
   history is not recursively erased, direct service calls do not prove human authorization, and the
   deterministic PII defense is not a complete classifier.
-- Phase 11 T4-T9 uses one local thread scheduler and cooperative cancellation. Process crashes can
+- Phase 11 T4-T10 uses one local thread scheduler and cooperative cancellation. Process crashes can
   leave an operation stale, and a lease fence cannot undo an external effect. Durable notifications,
-  representative strategy comparison, distributed workers, isolation, rollback, and live/production
-  quality evaluation remain unimplemented. T9 provides only a bounded deterministic
-  production-path smoke substrate. Token/cost enforcement still depends on a trusted
-  provider-neutral meter; unavailable measurements remain unresolved rather than zero.
+  distributed workers, isolation, rollback, and live/production quality evaluation remain
+  unimplemented. T9 is a bounded smoke substrate and T10 is a controlled representative baseline;
+  neither is a production or live-quality certification. Token/cost enforcement still depends on a
+  trusted provider-neutral meter; unavailable measurements remain unresolved rather than zero.
 - Encrypted sensitive-memory storage, forensic erase, persistent memory vector indexing, unconfirmed
   or automatic writes, distributed tenancy/leases, background consolidation, bulk deletion, and
   unsupported capabilities remain deferred. No current test or evaluation justifies claiming them.
@@ -1093,6 +1116,7 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 8 Memory Framework Comparison](learning/phase-8-memory-framework-comparison.md)
 - [Phase 9 Coding Harness Comparison](learning/phase-9-coding-harness-comparison.md)
 - [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
+- [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
 - [Phase 10 Closure Record](learning/phase-10-closure.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)
 - [ADR-0010: Keep Memory Extraction Before Deterministic Admission](adr/0010-transient-memory-extraction-boundary.md)
