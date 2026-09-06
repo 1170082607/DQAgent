@@ -10,6 +10,7 @@ from typing import Literal
 
 import pytest
 
+from dqagent.checkpoint import InMemoryCheckpointStore
 from dqagent.errors import (
     OperationHistoryExpiredError,
     OperationNotFoundError,
@@ -22,6 +23,13 @@ from dqagent.errors import (
     TaskStoreIdentityError,
     TaskStoreSchemaError,
     TaskStoreValidationError,
+)
+from dqagent.events import RunState
+from dqagent.execution import RunContext
+from dqagent.task_application import TaskApplication
+from dqagent.task_operations import (
+    DeterministicOperationExecutor,
+    WorkflowOperationExecutor,
 )
 from dqagent.task_store import (
     AttemptRecord,
@@ -58,6 +66,14 @@ from dqagent.tasks import (
     admit_plan,
 )
 from dqagent.tool_governance import EffectState
+from dqagent.workflow import (
+    END,
+    NextTransition,
+    NodeResult,
+    WorkflowDefinition,
+    WorkflowNode,
+    WorkflowRunner,
+)
 
 StoreKind = Literal["memory", "sqlite"]
 NOW = datetime(2026, 8, 29, 12, 0, tzinfo=UTC)
@@ -372,6 +388,704 @@ def test_p11_t2_operation_history_is_bounded_and_exact() -> None:
 
 
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_stale_recovery_survives_operation_history_eviction(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(
+        kind,
+        tmp_path,
+        clock,
+        limits=TaskStoreLimits(max_operation_history=1, max_reservations=8),
+    )
+    plan = make_plan("stale-task", "next-task")
+    store.create_plan(plan)
+
+    old_operation, old_revision = prepare_running(
+        store,
+        plan,
+        "stale-task",
+        operation_id="old-operation",
+    )
+    clock.current = NOW + timedelta(seconds=30)
+    stale = store.expire_lease(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=old_revision,
+    )
+    safe_outcome = OperationOutcome(
+        operation_status=OperationStatus.STALE,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_SENT,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+    )
+    decision = StaleRecoveryDecision.bind(
+        stale.operation(old_operation),
+        safe_outcome,
+    )
+
+    next_operation, next_revision = prepare_running(
+        store,
+        plan,
+        "next-task",
+        operation_id="next-operation",
+    )
+    next_task = store.load_task(identity(plan, "next-task"))
+    store.terminal_commit(
+        identity(plan, "next-task"),
+        next_operation,
+        expected_revision=next_revision,
+        owner_id="owner-a",
+        fencing_generation=next_task.fencing_generation,
+        outcome=successful_outcome(),
+        task_status=TaskStatus.SUCCEEDED,
+        reason=TaskTransitionReason.OPERATION_SUCCEEDED,
+    )
+
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, old_operation)
+
+    recovered = store.recover_stale_task(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=stale.task("stale-task").revision,
+        decision=decision,
+    )
+
+    assert recovered.task("stale-task").status is TaskStatus.READY
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, old_operation)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_unknown_recovery_tombstone_retains_unresolved_budget(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(
+        kind,
+        tmp_path,
+        clock,
+        limits=TaskStoreLimits(max_operation_history=1, max_reservations=8),
+    )
+    plan = make_plan("stale-task", "next-task")
+    store.create_plan(plan)
+
+    old_operation, old_revision = prepare_running(
+        store,
+        plan,
+        "stale-task",
+        operation_id="old-operation",
+    )
+    running_task = store.load_task(identity(plan, "stale-task"))
+    old_fence = running_task.fencing_generation
+    child = BudgetReservation.for_model_request(
+        "linked-child",
+        operation_id=old_operation,
+        attempt_number=running_task.attempt_number,
+    )
+    store.reserve_budget(
+        plan.revision_id,
+        child,
+        owner_id="owner-a",
+        fencing_generation=old_fence,
+    )
+
+    clock.current = NOW + timedelta(seconds=30)
+    stale = store.expire_lease(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=old_revision,
+    )
+    unknown_decision = classify_stale_recovery(stale.operation(old_operation).outcome)
+
+    next_operation, next_revision = prepare_running(
+        store,
+        plan,
+        "next-task",
+        operation_id="next-operation",
+    )
+    next_task = store.load_task(identity(plan, "next-task"))
+    store.terminal_commit(
+        identity(plan, "next-task"),
+        next_operation,
+        expected_revision=next_revision,
+        owner_id="owner-a",
+        fencing_generation=next_task.fencing_generation,
+        outcome=successful_outcome(),
+        task_status=TaskStatus.SUCCEEDED,
+        reason=TaskTransitionReason.OPERATION_SUCCEEDED,
+    )
+
+    persisted = store.load_snapshot(plan.revision_id)
+    assert old_operation in persisted.expired_operation_ids
+    assert tuple(item.operation_id for item in persisted.recovery_operations) == (
+        old_operation,
+    )
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, old_operation)
+
+    blocked = store.recover_stale_task(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=stale.task("stale-task").revision,
+        decision=unknown_decision,
+    )
+
+    assert blocked.task("stale-task").status is TaskStatus.BLOCKED
+    assert blocked.budget.reservation(child.reservation_id).state is (
+        BudgetReservationState.UNRESOLVED
+    )
+    with pytest.raises(TaskFenceConflictError):
+        store.settle_budget(
+            plan.revision_id,
+            child.reservation_id,
+            BudgetReservationState.COMMITTED,
+            observed_units=1,
+            owner_id="owner-a",
+            fencing_generation=old_fence,
+        )
+    assert store.load_snapshot(plan.revision_id).budget.reservation(
+        child.reservation_id
+    ).state is BudgetReservationState.UNRESOLVED
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_conc_f002_rejects_generic_resolution_of_unresolved_recovery(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(
+        kind,
+        tmp_path,
+        clock,
+        limits=TaskStoreLimits(max_operation_history=1, max_reservations=8),
+    )
+    plan = make_plan("stale-task", "next-task")
+    store.create_plan(plan, budget=BudgetSnapshot(capacity_units=2))
+
+    old_operation, old_revision = prepare_running(
+        store,
+        plan,
+        "stale-task",
+        operation_id="old-operation",
+    )
+    running_task = store.load_task(identity(plan, "stale-task"))
+    child = BudgetReservation.for_model_request(
+        "linked-child",
+        operation_id=old_operation,
+        attempt_number=running_task.attempt_number,
+    )
+    store.reserve_budget(
+        plan.revision_id,
+        child,
+        owner_id="owner-a",
+        fencing_generation=running_task.fencing_generation,
+    )
+
+    clock.current = NOW + timedelta(seconds=30)
+    stale = store.expire_lease(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=old_revision,
+    )
+    unknown_decision = classify_stale_recovery(stale.operation(old_operation).outcome)
+
+    next_operation, next_revision = prepare_running(
+        store,
+        plan,
+        "next-task",
+        operation_id="next-operation",
+    )
+    next_task = store.load_task(identity(plan, "next-task"))
+    store.terminal_commit(
+        identity(plan, "next-task"),
+        next_operation,
+        expected_revision=next_revision,
+        owner_id="owner-a",
+        fencing_generation=next_task.fencing_generation,
+        outcome=successful_outcome(),
+        task_status=TaskStatus.SUCCEEDED,
+        reason=TaskTransitionReason.OPERATION_SUCCEEDED,
+    )
+    blocked = store.recover_stale_task(
+        identity(plan, "stale-task"),
+        old_operation,
+        expected_revision=stale.task("stale-task").revision,
+        decision=unknown_decision,
+    )
+    blocked_task = blocked.task("stale-task")
+    assert blocked_task.status is TaskStatus.BLOCKED
+    assert blocked_task.current_operation_id == old_operation
+    assert tuple(item.operation_id for item in blocked.recovery_operations) == (
+        old_operation,
+    )
+    assert blocked.budget.reservation(child.reservation_id).state is (
+        BudgetReservationState.UNRESOLVED
+    )
+
+    with pytest.raises(TaskStoreConflictError, match="recovery|unresolved"):
+        store.apply_task_transition(
+            identity(plan, "stale-task"),
+            TaskStatus.READY,
+            expected_revision=blocked_task.revision,
+            reason=TaskTransitionReason.EXPLICIT_RESOLUTION,
+        )
+
+    unchanged = store.load_snapshot(plan.revision_id)
+    assert unchanged.task("stale-task").status is TaskStatus.BLOCKED
+    assert unchanged.task("stale-task").current_operation_id == old_operation
+    assert tuple(item.operation_id for item in unchanged.recovery_operations) == (
+        old_operation,
+    )
+    assert unchanged.budget.reservation(child.reservation_id).state is (
+        BudgetReservationState.UNRESOLVED
+    )
+    with pytest.raises(TaskStoreConflictError, match="ready"):
+        store.claim_ready_task(
+            identity(plan, "stale-task"),
+            expected_revision=unchanged.task("stale-task").revision,
+            owner_id="owner-a",
+            lease_duration=timedelta(seconds=30),
+            operation_id=OperationId("retry-must-not-start"),
+        )
+    with pytest.raises(TaskFenceConflictError):
+        store.settle_budget(
+            plan.revision_id,
+            child.reservation_id,
+            BudgetReservationState.COMMITTED,
+            observed_units=1,
+            owner_id="owner-a",
+            fencing_generation=blocked_task.fencing_generation - 1,
+        )
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_conc_f003_evicted_interrupted_workflow_resumes(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(
+        kind,
+        tmp_path,
+        clock,
+        limits=TaskStoreLimits(max_operation_history=1, max_reservations=8),
+    )
+    checkpoint_store = InMemoryCheckpointStore()
+
+    def prepare(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        return NodeResult.interrupt("approval required", {"prepared": True})
+
+    def apply(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        return NodeResult({"applied": True})
+
+    definition = WorkflowDefinition(
+        "approval-flow",
+        "1",
+        "prepare",
+        (
+            WorkflowNode("prepare", prepare, NextTransition("apply")),
+            WorkflowNode("apply", apply, END),
+        ),
+    )
+    initial_executor = WorkflowOperationExecutor(
+        WorkflowRunner(checkpoint_store),
+        definition,
+        initial_states={"workflow-1": {"request": "change"}},
+    )
+    plan = PlanRevision(
+        PlanId("workflow-plan"),
+        1,
+        (
+            TaskSpec(
+                TaskId("workflow-task"),
+                "operation",
+                "workflow",
+                input={
+                    "workflow_id": "workflow-1",
+                    "definition_id": "approval-flow",
+                    "definition_version": "1",
+                },
+            ),
+            TaskSpec(TaskId("next-task"), "operation", "deterministic"),
+        ),
+    )
+    app = TaskApplication(
+        store,
+        executors={
+            "workflow": initial_executor,
+            "deterministic": DeterministicOperationExecutor(),
+        },
+    )
+    try:
+        app.create_plan(plan, budget=BudgetSnapshot(capacity_units=3))
+        interrupted = app.wait(
+            app.submit(
+                plan.revision_id,
+                "workflow-task",
+                operation_id=OperationId("workflow-old"),
+            ),
+            timeout=2,
+        )
+        assert interrupted.operation_status is OperationStatus.BLOCKED
+        assert interrupted.task_status is TaskStatus.BLOCKED
+        assert interrupted.outcome is not None
+        assert interrupted.outcome.reason_code == "workflow_interrupted"
+        assert interrupted.outcome.state_owner_outcome is StateOwnerOutcome.INTERRUPTED
+
+        checkpoint = checkpoint_store.load("workflow-1")
+        assert checkpoint is not None
+        assert checkpoint.status is RunState.INTERRUPTED
+        assert checkpoint.current_node == "apply"
+        assert checkpoint.state == {"request": "change", "prepared": True}
+
+        next_operation = app.wait(
+            app.submit(
+                plan.revision_id,
+                "next-task",
+                operation_id=OperationId("next-operation"),
+            ),
+            timeout=2,
+        )
+        assert next_operation.operation_status is OperationStatus.SUCCEEDED
+        assert next_operation.task_status is TaskStatus.SUCCEEDED
+    finally:
+        app.close()
+
+    evicted = store.load_snapshot(plan.revision_id)
+    evicted_task = evicted.task("workflow-task")
+    assert evicted_task.status is TaskStatus.BLOCKED
+    assert evicted_task.current_operation_id == OperationId("workflow-old")
+    assert OperationId("workflow-old") in evicted.expired_operation_ids
+    assert tuple(item.operation_id for item in evicted.recovery_operations) == (
+        OperationId("workflow-old"),
+    )
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+    old_reservation = evicted.budget.reservation("reservation-workflow-old")
+    assert old_reservation.state is BudgetReservationState.UNRESOLVED
+    assert old_reservation.operation_id == OperationId("workflow-old")
+    assert evicted.budget.unresolved_units == 1
+    with pytest.raises(TaskFenceConflictError):
+        store.settle_budget(
+            plan.revision_id,
+            old_reservation.reservation_id,
+            BudgetReservationState.COMMITTED,
+            observed_units=1,
+            owner_id="dqagent-local-scheduler",
+            fencing_generation=evicted_task.fencing_generation,
+        )
+
+    ready = store.apply_task_transition(
+        evicted_task.identity,
+        TaskStatus.READY,
+        expected_revision=evicted_task.revision,
+        reason=TaskTransitionReason.EXPLICIT_RESOLUTION,
+    )
+    assert ready.status is TaskStatus.READY
+    assert ready.current_operation_id is None
+    ready_snapshot = store.load_snapshot(plan.revision_id)
+    assert ready_snapshot.budget.reservation(
+        old_reservation.reservation_id
+    ).state is BudgetReservationState.UNRESOLVED
+    assert ready_snapshot.budget.unresolved_units == 1
+    assert OperationId("workflow-old") in ready_snapshot.expired_operation_ids
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+
+    resumed_executor = WorkflowOperationExecutor(
+        WorkflowRunner(checkpoint_store),
+        definition,
+    )
+    resumed_app = TaskApplication(store, executors={"workflow": resumed_executor})
+    try:
+        resumed = resumed_app.wait(
+            resumed_app.submit(
+                plan.revision_id,
+                "workflow-task",
+                operation_id=OperationId("workflow-resume"),
+            ),
+            timeout=2,
+        )
+    finally:
+        resumed_app.close()
+
+    assert resumed.operation_id == OperationId("workflow-resume")
+    assert resumed.operation_status is OperationStatus.SUCCEEDED
+    assert resumed.task_status is TaskStatus.SUCCEEDED
+    assert resumed.outcome is not None
+    assert resumed.outcome.state_owner_outcome is StateOwnerOutcome.COMPLETED
+    assert resumed.outcome.is_clean_success
+
+    completed_checkpoint = checkpoint_store.load("workflow-1")
+    assert completed_checkpoint is not None
+    assert completed_checkpoint.status is RunState.COMPLETED
+    assert completed_checkpoint.current_node is None
+    assert completed_checkpoint.state == {
+        "request": "change",
+        "prepared": True,
+        "applied": True,
+    }
+    completed = store.load_snapshot(plan.revision_id)
+    assert completed.task("workflow-task").status is TaskStatus.SUCCEEDED
+    assert OperationId("workflow-old") in completed.expired_operation_ids
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+    assert completed.budget.reservation(
+        old_reservation.reservation_id
+    ).state is BudgetReservationState.UNRESOLVED
+    assert completed.budget.unresolved_units == 1
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_conc_f004_aliased_workflow_executor_resumes(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(
+        kind,
+        tmp_path,
+        clock,
+        limits=TaskStoreLimits(max_operation_history=1, max_reservations=8),
+    )
+    checkpoint_store = InMemoryCheckpointStore()
+
+    def prepare(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        return NodeResult.interrupt("approval required", {"prepared": True})
+
+    def apply(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        return NodeResult({"applied": True})
+
+    definition = WorkflowDefinition(
+        "approval-flow",
+        "1",
+        "prepare",
+        (
+            WorkflowNode("prepare", prepare, NextTransition("apply")),
+            WorkflowNode("apply", apply, END),
+        ),
+    )
+    initial_executor = WorkflowOperationExecutor(
+        WorkflowRunner(checkpoint_store),
+        definition,
+        initial_states={"workflow-1": {"request": "change"}},
+    )
+    plan = PlanRevision(
+        PlanId("workflow-plan"),
+        1,
+        (
+            TaskSpec(
+                TaskId("workflow-task"),
+                "workflow",
+                "custom-workflow",
+                input={
+                    "workflow_id": "workflow-1",
+                    "definition_id": "approval-flow",
+                    "definition_version": "1",
+                },
+            ),
+            TaskSpec(TaskId("next-task"), "operation", "deterministic"),
+        ),
+    )
+    app = TaskApplication(
+        store,
+        executors={
+            "custom-workflow": initial_executor,
+            "deterministic": DeterministicOperationExecutor(),
+        },
+    )
+    try:
+        app.create_plan(plan, budget=BudgetSnapshot(capacity_units=3))
+        interrupted = app.wait(
+            app.submit(
+                plan.revision_id,
+                "workflow-task",
+                operation_id=OperationId("workflow-old"),
+            ),
+            timeout=2,
+        )
+        assert interrupted.operation_status is OperationStatus.BLOCKED
+        assert interrupted.task_status is TaskStatus.BLOCKED
+        assert interrupted.outcome is not None
+        assert interrupted.outcome.reason_code == "workflow_interrupted"
+        assert interrupted.outcome.state_owner_outcome is StateOwnerOutcome.INTERRUPTED
+
+        checkpoint = checkpoint_store.load("workflow-1")
+        assert checkpoint is not None
+        assert checkpoint.status is RunState.INTERRUPTED
+        assert checkpoint.current_node == "apply"
+        assert checkpoint.state == {"request": "change", "prepared": True}
+
+        next_operation = app.wait(
+            app.submit(
+                plan.revision_id,
+                "next-task",
+                operation_id=OperationId("next-operation"),
+            ),
+            timeout=2,
+        )
+        assert next_operation.operation_status is OperationStatus.SUCCEEDED
+        assert next_operation.task_status is TaskStatus.SUCCEEDED
+    finally:
+        app.close()
+
+    evicted = store.load_snapshot(plan.revision_id)
+    evicted_task = evicted.task("workflow-task")
+    assert evicted_task.status is TaskStatus.BLOCKED
+    assert evicted_task.current_operation_id == OperationId("workflow-old")
+    assert OperationId("workflow-old") in evicted.expired_operation_ids
+    assert tuple(item.operation_id for item in evicted.recovery_operations) == (
+        OperationId("workflow-old"),
+    )
+    recovery = evicted.recovery_operations[0]
+    assert recovery.status is OperationStatus.BLOCKED
+    assert recovery.task_identity == evicted_task.identity
+    assert recovery.outcome is not None
+    assert recovery.outcome.reason_code == "workflow_interrupted"
+    assert recovery.outcome.state_owner_outcome is StateOwnerOutcome.INTERRUPTED
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+    old_reservation = evicted.budget.reservation("reservation-workflow-old")
+    assert old_reservation.state is BudgetReservationState.UNRESOLVED
+    assert old_reservation.operation_id == OperationId("workflow-old")
+    assert evicted.budget.unresolved_units == 1
+    with pytest.raises(TaskFenceConflictError):
+        store.settle_budget(
+            plan.revision_id,
+            old_reservation.reservation_id,
+            BudgetReservationState.COMMITTED,
+            observed_units=1,
+            owner_id="dqagent-local-scheduler",
+            fencing_generation=evicted_task.fencing_generation,
+        )
+
+    ready = store.apply_task_transition(
+        evicted_task.identity,
+        TaskStatus.READY,
+        expected_revision=evicted_task.revision,
+        reason=TaskTransitionReason.EXPLICIT_RESOLUTION,
+    )
+    assert ready.status is TaskStatus.READY
+    assert ready.current_operation_id is None
+    ready_snapshot = store.load_snapshot(plan.revision_id)
+    assert ready_snapshot.budget.reservation(
+        old_reservation.reservation_id
+    ).state is BudgetReservationState.UNRESOLVED
+    assert ready_snapshot.budget.unresolved_units == 1
+    assert OperationId("workflow-old") in ready_snapshot.expired_operation_ids
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+
+    resumed_executor = WorkflowOperationExecutor(
+        WorkflowRunner(checkpoint_store),
+        definition,
+    )
+    resumed_app = TaskApplication(
+        store,
+        executors={"custom-workflow": resumed_executor},
+    )
+    try:
+        resumed = resumed_app.wait(
+            resumed_app.submit(
+                plan.revision_id,
+                "workflow-task",
+                operation_id=OperationId("workflow-resume"),
+            ),
+            timeout=2,
+        )
+    finally:
+        resumed_app.close()
+
+    assert resumed.operation_id == OperationId("workflow-resume")
+    assert resumed.operation_status is OperationStatus.SUCCEEDED
+    assert resumed.task_status is TaskStatus.SUCCEEDED
+    assert resumed.outcome is not None
+    assert resumed.outcome.state_owner_outcome is StateOwnerOutcome.COMPLETED
+    assert resumed.outcome.is_clean_success
+
+    completed_checkpoint = checkpoint_store.load("workflow-1")
+    assert completed_checkpoint is not None
+    assert completed_checkpoint.status is RunState.COMPLETED
+    assert completed_checkpoint.current_node is None
+    assert completed_checkpoint.state == {
+        "request": "change",
+        "prepared": True,
+        "applied": True,
+    }
+    completed = store.load_snapshot(plan.revision_id)
+    assert completed.task("workflow-task").status is TaskStatus.SUCCEEDED
+    assert OperationId("workflow-old") in completed.expired_operation_ids
+    with pytest.raises(OperationHistoryExpiredError):
+        store.load_operation(plan.revision_id, OperationId("workflow-old"))
+    assert completed.budget.reservation(
+        old_reservation.reservation_id
+    ).state is BudgetReservationState.UNRESOLVED
+    assert completed.budget.unresolved_units == 1
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_p11_t4_t5_conc_f002_rejects_retained_unknown_recovery_resolution(
+    kind: StoreKind,
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("stale-task")
+    store.create_plan(plan)
+
+    operation_id, running_revision = prepare_running(
+        store,
+        plan,
+        "stale-task",
+        operation_id="old-operation",
+    )
+    clock.current = NOW + timedelta(seconds=30)
+    stale = store.expire_lease(
+        identity(plan, "stale-task"),
+        operation_id,
+        expected_revision=running_revision,
+    )
+    blocked = store.recover_stale_task(
+        identity(plan, "stale-task"),
+        operation_id,
+        expected_revision=stale.task("stale-task").revision,
+        decision=classify_stale_recovery(stale.operation(operation_id).outcome),
+    )
+    blocked_task = blocked.task("stale-task")
+
+    assert blocked_task.status is TaskStatus.BLOCKED
+    assert blocked_task.current_operation_id == operation_id
+    assert blocked.budget.reservation("reservation-old-operation").state is (
+        BudgetReservationState.UNRESOLVED
+    )
+
+    with pytest.raises(TaskStoreConflictError, match="recovery|unresolved"):
+        store.apply_task_transition(
+            identity(plan, "stale-task"),
+            TaskStatus.READY,
+            expected_revision=blocked_task.revision,
+            reason=TaskTransitionReason.EXPLICIT_RESOLUTION,
+        )
+
+    unchanged = store.load_snapshot(plan.revision_id)
+    assert unchanged.task("stale-task").status is TaskStatus.BLOCKED
+    assert unchanged.task("stale-task").current_operation_id == operation_id
+    assert unchanged.operation(operation_id).status is OperationStatus.STALE
+    assert unchanged.budget.unresolved_units == 1
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
 def test_p11_t2_operation_history_expiry_evidence_remains_exact_after_cascaded_eviction(
     kind: StoreKind,
     tmp_path: Path,
@@ -615,6 +1329,41 @@ def test_p11_t2_diagnostic_boundary_rejects_raw_text_and_retains_safe_code(
     assert "provider_timeout" in snapshot_json
     projection = store.poll_operation(plan.revision_id, operation_id)
     assert projection.to_dict()["outcome"]["diagnostic"] == "provider_timeout"  # type: ignore[index]
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+@pytest.mark.parametrize("field", ("reason_code", "error_category", "diagnostic"))
+def test_p11_t4_t5_sec_f005_rejects_secret_shaped_public_diagnostics(
+    kind: StoreKind,
+    field: str,
+    tmp_path: Path,
+) -> None:
+    store = make_store(kind, tmp_path, ManualClock())
+    plan = make_plan("task-1")
+    store.create_plan(plan)
+    operation_id, running_revision = prepare_running(store, plan)
+    task = store.load_task(identity(plan, "task-1"))
+    outcome = OperationOutcome(
+        OperationStatus.FAILED,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_APPLICABLE,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+        **{field: "rawsecret123"},
+    )
+
+    with pytest.raises(TaskStoreValidationError, match="trusted|diagnostic"):
+        store.terminal_commit(
+            identity(plan, "task-1"),
+            operation_id,
+            expected_revision=running_revision,
+            owner_id="owner-a",
+            fencing_generation=task.fencing_generation,
+            outcome=outcome,
+            task_status=TaskStatus.FAILED,
+            reason=TaskTransitionReason.OPERATION_FAILED,
+        )
 
 
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])

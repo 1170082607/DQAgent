@@ -2702,7 +2702,7 @@ def _scenario_session_resume(fixture: Mapping[str, object]) -> _ScenarioObservat
         applications.append(application)
         return application
 
-    session_executor = SessionOperationExecutor(factory)
+    session_executor = SessionOperationExecutor(factory, session_store=session_store)
     with _resources(fixture, {"session": session_executor}) as resources:
         snapshot = _admit_with_budget(
             resources.app,
@@ -2991,7 +2991,12 @@ def _run_session_budget_case(
     task_store = InMemoryTaskStore(clock=_make_clock(fixture))
     app = TaskApplication(
         task_store,
-        executors={"session": SessionOperationExecutor(factory)},
+        executors={
+            "session": SessionOperationExecutor(
+                factory,
+                session_store=session_store,
+            )
+        },
     )
     try:
         plan = _session_plan(plan_id, session_id)

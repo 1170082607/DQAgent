@@ -739,7 +739,8 @@ def test_t8_scheduler_cancellation_reason_is_not_raw_run_event_payload() -> None
         rendered = repr(tuple(event.attributes for event in cancelled_events))
         assert raw_reason not in rendered
         assert all(
-            event.attributes.get("message") == TaskReasonCode.CANCELLATION_REQUESTED.value
+            event.attributes.get("reason_code")
+            == TaskReasonCode.CANCELLATION_REQUESTED.value
             for event in cancelled_events
         )
     finally:
@@ -1070,12 +1071,7 @@ def test_t8_notification_is_after_commit_and_content_free() -> None:
         notification_sink=Sink(),
     )
     plan = make_plan(
-        input_value={
-            "prompt": "raw prompt secret",
-            "result": "raw result",
-            "path": "C:/secret/path",
-            "stderr": "raw stderr",
-        }
+        input_value={}
     )
 
     try:

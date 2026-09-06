@@ -8,6 +8,7 @@ from dqagent.errors import (
     OperationHistoryExpiredError,
     OperationSubmissionError,
     OperationTerminalCommitError,
+    OperationUnavailableError,
     TaskNotReadyError,
     TaskPlanNotFoundError,
     TaskStoreConflictError,
@@ -15,7 +16,7 @@ from dqagent.errors import (
     TaskStoreValidationError,
 )
 from dqagent.execution import RunContext
-from dqagent.task_application import TaskApplication
+from dqagent.task_application import TaskApplication, TaskService
 from dqagent.task_operations import (
     DeterministicOperationExecutor,
     LocalBoundedScheduler,
@@ -533,6 +534,87 @@ def test_t4_accepted_cancel_releases_reservation_before_worker_start() -> None:
         app.close()
 
 
+def test_t4_t5_rejects_scheduler_bound_to_another_task_store() -> None:
+    application_store = InMemoryTaskStore()
+    scheduler_store = InMemoryTaskStore()
+    scheduler = LocalBoundedScheduler(
+        scheduler_store,
+        {"deterministic": DeterministicOperationExecutor()},
+    )
+
+    with pytest.raises(TaskStoreValidationError, match="scheduler.*task store"):
+        TaskApplication(application_store, scheduler=scheduler)
+
+    scheduler.close()
+
+
+def test_t4_t5_rejects_terminal_policy_bound_to_another_task_store() -> None:
+    scheduler_store = InMemoryTaskStore()
+    policy_store = InMemoryTaskStore()
+
+    with pytest.raises(TaskStoreValidationError, match="terminal policy.*task store"):
+        LocalBoundedScheduler(
+            scheduler_store,
+            {"deterministic": DeterministicOperationExecutor()},
+            task_service=TaskService(policy_store),
+        )
+
+
+def test_t4_t5_foreign_scheduler_cannot_cancel_accepted_operation() -> None:
+    store = StartGateStore()
+    executor = DeterministicOperationExecutor()
+    scheduler_a = LocalBoundedScheduler(
+        store,
+        {"deterministic": executor},
+        owner_id="owner-a",
+    )
+    scheduler_b = LocalBoundedScheduler(
+        store,
+        {"deterministic": DeterministicOperationExecutor()},
+        owner_id="owner-b",
+    )
+    app = TaskApplication(store, scheduler=scheduler_a)
+    plan = make_plan("task-1")
+
+    try:
+        app.create_plan(plan)
+        handle = app.submit(plan.revision_id, "task-1")
+        assert store.start_entered.wait(1)
+        assert scheduler_b.poll(handle).operation_status is OperationStatus.ACCEPTED
+
+        with pytest.raises(OperationUnavailableError, match="owned"):
+            scheduler_b.cancel(handle)
+
+        assert scheduler_b.poll(handle).operation_status is OperationStatus.ACCEPTED
+        store.start_release.set()
+        assert scheduler_a.wait(handle, timeout=2).task_status is TaskStatus.SUCCEEDED
+    finally:
+        store.start_release.set()
+        app.close()
+        scheduler_a.close()
+        scheduler_b.close()
+
+
+def test_p11_t4_t5_sec_f001_rejects_raw_task_payload_before_persistence() -> None:
+    store = InMemoryTaskStore()
+    app = TaskApplication(store, executors={"deterministic": DeterministicOperationExecutor()})
+    raw_values = {
+        "api_key": "raw-api-key-123",
+        "prompt": "raw prompt body",
+        "path": "C:/private/secret.txt",
+        "external_result": "raw provider response",
+    }
+    plan = make_plan("task-1", input_value=raw_values)
+
+    try:
+        with pytest.raises(TaskStoreValidationError, match="task input"):
+            app.create_plan(plan)
+        with pytest.raises(TaskPlanNotFoundError):
+            store.load_snapshot(plan.revision_id)
+    finally:
+        app.close()
+
+
 def test_t4_start_wins_expiry_preserves_stale_unresolved_and_rejects_late_success() -> None:
     clock = ManualClock()
     store = InMemoryTaskStore(clock=clock)
@@ -1041,11 +1123,17 @@ def test_t4_handle_attempt_and_reference_boundaries_fail_closed() -> None:
             "workflow_id": "workflow-1",
             "definition_id": "definition",
             "definition_version": "1",
-        }
+        },
+        executor_ref="workflow",
     )
     workflow_reference = WorkflowReference.from_task(workflow_attempt.task)
     assert workflow_reference.to_dict()["workflow_id"] == "workflow-1"
-    with pytest.raises(TaskStoreValidationError, match="must not copy workflow state"):
+    assert dict(workflow_attempt.task.task.spec.input) == {
+        "workflow_id": "workflow-1",
+        "definition_id": "definition",
+        "definition_version": "1",
+    }
+    with pytest.raises(TaskStoreValidationError, match="input violates"):
         WorkflowReference.from_task(
             make_claimed_attempt(
                 input_value={
@@ -1055,39 +1143,51 @@ def test_t4_handle_attempt_and_reference_boundaries_fail_closed() -> None:
                         "definition_version": "1",
                         "state": {"secret": "value"},
                     }
-                }
+                },
+                executor_ref="workflow",
             ).task
         )
-    with pytest.raises(TaskStoreValidationError, match="requires workflow"):
-        WorkflowReference.from_task(make_claimed_attempt().task)
+    with pytest.raises(TaskStoreValidationError, match="input violates"):
+        WorkflowReference.from_task(
+            make_claimed_attempt(executor_ref="workflow").task
+        )
 
     session_attempt = make_claimed_attempt(
         input_value={
             "session_id": "session-1",
-            "user_input": "hello",
+            "user_input_ref": "session-turn-" + "0" * 64,
             "knowledge_keys": ["one"],
-        }
+        },
+        executor_ref="session",
     )
     session_reference = SessionReference.from_task(session_attempt.task)
     assert session_reference.knowledge_keys == ("one",)
-    with pytest.raises(TaskStoreValidationError, match="must not copy session state"):
+    assert session_reference.user_input_ref == "session-turn-" + "0" * 64
+    assert dict(session_attempt.task.task.spec.input) == {
+        "session_id": "session-1",
+        "user_input_ref": "session-turn-" + "0" * 64,
+        "knowledge_keys": ("one",),
+    }
+    with pytest.raises(TaskStoreValidationError, match="input violates"):
         SessionReference.from_task(
             make_claimed_attempt(
                 input_value={
                     "session_id": "session-1",
-                    "user_input": "hello",
+                    "user_input_ref": "session-turn-" + "0" * 64,
                     "transcript": [],
-                }
+                },
+                executor_ref="session",
             ).task
         )
-    with pytest.raises(TaskStoreValidationError, match="knowledge_keys must be an array"):
+    with pytest.raises(TaskStoreValidationError, match="input violates"):
         SessionReference.from_task(
             make_claimed_attempt(
                 input_value={
                     "session_id": "session-1",
-                    "user_input": "hello",
+                    "user_input_ref": "session-turn-" + "0" * 64,
                     "knowledge_keys": "bad",
-                }
+                },
+                executor_ref="session",
             ).task
         )
 

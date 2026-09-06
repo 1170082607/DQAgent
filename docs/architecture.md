@@ -3,8 +3,8 @@
 ## Status
 
 This document describes the implemented Phase 8 T5-T13 architecture, the completed Phase 9 T1-T15
-foundations, and the completed bounded Phase 10 T8-T11 MCP application, evaluation, and closure
-path.
+foundations, the completed bounded Phase 10 T8-T11 MCP application/evaluation/closure path, and
+the completed bounded Phase 11 T0-T11 task-control path.
 Memory management is available as a
 model-free explicit application service,
 request-time policy-filtered recall, an optional durable session read stage, a bounded context
@@ -22,16 +22,16 @@ T11 closes the final audit findings with bounded parser, evaluator-intake, clean
 catalog-representation, and catalog-evidence regressions, then completes the release-state review.
 The local subprocess isolation ceiling, MCP transport limitations, and live-model quality
 limitations remain explicit.
-The current worktree also contains the bounded Phase 11 T4-T5 task operation path, T6 aggregate
-budget path: a local operation scheduler, opaque polling handles, atomic task terminal settlement,
-workflow checkpoint resume, explicit durable-session adapters, hard-count reservations,
-provider-neutral observed usage, fail-closed unmeasured evidence, and the T7 provider-neutral
-planning/replan/reflection boundary, T8 cancellation/notification observability, and the T9
-versioned deterministic production-path task smoke evaluator. T10 adds the 15-case representative
-task suite, committed deterministic baseline, CI/local command, documentation reconciliation, and
-the pinned source-reading comparison. The evaluator uses direct bounded predicates and does not add
-a second task state machine, scheduler, planner validator, or agent loop. Live-model quality
-comparison and later checkpoints remain outside this implementation.
+Phase 11 adds the bounded local task-control path: a local operation scheduler, opaque polling
+handles, atomic task terminal settlement, workflow checkpoint resume, explicit durable-session
+adapters, hard-count reservations, provider-neutral observed usage, fail-closed unmeasured
+evidence, the provider-neutral planning/replan/reflection boundary, cancellation/notification
+observability, and the versioned deterministic production-path task evaluator. T10 adds the
+15-case representative task suite, committed deterministic baseline, CI/local command,
+documentation reconciliation, and pinned source-reading comparison. The evaluator uses direct
+bounded predicates and does not add a second task state machine, scheduler, planner validator, or
+agent loop. The T11 Closure Review completed the evidence lifecycle for this bounded scope.
+Live-model quality comparison and later checkpoints remain outside this implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -1072,12 +1072,13 @@ nondeterminism make it an unsuitable correctness gate.
   behavior. The store is unencrypted, logical forget is not forensic erase, corrected superseded
   history is not recursively erased, direct service calls do not prove human authorization, and the
   deterministic PII defense is not a complete classifier.
-- Phase 11 T4-T10 uses one local thread scheduler and cooperative cancellation. Process crashes can
-  leave an operation stale, and a lease fence cannot undo an external effect. Durable notifications,
-  distributed workers, isolation, rollback, and live/production quality evaluation remain
-  unimplemented. T9 is a bounded smoke substrate and T10 is a controlled representative baseline;
-  neither is a production or live-quality certification. Token/cost enforcement still depends on a
-  trusted provider-neutral meter; unavailable measurements remain unresolved rather than zero.
+- Phase 11 v1 uses one local thread scheduler and cooperative cancellation. Process crashes can
+  leave an operation stale, and a lease fence cannot undo an external effect. Durable
+  notifications, distributed workers, isolation, rollback, and live/production quality evaluation
+  remain outside the bounded v1 contract. T9 is a bounded smoke substrate and T10 is a controlled
+  representative baseline; neither is a production or live-quality certification. Token/cost
+  enforcement still depends on a trusted provider-neutral meter; unavailable measurements remain
+  unresolved rather than zero.
 - Encrypted sensitive-memory storage, forensic erase, persistent memory vector indexing, unconfirmed
   or automatic writes, distributed tenancy/leases, background consolidation, bulk deletion, and
   unsupported capabilities remain deferred. No current test or evaluation justifies claiming them.
@@ -1118,6 +1119,7 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
 - [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
 - [Phase 10 Closure Record](learning/phase-10-closure.md)
+- [Phase 11 Closure Record](learning/phase-11-closure.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)
 - [ADR-0010: Keep Memory Extraction Before Deterministic Admission](adr/0010-transient-memory-extraction-boundary.md)
 - [ADR-0011: Govern Tool Actions Before Side Effects](adr/0011-govern-tool-actions-before-side-effects.md)

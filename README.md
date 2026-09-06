@@ -5,17 +5,16 @@ from foundational components. Its purpose is to understand the design of product
 systems instead of treating frameworks as black boxes.
 
 **Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, Phase 9 is complete
-within its bounded v1 coding-harness scope, and Phase 10 is complete within its bounded v1 MCP
-scope. Phase 10 provides one modern-only MCP stdio run path, foreground CLI, production-path
-deterministic evaluation, a 10-case representative baseline, and T11 closure evidence. Release
-version `0.10.0` does not claim production, live-model, arbitrary-server, external-state, or
- host/process isolation readiness. Phase 11 T4-T10 are implemented in the current worktree:
-the bounded local operation/state-owner path now includes aggregate hard-count reservations,
-provider-neutral observed usage, fail-closed unmeasured evidence, opt-in planning strategies,
-safe-point replanning, bounded reflection, cancellation/notification observability, and a
-versioned deterministic task-control-plane smoke evaluator, and a 15-case representative suite with
-a committed deterministic baseline. T11 closure, live-model quality, and Phase 11
-release/production-readiness claims remain out of scope.
+within its bounded v1 coding-harness scope, Phase 10 is complete within its bounded v1 MCP
+scope, and Phase 11 is complete within its bounded local v1 task-control scope. Phase 10
+provides one modern-only MCP stdio run path, foreground CLI, production-path deterministic
+evaluation, a 10-case representative baseline, and T11 closure evidence. Phase 11 provides
+durable task graphs, local operation scheduling, state-owner resume, aggregate reservations,
+bounded planning/replanning/reflection, cancellation/notification observability, and a
+production-path deterministic task evaluator with a 15-case representative baseline. Release
+version `0.10.0` does not claim production, live-model, arbitrary-server, external-state,
+distributed, rollback, exactly-once, durable-notification, or host/process isolation readiness.
+Phase 12 remains planned and is not authorized by Phase 11 closure.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -532,6 +531,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Architecture Decision Records](docs/adr/README.md)
 - [Learning Notes](docs/learning/README.md)
 - [Phase 10 Closure Record](docs/learning/phase-10-closure.md)
+- [Phase 11 Closure Record](docs/learning/phase-11-closure.md)
 - [Phase 11 Detailed Design](docs/phase-11-detailed-design.md)
 - [Phase 11 Planning and Task Comparison](docs/learning/phase-11-planning-task-comparison.md)
 - [Behavioral Evaluations](evaluations/README.md)

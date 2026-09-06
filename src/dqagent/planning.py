@@ -2009,6 +2009,39 @@ def _with_initial_measured_capacity(
     )
 
 
+class PlanAdmissionPreparation:
+    """Prepared plan plus the owner-local admission commit/rollback hooks."""
+
+    __slots__ = ("plan", "_commit_callback", "_rollback_callback")
+
+    def __init__(
+        self,
+        plan: PlanRevision,
+        *,
+        commit: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
+    ) -> None:
+        if not isinstance(plan, PlanRevision):
+            raise PlanningError("plan preparation requires a PlanRevision")
+        if commit is not None and not callable(commit):
+            raise TypeError("plan preparation commit callback must be callable")
+        if rollback is not None and not callable(rollback):
+            raise TypeError("plan preparation rollback callback must be callable")
+        self.plan = plan
+        self._commit_callback = commit or (lambda: None)
+        self._rollback_callback = rollback or (lambda: None)
+
+    def commit(self) -> None:
+        """Commit owner-local state after durable plan admission."""
+
+        self._commit_callback()
+
+    def rollback(self) -> None:
+        """Rollback owner-local state after durable plan admission fails."""
+
+        self._rollback_callback()
+
+
 class PlanningService:
     """Coordinates strategy output, authority validation, and task-store CAS."""
 
@@ -2018,6 +2051,7 @@ class PlanningService:
         *,
         executor_support: Callable[[str], bool] | None = None,
         context_binding: PlanningContextBinding | None = None,
+        plan_preparer: Callable[[PlanRevision], PlanAdmissionPreparation] | None = None,
     ) -> None:
         if not callable(getattr(store, "load_snapshot", None)):
             raise PlanningError("planning service requires a TaskStore")
@@ -2028,13 +2062,24 @@ class PlanningService:
             PlanningContextBinding,
         ):
             raise PlanningError("planning service context binding is invalid")
+        if plan_preparer is not None and not callable(plan_preparer):
+            raise PlanningError("planning plan preparer must be callable")
         self._store = store
         self._executor_support = executor_support
         self._context_binding = context_binding
+        self._plan_preparer = plan_preparer
 
     @property
     def store(self) -> TaskStore:
         return self._store
+
+    def _prepare_plan(self, plan: PlanRevision) -> PlanAdmissionPreparation:
+        if self._plan_preparer is None:
+            return PlanAdmissionPreparation(plan)
+        prepared = self._plan_preparer(plan)
+        if not isinstance(prepared, PlanAdmissionPreparation):
+            raise PlanningError("planning plan preparer returned an invalid preparation")
+        return prepared
 
     def describe(self, strategy: object) -> StrategyDescriptor:
         descriptor = getattr(strategy, "descriptor", None)
@@ -2120,7 +2165,12 @@ class PlanningService:
         budget: BudgetSnapshot | None,
         usage_meter: UsageMeter | None,
         consumer_id: str,
-    ) -> tuple[StrategyProposal, BudgetSnapshot]:
+        pre_admit: Callable[[StrategyProposal], PlanAdmissionPreparation] | None = None,
+    ) -> tuple[
+        StrategyProposal,
+        BudgetSnapshot,
+        PlanAdmissionPreparation | None,
+    ]:
         if not isinstance(plan_id, PlanId):
             raise PlanningError("initial planning requires a PlanId")
         working = self._store.begin_initial_planning(plan_id, budget=budget)
@@ -2137,8 +2187,12 @@ class PlanningService:
             meter=usage_meter,
         )
         working = self._store.reserve_initial_planning_budget(plan_id, reservation)
+        result: StrategyProposal | None = None
+        prepared: PlanAdmissionPreparation | None = None
         try:
             result = strategy.propose(context)
+            if pre_admit is not None:
+                prepared = pre_admit(result)
             working = self._store.settle_initial_planning_budget(
                 plan_id,
                 reservation.reservation_id,
@@ -2164,25 +2218,36 @@ class PlanningService:
                 raise BudgetExceededError(
                     "initial planner usage exceeds the configured budget"
                 )
-            return result, working
+            return result, working, prepared
         except Exception as exc:
+            if prepared is not None:
+                prepared.rollback()
             try:
                 current = self._store.load_initial_planning_budget(plan_id)
                 if current.reservation(reservation.reservation_id).state is (
                     BudgetReservationState.RESERVED
                 ):
+                    usage = result.usage if result is not None else None
+                    has_known_usage = usage is not None
                     working = self._store.settle_initial_planning_budget(
                         plan_id,
                         reservation.reservation_id,
                         BudgetReservationState.UNRESOLVED,
-                        reason_code="planner_failed",
+                        observed_usage=usage,
+                        reason_code=(
+                            "planner_admission_failed"
+                            if pre_admit is not None and result is not None
+                            else "planner_failed"
+                        ),
                         unmeasured_dimensions=tuple(
-                            sorted(
+                            ()
+                            if has_known_usage
+                            else sorted(
                                 BudgetDimension.measured(),
                                 key=lambda item: item.value,
                             )
                         ),
-                        budget_unmeasured=True,
+                        budget_unmeasured=not has_known_usage,
                     )
             except Exception as recovery_error:
                 raise PlanningError(
@@ -2198,6 +2263,8 @@ class PlanningService:
                     BudgetUnmeasuredError,
                 ),
             ):
+                raise
+            if pre_admit is not None and result is not None:
                 raise
             raise PlanningError("planner strategy failed") from exc
 
@@ -2222,22 +2289,43 @@ class PlanningService:
             )
         self._validate_context_binding(context)
         expected_plan_id = plan_id if isinstance(plan_id, PlanId) else PlanId(plan_id)
-        result, settled_budget = self._invoke_initial_planner(
+        pre_admit: Callable[[StrategyProposal], PlanAdmissionPreparation] | None = None
+        if self._plan_preparer is not None:
+            def prepare_result(result: StrategyProposal) -> PlanAdmissionPreparation:
+                plan = self.admit_proposal(
+                    result.proposal,
+                    authority=authority,
+                    plan_id=expected_plan_id,
+                    revision=1,
+                )
+                return self._prepare_plan(plan)
+
+            pre_admit = prepare_result
+        result, settled_budget, prepared = self._invoke_initial_planner(
             strategy,
             context,
             plan_id=expected_plan_id,
             budget=budget,
             usage_meter=usage_meter,
             consumer_id=consumer_id,
+            pre_admit=pre_admit,
         )
-        plan = self.admit_proposal(
-            result.proposal,
-            authority=authority,
-            plan_id=expected_plan_id,
-            revision=1,
-        )
+        if prepared is None:
+            plan = self.admit_proposal(
+                result.proposal,
+                authority=authority,
+                plan_id=expected_plan_id,
+                revision=1,
+            )
+            prepared = self._prepare_plan(plan)
         del settled_budget
-        return self._store.commit_initial_plan(expected_plan_id, plan)
+        try:
+            snapshot = self._store.commit_initial_plan(expected_plan_id, prepared.plan)
+        except BaseException:
+            prepared.rollback()
+            raise
+        prepared.commit()
+        return snapshot
 
     admit_plan_and_execute = plan_and_execute
 
@@ -2374,21 +2462,28 @@ class PlanningService:
             predecessor_revision_id=current.plan_revision_id,
             replan_reason=_bounded_code("replan reason code", reason_code, 128),
         )
-        successor_tasks = _carry_forward_tasks(current, successor)
-        reservation = _strategy_reservation(
-            BudgetConsumerKind.REPLAN,
-            consumer_id or f"replan-{uuid4().hex}",
-            dimensions=BudgetVector(replans=1),
-            requires_usage=False,
-            meter=None,
-        )
-        return self._store.admit_replan(
-            current.plan_revision_id,
-            successor,
-            expected_snapshot_revision=expected,
-            tasks=successor_tasks,
-            replan_reservation=reservation,
-        )
+        prepared = self._prepare_plan(successor)
+        try:
+            successor_tasks = _carry_forward_tasks(current, prepared.plan)
+            reservation = _strategy_reservation(
+                BudgetConsumerKind.REPLAN,
+                consumer_id or f"replan-{uuid4().hex}",
+                dimensions=BudgetVector(replans=1),
+                requires_usage=False,
+                meter=None,
+            )
+            admitted = self._store.admit_replan(
+                current.plan_revision_id,
+                prepared.plan,
+                expected_snapshot_revision=expected,
+                tasks=successor_tasks,
+                replan_reservation=reservation,
+            )
+        except BaseException:
+            prepared.rollback()
+            raise
+        prepared.commit()
+        return admitted
 
     def reflect(
         self,
@@ -2498,6 +2593,7 @@ class PlanningService:
 
 __all__ = [
     "ContextAuthority",
+    "PlanAdmissionPreparation",
     "CurrentLoopStrategy",
     "PlanAndExecuteStrategy",
     "PlanProducer",

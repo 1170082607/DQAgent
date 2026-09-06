@@ -290,7 +290,7 @@ MCP standardizes integration; it does not add planning or reasoning ability.
 
 ### Phase 11: Planning and Long-Running Tasks
 
-**Status:** Planned
+**Status:** Complete
 
 **Outcome:** Make complex work explicit, recoverable, and budgeted.
 
@@ -308,10 +308,12 @@ is [ADR-0015](adr/0015-coordinate-long-running-work-through-a-durable-task-graph
 Planning is a policy choice, not a mandatory wrapper around every request. A plan must improve an
 observed outcome enough to justify extra latency and tokens.
 
-The current worktree contains the T4-T10 bounded implementation and deterministic evaluation
-evidence, including the representative task baseline. Phase 11 remains `Planned` until the
-separate T11 fresh audit and closure establish the phase-level decision; this evidence does not
-change ADR-0015 or authorize Phase 12 work.
+The bounded local v1 implementation and T0-T11 evidence are complete within the documented
+scope. The fresh T11 Closure Review is recorded in the
+[Phase 11 Closure Record](learning/phase-11-closure.md), and ADR-0015 is accepted only for this
+bounded local contract. This completion does not authorize Phase 12 or claim distributed,
+production, isolation, rollback, exactly-once, durable-notification, or live-model quality
+guarantees.
 
 ### Phase 12: Multi-Agent Coordination
 

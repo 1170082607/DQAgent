@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import timedelta
 from typing import cast
 
@@ -10,8 +11,11 @@ from dqagent.errors import (
     OperationSubmissionError,
     TaskNotReadyError,
     TaskStoreConflictError,
+    TaskStoreValidationError,
+    TaskValidationError,
 )
 from dqagent.planning import (
+    PlanAdmissionPreparation,
     PlanAndExecuteStrategy,
     PlanningAuthority,
     PlanningContext,
@@ -28,6 +32,7 @@ from dqagent.task_operations import (
     OperationExecutor,
     OperationHandle,
     TaskOutcomeDecision,
+    TaskSpecPreparation,
     classify_operation_outcome,
 )
 from dqagent.task_store import (
@@ -48,9 +53,11 @@ from dqagent.tasks import (
     PlanRevisionId,
     TaskId,
     TaskIdentity,
+    TaskSpec,
     TaskStatus,
     TaskTransitionReason,
     evaluate_dependency_readiness,
+    validate_task_input_boundary,
 )
 
 
@@ -59,6 +66,10 @@ class TaskService:
 
     def __init__(self, store: TaskStore) -> None:
         self._store = store
+
+    @property
+    def store(self) -> TaskStore:
+        return self._store
 
     def ensure_ready(self, identity: TaskIdentity) -> TaskSnapshot:
         task = self._store.load_task(identity)
@@ -140,6 +151,10 @@ class TaskApplication:
         context_binding: PlanningContextBinding | None = None,
     ) -> None:
         self._store = store
+        if scheduler is not None and scheduler.store is not store:
+            raise TaskStoreValidationError(
+                "task application scheduler must use the application task store"
+            )
         self._service = TaskService(store)
         resolved_executors = dict(executors or {})
         for executor in resolved_executors.values():
@@ -160,6 +175,7 @@ class TaskApplication:
             store,
             executor_support=self._scheduler.supports,
             context_binding=context_binding,
+            plan_preparer=self._prepare_plan,
         )
 
     @property
@@ -174,6 +190,68 @@ class TaskApplication:
     def planning(self) -> PlanningService:
         return self._planning
 
+    def _prepare_plan(self, plan: PlanRevision) -> PlanAdmissionPreparation:
+        preparations: list[TaskSpecPreparation] = []
+        owner_preparations = list(
+            self._scheduler.prepare_plan(
+                plan.revision_id,
+                plan.tasks,
+                predecessor_revision_id=plan.predecessor_revision_id,
+            )
+        )
+        try:
+            projected_tasks: list[TaskSpec] = []
+            for task in plan.tasks:
+                preparation = self._scheduler.prepare_task_spec(
+                    plan.revision_id,
+                    task,
+                    predecessor_revision_id=plan.predecessor_revision_id,
+                )
+                preparations.append(preparation)
+                projected_tasks.append(preparation.spec)
+            prepared_plan = (
+                replace(plan, tasks=tuple(projected_tasks))
+                if tuple(projected_tasks) != plan.tasks
+                else plan
+            )
+            for task in prepared_plan.tasks:
+                try:
+                    validate_task_input_boundary(task)
+                except TaskValidationError as exc:
+                    raise TaskStoreValidationError(
+                        "task input violates the durable control-plane boundary"
+                    ) from exc
+                if not self._scheduler.supports(task.executor_ref):
+                    raise OperationSubmissionError(
+                        f"task executor is not registered: {task.executor_ref}"
+                    )
+            for owner_preparation in owner_preparations:
+                owner_preparation.validate()
+        except BaseException:
+            for preparation in reversed(preparations):
+                self._scheduler.rollback_task_spec(preparation)
+            for owner_preparation in reversed(owner_preparations):
+                owner_preparation.rollback()
+            raise
+
+        def commit() -> None:
+            for preparation in preparations:
+                self._scheduler.commit_task_spec(preparation)
+            for owner_preparation in owner_preparations:
+                owner_preparation.commit()
+
+        def rollback() -> None:
+            for preparation in reversed(preparations):
+                self._scheduler.rollback_task_spec(preparation)
+            for owner_preparation in reversed(owner_preparations):
+                owner_preparation.rollback()
+
+        return PlanAdmissionPreparation(
+            prepared_plan,
+            commit=commit,
+            rollback=rollback,
+        )
+
     def create_plan(
         self,
         plan: PlanRevision,
@@ -181,11 +259,14 @@ class TaskApplication:
         budget: BudgetSnapshot | None = None,
     ) -> TaskStoreSnapshot:
         if isinstance(plan, PlanRevision):
-            for task in plan.tasks:
-                if not self._scheduler.supports(task.executor_ref):
-                    raise OperationSubmissionError(
-                        f"task executor is not registered: {task.executor_ref}"
-                    )
+            prepared = self._prepare_plan(plan)
+            try:
+                snapshot = self._store.create_plan(prepared.plan, budget=budget)
+            except BaseException:
+                prepared.rollback()
+                raise
+            prepared.commit()
+            return snapshot
         return self._store.create_plan(plan, budget=budget)
 
     def admit_plan_proposal(

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -401,9 +403,15 @@ def test_retrieval_is_transient_cited_and_observable() -> None:
         if event.type is RunEventType.CONTEXT_ASSEMBLED
     )
     assert context_event.attributes["retrieved_chunk_count"] == 1
-    assert context_event.attributes["retrieved_chunk_ids"] == [
-        result.retrieval.chunks[0].chunk.chunk_id
-    ]
+    expected_chunk_ids_digest = hashlib.sha256(
+        json.dumps(
+            [result.retrieval.chunks[0].chunk.chunk_id],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    assert context_event.attributes["retrieved_chunk_ids_digest"] == expected_chunk_ids_digest
+    assert "retrieved_chunk_ids" not in context_event.attributes
     assert [event.type for event in result.agent.events[:4]] == [
         RunEventType.RUN_STARTED,
         RunEventType.RETRIEVAL_STARTED,

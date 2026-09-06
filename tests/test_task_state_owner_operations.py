@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
+import pytest
+
 from dqagent.application import SessionAgentApplication
 from dqagent.checkpoint import InMemoryCheckpointStore, WorkflowCheckpoint
 from dqagent.context import ContextBudget, ContextBuilder, PromptAssembler, PromptSection
@@ -9,8 +11,9 @@ from dqagent.errors import (
     LLMProviderError,
     SessionError,
     SessionNotFoundError,
+    TaskStoreValidationError,
 )
-from dqagent.events import RunState
+from dqagent.events import RunEvent, RunEventType, RunState
 from dqagent.execution import RunContext
 from dqagent.models import Completion, ConversationItem, Message, Role, TokenUsage, ToolDefinition
 from dqagent.runtime import AgentRuntime, RetryPolicy
@@ -102,11 +105,20 @@ class StubLLM:
         return completion
 
 
+class RecordingSink:
+    def __init__(self) -> None:
+        self.events: list[RunEvent] = []
+
+    def emit(self, event: RunEvent) -> None:
+        self.events.append(event)
+
+
 class EffectThenSessionFailureApplication:
     session_id = "session-a"
 
-    def __init__(self, effects: list[str]) -> None:
+    def __init__(self, effects: list[str], session_store: InMemorySessionStore) -> None:
         self._effects = effects
+        self.session_store = session_store
 
     def run(self, *args: object, **kwargs: object) -> object:
         del args, kwargs
@@ -121,11 +133,16 @@ class EffectThenSessionNotFoundApplication(EffectThenSessionFailureApplication):
         raise SessionNotFoundError("state-owner disappeared after effect")
 
 
-def make_runtime(llm: StubLLM) -> AgentRuntime:
+def make_runtime(
+    llm: StubLLM,
+    *,
+    event_sinks: Sequence[object] = (),
+) -> AgentRuntime:
     return AgentRuntime(
         llm,
         ToolRegistry(),
         retry_policy=RetryPolicy(max_attempts=1),
+        event_sinks=event_sinks,  # type: ignore[arg-type]
     )
 
 
@@ -252,6 +269,137 @@ def test_t5_workflow_state_owner_unavailable_is_blocked_and_not_clean_success() 
         assert projection.outcome is not None
         assert projection.outcome.state_owner_outcome is StateOwnerOutcome.UNAVAILABLE
         assert not projection.outcome.is_clean_success
+    finally:
+        app.close()
+
+
+def test_t4_t5_rejects_same_id_session_from_another_durable_store() -> None:
+    session_store_a = InMemorySessionStore()
+    session_store_b = InMemorySessionStore()
+    builder = make_builder()
+    SessionAgentApplication.create(
+        make_runtime(StubLLM([])),
+        session_store_a,
+        builder,
+        session_id="same-session",
+    )
+    wrong_application = SessionAgentApplication.create(
+        make_runtime(StubLLM([])),
+        session_store_b,
+        builder,
+        session_id="same-session",
+    )
+    operation_executor = SessionOperationExecutor(
+        lambda session_id: wrong_application,
+        session_store=session_store_a,
+    )
+    task_store = InMemoryTaskStore()
+    app = TaskApplication(task_store, executors={"session": operation_executor})
+    plan = make_plan(
+        "session-store-mismatch-plan",
+        (
+            "session-task",
+            "session",
+            {"session_id": "same-session", "user_input": "must-not-run"},
+        ),
+    )
+
+    try:
+        app.create_plan(plan)
+        projection = app.wait(app.submit(plan.revision_id, "session-task"), timeout=2)
+
+        assert projection.operation_status is OperationStatus.BLOCKED
+        assert projection.task_status is TaskStatus.BLOCKED
+        assert projection.outcome is not None
+        assert projection.outcome.reason_code == "session_owner_store_mismatch"
+        assert session_store_a.load("same-session").transcript == ()
+        assert session_store_b.load("same-session").transcript == ()
+    finally:
+        app.close()
+
+
+def test_t4_t5_session_executor_rejects_cross_store_task_binding() -> None:
+    executor = SessionOperationExecutor(
+        lambda session_id: object(),  # type: ignore[return-value]
+        session_store=InMemorySessionStore(),
+    )
+    first_store = InMemoryTaskStore()
+    second_store = InMemoryTaskStore()
+    first_app = TaskApplication(first_store, executors={"session": executor})
+
+    try:
+        with pytest.raises(TaskStoreValidationError, match="cannot be rebound"):
+            TaskApplication(second_store, executors={"session": executor})
+    finally:
+        first_app.close()
+
+
+def test_t4_t5_rejects_mismatched_workflow_checkpoint_store() -> None:
+    runner_store = InMemoryCheckpointStore()
+    other_store = InMemoryCheckpointStore()
+    definition = WorkflowDefinition(
+        "workflow-definition",
+        "1",
+        "start",
+        (WorkflowNode("start", lambda state, context: NodeResult({"done": True}), END),),
+    )
+
+    with pytest.raises(TaskStoreValidationError, match="checkpoint store.*runner"):
+        WorkflowOperationExecutor(
+            WorkflowRunner(runner_store),
+            definition,
+            checkpoint_store=other_store,
+        )
+
+
+def test_p11_t4_t5_sec_f002_effectful_workflow_requires_effect_evidence() -> None:
+    effects: list[str] = []
+
+    def effectful_node(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        effects.append("external-effect")
+        return NodeResult({"done": True})
+
+    definition = WorkflowDefinition(
+        "effectful-flow",
+        "1",
+        "apply",
+        (WorkflowNode("apply", effectful_node, END, effectful=True),),
+    )
+    checkpoint_store = InMemoryCheckpointStore()
+    executor = WorkflowOperationExecutor(
+        WorkflowRunner(checkpoint_store),
+        definition,
+        initial_states={"effectful-workflow": {}},
+    )
+    task_store = InMemoryTaskStore()
+    app = TaskApplication(task_store, executors={"workflow": executor})
+    plan = make_plan(
+        "effectful-workflow-plan",
+        (
+            "workflow-task",
+            "workflow",
+            {
+                "workflow_id": "effectful-workflow",
+                "definition_id": "effectful-flow",
+                "definition_version": "1",
+            },
+        ),
+    )
+
+    try:
+        app.create_plan(plan)
+        projection = app.wait(app.submit(plan.revision_id, "workflow-task"), timeout=2)
+
+        assert effects == ["external-effect"]
+        assert projection.operation_status is not OperationStatus.SUCCEEDED or (
+            projection.outcome is not None and not projection.outcome.is_clean_success
+        )
+        assert projection.task_status is TaskStatus.BLOCKED
+        assert projection.outcome is not None
+        assert projection.outcome.effect_state is EffectState.UNKNOWN
+        assert projection.outcome.observation_completeness is ObservationCompleteness.UNAVAILABLE
+        assert projection.outcome.retry_safety is RetrySafety.REQUIRES_RECONCILIATION
     finally:
         app.close()
 
@@ -383,7 +531,7 @@ def test_t5_session_operation_uses_fresh_application_and_durable_session_owner()
         applications.append(app)
         return app
 
-    operation_executor = SessionOperationExecutor(factory)
+    operation_executor = SessionOperationExecutor(factory, session_store=session_store)
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
     plan = make_plan(
@@ -435,7 +583,10 @@ def test_t5_session_factory_identity_mismatch_is_rejected_before_run() -> None:
         builder,
         session_id="session-b",
     )
-    operation_executor = SessionOperationExecutor(lambda session_id: wrong_application)
+    operation_executor = SessionOperationExecutor(
+        lambda session_id: wrong_application,
+        session_store=session_store,
+    )
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
     plan = make_plan(
@@ -463,8 +614,12 @@ def test_t5_session_factory_identity_mismatch_is_rejected_before_run() -> None:
 
 def test_t5_session_error_after_effect_preserves_unknown_effect_and_reservation() -> None:
     effects: list[str] = []
-    application = EffectThenSessionFailureApplication(effects)
-    operation_executor = SessionOperationExecutor(lambda session_id: application)
+    session_store = InMemorySessionStore()
+    application = EffectThenSessionFailureApplication(effects, session_store)
+    operation_executor = SessionOperationExecutor(
+        lambda session_id: application,
+        session_store=session_store,
+    )
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
     plan = make_plan(
@@ -495,8 +650,12 @@ def test_t5_session_error_after_effect_preserves_unknown_effect_and_reservation(
 
 def test_t5_session_not_found_after_effect_preserves_unknown_effect() -> None:
     effects: list[str] = []
-    application = EffectThenSessionNotFoundApplication(effects)
-    operation_executor = SessionOperationExecutor(lambda session_id: application)
+    session_store = InMemorySessionStore()
+    application = EffectThenSessionNotFoundApplication(effects, session_store)
+    operation_executor = SessionOperationExecutor(
+        lambda session_id: application,
+        session_store=session_store,
+    )
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
     plan = make_plan(
@@ -553,7 +712,8 @@ def test_t5_session_cas_conflict_is_a_bounded_state_owner_outcome() -> None:
             session_store,
             builder,
             session_id,
-        )
+        ),
+        session_store=session_store,
     )
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
@@ -580,10 +740,12 @@ def test_t5_session_cas_conflict_is_a_bounded_state_owner_outcome() -> None:
 
 
 def test_t5_session_state_owner_unavailable_maps_to_bounded_recovery() -> None:
+    session_store = InMemorySessionStore()
     operation_executor = SessionOperationExecutor(
         lambda session_id: (_ for _ in ()).throw(
             SessionNotFoundError(f"session not found: {session_id}")
-        )
+        ),
+        session_store=session_store,
     )
     task_store = InMemoryTaskStore()
     app = TaskApplication(task_store, executors={"session": operation_executor})
@@ -605,6 +767,61 @@ def test_t5_session_state_owner_unavailable_maps_to_bounded_recovery() -> None:
         assert projection.outcome.state_owner_outcome is StateOwnerOutcome.UNAVAILABLE
         assert projection.outcome.observation_completeness is ObservationCompleteness.UNAVAILABLE
         assert not projection.outcome.is_clean_success
+    finally:
+        app.close()
+
+
+def test_p11_t4_t5_sec_f004_session_events_sanitize_provider_errors() -> None:
+    raw_message = "provider-secret C:/private/token response-body"
+    sink = RecordingSink()
+    session_store = InMemorySessionStore()
+    SessionAgentApplication.create(
+        make_runtime(StubLLM([])),
+        session_store,
+        make_builder(),
+        session_id="event-session",
+    )
+
+    def factory(session_id: str) -> SessionAgentApplication:
+        return SessionAgentApplication.resume(
+            make_runtime(
+                StubLLM([LLMProviderError(raw_message)]),
+                event_sinks=(sink,),
+            ),
+            session_store,
+            make_builder(),
+            session_id,
+        )
+
+    executor = SessionOperationExecutor(factory, session_store=session_store)
+    task_store = InMemoryTaskStore()
+    app = TaskApplication(task_store, executors={"session": executor})
+    plan = make_plan(
+        "event-session-plan",
+        (
+            "session-task",
+            "session",
+            {"session_id": "event-session", "user_input": "run"},
+        ),
+    )
+
+    try:
+        app.create_plan(plan)
+        projection = app.wait(app.submit(plan.revision_id, "session-task"), timeout=2)
+
+        assert projection.task_status is TaskStatus.BLOCKED
+        assert sink.events
+        assert all(raw_message not in repr(event.attributes) for event in sink.events)
+        failed = [
+            event
+            for event in sink.events
+            if event.type in {RunEventType.MODEL_REQUEST_FAILED, RunEventType.RUN_FAILED}
+        ]
+        assert failed
+        assert all("error_type" in event.attributes for event in failed)
+        assert all("error_category" in event.attributes for event in failed)
+        assert all("reason_code" in event.attributes for event in failed)
+        assert all("message" not in event.attributes for event in failed)
     finally:
         app.close()
 
@@ -631,7 +848,12 @@ def test_t6_task_application_binds_session_model_budget_before_provider_call() -
     task_store = InMemoryTaskStore()
     app = TaskApplication(
         task_store,
-        executors={"session": SessionOperationExecutor(factory)},
+        executors={
+            "session": SessionOperationExecutor(
+                factory,
+                session_store=session_store,
+            )
+        },
     )
     plan = make_plan(
         "budgeted-session-plan",
@@ -699,7 +921,12 @@ def test_t6_task_application_binds_retry_budget_before_second_provider_call() ->
     task_store = InMemoryTaskStore()
     app = TaskApplication(
         task_store,
-        executors={"session": SessionOperationExecutor(factory)},
+        executors={
+            "session": SessionOperationExecutor(
+                factory,
+                session_store=session_store,
+            )
+        },
     )
     plan = make_plan(
         "retry-budgeted-session-plan",

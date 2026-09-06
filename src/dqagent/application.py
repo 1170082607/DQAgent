@@ -6,7 +6,12 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from uuid import uuid4
 
-from dqagent.context import ContextBuilder, ContextWindow, MemoryProjectionEvidence
+from dqagent.context import (
+    ContextBuilder,
+    ContextWindow,
+    MemoryProjectionEvidence,
+    safe_retrieval_event_attributes,
+)
 from dqagent.errors import (
     DQAgentError,
     LLMProviderError,
@@ -251,6 +256,10 @@ class SessionAgentApplication:
         return self._session_id
 
     @property
+    def session_store(self) -> SessionStore:
+        return self._store
+
+    @property
     def snapshot(self) -> SessionSnapshot:
         snapshot = self._store.load(self._session_id)
         if snapshot is None:
@@ -382,7 +391,13 @@ class SessionAgentApplication:
                     memory=memory_recall,
                     context=scope.context,
                 )
-            scope.emit(RunEventType.CONTEXT_ASSEMBLED, window.event_attributes())
+            scope.emit(
+                RunEventType.CONTEXT_ASSEMBLED,
+                window.event_attributes(
+                    include_retrieval_query=False,
+                    include_retrieval_metadata=False,
+                ),
+            )
         except DQAgentError:
             raise
         except Exception as exc:
@@ -549,7 +564,7 @@ def _retrieve(
 ) -> RetrievalResult:
     context = scope.context
     request_attributes = {
-        "query": query,
+        **_query_event_attributes(query),
         "limit": limit,
         "min_score": min_score,
     }
@@ -587,10 +602,16 @@ def _retrieve(
 
 def _retrieval_event_attributes(retrieval: RetrievalResult) -> dict[str, object]:
     return {
-        "query": retrieval.query,
-        "retrieved_chunk_count": len(retrieval.chunks),
-        "retrieved_chunk_ids": [item.chunk.chunk_id for item in retrieval.chunks],
-        "retrieval_scores": [item.score for item in retrieval.chunks],
-        "retriever_identity": retrieval.retriever_identity,
-        "candidate_count": retrieval.candidate_count,
+        **_query_event_attributes(retrieval.query),
+        **safe_retrieval_event_attributes(
+            retrieval,
+            candidate_count_key="candidate_count",
+        ),
+    }
+
+
+def _query_event_attributes(query: str) -> dict[str, object]:
+    return {
+        "query_digest": _sha256(query),
+        "query_characters": len(query),
     }

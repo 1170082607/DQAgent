@@ -7,12 +7,13 @@ one claimed operation attempt.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
 from threading import BoundedSemaphore, Event, Lock, Thread, current_thread
@@ -36,12 +37,16 @@ from dqagent.errors import (
     SessionNotFoundError,
     TaskBudgetError,
     TaskLeaseExpiredError,
+    TaskNotFoundError,
+    TaskPlanNotFoundError,
     TaskStoreConflictError,
     TaskStoreError,
     TaskStoreValidationError,
+    TaskValidationError,
 )
 from dqagent.execution import RunContext
 from dqagent.lifecycle import RunCoordinator, RunScope
+from dqagent.session import SessionStore
 from dqagent.task_store import (
     AttemptRecord,
     BudgetReservation,
@@ -64,20 +69,25 @@ from dqagent.task_store import (
     TaskTransitionEvidence,
     TransportCompletion,
     UsageMeter,
+    validate_public_diagnostic,
 )
 from dqagent.tasks import (
     PlanId,
     PlanRevisionId,
     TaskId,
     TaskIdentity,
+    TaskSpec,
     TaskStatus,
     TaskTransitionReason,
+    validate_session_input_reference,
+    validate_task_input_boundary,
 )
 from dqagent.tool_governance import EffectState
 from dqagent.workflow import WorkflowDefinition, WorkflowRunner
 
 _MAX_REFERENCE_CHARACTERS = 256
 _MAX_KNOWLEDGE_KEYS = 32
+_MAX_SESSION_PAYLOADS = 128
 _MAX_DELAY_SECONDS = 3_600.0
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 1.0
 _MAX_NOTIFICATION_OBSERVATIONS = 128
@@ -111,24 +121,11 @@ def _bounded_text(
 
 
 def _notification_reason_code(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise TaskStoreValidationError("notification reason code must be a string")
-    text = str.__str__(value)
-    if (
-        not text.strip()
-        or text != text.strip()
-        or len(text) > _MAX_NOTIFICATION_REASON_CHARACTERS
-        or not text.isascii()
-        or not text[0].isalnum()
-        or not text[-1].isalnum()
-        or any(character not in _SAFE_NOTIFICATION_REASON_CHARACTERS for character in text)
-    ):
-        raise TaskStoreValidationError(
-            "notification reason code must be a sanitized diagnostic code"
-        )
-    return text
+    return validate_public_diagnostic(
+        "notification reason code",
+        value,
+        _MAX_NOTIFICATION_REASON_CHARACTERS,
+    )
 
 
 def _canonical_plan_revision_id(value: PlanRevisionId) -> PlanRevisionId:
@@ -197,7 +194,12 @@ class OperationAttempt:
     def from_claim(cls, claim: TaskClaim) -> OperationAttempt:
         if not isinstance(claim, TaskClaim):
             raise TaskStoreValidationError("operation attempt requires a TaskClaim")
-        return cls(claim.task, claim.operation, claim.attempt, claim.reservation)
+        return cls(
+            _adapter_task_projection(claim.task),
+            claim.operation,
+            claim.attempt,
+            claim.reservation,
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.task, TaskSnapshot):
@@ -226,6 +228,105 @@ class OperationAttempt:
     @property
     def task_id(self) -> TaskId:
         return self.task.task_id
+
+
+def _adapter_task_projection(task: TaskSnapshot) -> TaskSnapshot:
+    try:
+        validate_task_input_boundary(task.task.spec)
+    except TaskValidationError as exc:
+        raise TaskStoreValidationError(
+            "operation attempt input violates the adapter payload boundary"
+        ) from exc
+    spec = task.task.spec
+    input_value = dict(spec.input)
+    if spec.executor_ref == "workflow" or spec.operation_kind == "workflow":
+        nested = input_value.get("workflow")
+        if isinstance(nested, Mapping):
+            input_value = dict(nested)
+    elif spec.executor_ref != "session" and spec.operation_kind != "session":
+        input_value = {}
+    projected_spec = TaskSpec(
+        task_id=spec.task_id,
+        operation_kind=spec.operation_kind,
+        executor_ref=spec.executor_ref,
+        input=input_value,
+        dependencies=spec.dependencies,
+        description=spec.description,
+    )
+    if projected_spec == spec:
+        return task
+    return replace(task, task=replace(task.task, spec=projected_spec))
+
+
+class TaskSpecPreparation:
+    """Owner-local task projection with an explicit admission lifecycle."""
+
+    __slots__ = ("spec", "_commit_callback", "_rollback_callback")
+
+    def __init__(
+        self,
+        spec: TaskSpec,
+        *,
+        commit: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
+    ) -> None:
+        if not isinstance(spec, TaskSpec):
+            raise TaskStoreValidationError("task preparation requires a TaskSpec")
+        if commit is not None and not callable(commit):
+            raise TypeError("task preparation commit callback must be callable")
+        if rollback is not None and not callable(rollback):
+            raise TypeError("task preparation rollback callback must be callable")
+        self.spec = spec
+        self._commit_callback = commit or (lambda: None)
+        self._rollback_callback = rollback or (lambda: None)
+
+    def commit(self) -> None:
+        """Make the staged owner-local payload visible to admitted execution."""
+
+        self._commit_callback()
+
+    def rollback(self) -> None:
+        """Discard the staged owner-local payload after admission failure."""
+
+        self._rollback_callback()
+
+
+class PlanOwnerPreparation:
+    """Owner-local plan lifecycle hooks surrounding durable plan admission."""
+
+    __slots__ = ("_commit_callback", "_rollback_callback", "_validate_callback")
+
+    def __init__(
+        self,
+        *,
+        commit: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
+        validate: Callable[[], None] | None = None,
+    ) -> None:
+        if commit is not None and not callable(commit):
+            raise TypeError("plan preparation commit callback must be callable")
+        if rollback is not None and not callable(rollback):
+            raise TypeError("plan preparation rollback callback must be callable")
+        if validate is not None and not callable(validate):
+            raise TypeError("plan preparation validate callback must be callable")
+        self._commit_callback = commit or (lambda: None)
+        self._rollback_callback = rollback or (lambda: None)
+        self._validate_callback = validate or (lambda: None)
+
+    def validate(self) -> None:
+        """Validate the complete owner-local plan staging before admission."""
+
+        self._validate_callback()
+
+    def commit(self) -> None:
+        """Make owner-local plan state visible after durable admission."""
+
+        self._commit_callback()
+
+    def rollback(self) -> None:
+        """Discard owner-local plan state after admission failure."""
+
+        self._rollback_callback()
 
 
 class OperationExecutor(Protocol):
@@ -323,6 +424,10 @@ def classify_operation_outcome(outcome: OperationOutcome) -> TaskOutcomeDecision
 
 class TaskTerminalPolicy(Protocol):
     """Semantic task policy supplied by the application above the scheduler."""
+
+    @property
+    def store(self) -> TaskStore:
+        ...
 
     def terminal_commit(
         self,
@@ -466,18 +571,29 @@ class OperationNotification:
                 "operation notification transition evidence is invalid"
             )
         evidence = self.transition_evidence
-        if evidence is not None and (
-            evidence.plan_revision_id != self.handle.plan_revision_id
-            or evidence.operation_id != self.handle.operation_id
-            or evidence.next_task_status is not self.task_status
-            or evidence.next_operation_status is not self.operation_status
-            or evidence.task_revision != self.task_revision
-            or evidence.operation_revision != self.operation_revision
-            or evidence.attempt_number != self.attempt_number
-        ):
-            raise TaskStoreValidationError(
-                "operation notification transition evidence does not match projection"
+        if evidence is not None:
+            validate_public_diagnostic(
+                "notification transition reason code",
+                evidence.reason_code,
+                _MAX_NOTIFICATION_REASON_CHARACTERS,
             )
+            validate_public_diagnostic(
+                "notification transition error category",
+                evidence.primary_error_category,
+                _MAX_NOTIFICATION_REASON_CHARACTERS,
+            )
+            if (
+                evidence.plan_revision_id != self.handle.plan_revision_id
+                or evidence.operation_id != self.handle.operation_id
+                or evidence.next_task_status is not self.task_status
+                or evidence.next_operation_status is not self.operation_status
+                or evidence.task_revision != self.task_revision
+                or evidence.operation_revision != self.operation_revision
+                or evidence.attempt_number != self.attempt_number
+            ):
+                raise TaskStoreValidationError(
+                    "operation notification transition evidence does not match projection"
+                )
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -594,6 +710,14 @@ class LocalBoundedScheduler:
             if not callable(getattr(executor, "execute", None)):
                 raise TypeError(f"executor '{key}' must provide execute")
             copied_executors[key] = executor
+        if task_service is None:
+            from dqagent.task_application import TaskService
+
+            task_service = TaskService(store)
+        elif getattr(task_service, "store", None) is not store:
+            raise TaskStoreValidationError(
+                "scheduler terminal policy must use the scheduler task store"
+            )
         for executor in copied_executors.values():
             bind_task_store = getattr(executor, "bind_task_store", None)
             if callable(bind_task_store):
@@ -620,10 +744,6 @@ class LocalBoundedScheduler:
         self._owner_id = owner_id
         self._lease_duration = lease_duration
         self._lease_renewal_interval = resolved_interval
-        if task_service is None:
-            from dqagent.task_application import TaskService
-
-            task_service = TaskService(store)
         self._task_service = task_service
         self._run_coordinator = run_coordinator or RunCoordinator(
             default_timeout_seconds=lease_duration.total_seconds()
@@ -651,6 +771,126 @@ class LocalBoundedScheduler:
 
     def supports(self, executor_ref: str) -> bool:
         return executor_ref in self._executors
+
+    @property
+    def store(self) -> TaskStore:
+        return self._store
+
+    def prepare_plan(
+        self,
+        plan_revision_id: PlanRevisionId,
+        specs: tuple[TaskSpec, ...],
+        *,
+        predecessor_revision_id: PlanRevisionId | None = None,
+    ) -> tuple[PlanOwnerPreparation, ...]:
+        """Stage executor-owned plan state before durable admission."""
+
+        if predecessor_revision_id is None:
+            return ()
+        if not isinstance(plan_revision_id, PlanRevisionId) or not isinstance(
+            predecessor_revision_id,
+            PlanRevisionId,
+        ):
+            raise TaskStoreValidationError("plan preparation revision identity is invalid")
+        if predecessor_revision_id.plan_id != plan_revision_id.plan_id:
+            raise TaskStoreValidationError(
+                "plan preparation predecessor does not match the successor plan"
+            )
+        prepared: list[PlanOwnerPreparation] = []
+        for executor in self._executors.values():
+            prepare = getattr(executor, "prepare_replan_plan", None)
+            if not callable(prepare):
+                continue
+            owner_preparation = prepare(
+                predecessor_revision_id,
+                plan_revision_id,
+                specs,
+            )
+            if not isinstance(owner_preparation, PlanOwnerPreparation):
+                raise TaskStoreValidationError(
+                    "plan preparation hook returned an invalid preparation"
+                )
+            prepared.append(owner_preparation)
+        return tuple(prepared)
+
+    def prepare_task_spec(
+        self,
+        plan_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+        *,
+        predecessor_revision_id: PlanRevisionId | None = None,
+    ) -> TaskSpecPreparation:
+        """Stage adapter-local task data until the durable plan admission commits."""
+
+        executor = self._executors.get(spec.executor_ref)
+        if predecessor_revision_id is not None:
+            prepare_replan = getattr(executor, "prepare_replan_task_spec", None)
+            if callable(prepare_replan):
+                prepared = prepare_replan(
+                    predecessor_revision_id,
+                    plan_revision_id,
+                    spec,
+                )
+                if isinstance(prepared, TaskSpecPreparation):
+                    return prepared
+                if isinstance(prepared, TaskSpec):
+                    return TaskSpecPreparation(prepared)
+                raise TaskStoreValidationError(
+                    "replan task preparation hook returned an invalid preparation"
+                )
+        prepare = getattr(executor, "prepare_task_spec", None)
+        if callable(prepare):
+            prepared = prepare(plan_revision_id, spec)
+            if isinstance(prepared, TaskSpecPreparation):
+                return prepared
+            if isinstance(prepared, TaskSpec):
+                return TaskSpecPreparation(prepared)
+            if not isinstance(prepared, TaskSpec):
+                raise TaskStoreValidationError(
+                    "task preparation hook returned an invalid preparation"
+                )
+        stage = getattr(executor, "stage_task_spec", None)
+        if callable(stage):
+            prepared = stage(plan_revision_id, spec)
+            if isinstance(prepared, TaskSpecPreparation):
+                return prepared
+            if isinstance(prepared, TaskSpec):
+                return TaskSpecPreparation(prepared)
+            raise TaskStoreValidationError(
+                "task preparation hook returned an invalid preparation"
+            )
+        return TaskSpecPreparation(spec)
+
+    def stage_task_spec(
+        self,
+        plan_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+        *,
+        predecessor_revision_id: PlanRevisionId | None = None,
+    ) -> TaskSpecPreparation:
+        """Compatibility alias for the explicit preparation lifecycle."""
+
+        return self.prepare_task_spec(
+            plan_revision_id,
+            spec,
+            predecessor_revision_id=predecessor_revision_id,
+        )
+
+    @staticmethod
+    def commit_task_spec(preparation: TaskSpecPreparation) -> None:
+        """Commit one staged task projection after durable admission succeeds."""
+
+        if not isinstance(preparation, TaskSpecPreparation):
+            raise TaskStoreValidationError("task preparation handle is invalid")
+        preparation.commit()
+
+    @staticmethod
+    def rollback_task_spec(preparation: TaskSpecPreparation) -> None:
+        """Rollback one staged task projection after admission fails."""
+
+        if not isinstance(preparation, TaskSpecPreparation):
+            raise TaskStoreValidationError("task preparation handle is invalid")
+        preparation.rollback()
 
     @property
     def notification_observations(self) -> tuple[NotificationDeliveryObservation, ...]:
@@ -755,12 +995,16 @@ class LocalBoundedScheduler:
         if projection.terminal:
             return projection
         if projection.operation_status is OperationStatus.ACCEPTED:
+            if projection.owner_id != self._owner_id:
+                raise OperationUnavailableError(
+                    "accepted operation is owned by another scheduler"
+                )
             try:
                 snapshot = self._store.release_lease(
                     TaskIdentity(handle.plan_revision_id, projection.task_id),
                     handle.operation_id,
                     expected_revision=projection.task_revision,
-                    owner_id=projection.owner_id,
+                    owner_id=self._owner_id,
                     fencing_generation=projection.fencing_generation,
                 )
             except TaskLeaseExpiredError:
@@ -1002,6 +1246,11 @@ class LocalBoundedScheduler:
                     lease_state,
                     outcome,
                     notify=False,
+                )
+                self._release_task_payload(
+                    attempt.identity,
+                    attempt.task.task.spec.executor_ref,
+                    projection.task_status,
                 )
                 self._slots.release()
                 slot_released = True
@@ -1358,6 +1607,7 @@ class LocalBoundedScheduler:
         return terminal
 
     def _notify(self, handle: OperationHandle, projection: OperationPollingProjection) -> None:
+        self._release_task_payload_from_projection(handle, projection)
         sink = self._notification_sink
         if sink is None:
             return
@@ -1414,6 +1664,57 @@ class LocalBoundedScheduler:
                 NotificationDeliveryStatus.FAILED,
                 reason_code="notification_delivery_failure",
             )
+
+    def _release_task_payload(
+        self,
+        identity: TaskIdentity,
+        executor_ref: str,
+        status: TaskStatus,
+    ) -> None:
+        if status not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            return
+        executor = self._executors.get(executor_ref)
+        release = getattr(executor, "release_task_payload", None)
+        if not callable(release):
+            return
+        try:
+            release(identity, status)
+        except Exception:
+            logger.exception(
+                "terminal task payload cleanup failed",
+                extra={"task_id": identity.task_id.value},
+            )
+
+    def _release_task_payload_from_projection(
+        self,
+        handle: OperationHandle,
+        projection: OperationPollingProjection,
+    ) -> None:
+        if projection.task_status not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            return
+        try:
+            task = self._store.load_task(
+                TaskIdentity(handle.plan_revision_id, projection.task_id)
+            )
+        except TaskStoreError:
+            logger.exception(
+                "terminal task payload cleanup could not load task",
+                extra={"operation_id": handle.operation_id.value},
+            )
+            return
+        self._release_task_payload(
+            task.identity,
+            task.task.spec.executor_ref,
+            projection.task_status,
+        )
 
     def _deliver_notification(
         self,
@@ -1682,6 +1983,8 @@ class WorkflowOperationExecutor:
         *,
         initial_states: Mapping[str, Mapping[str, object]] | None = None,
         checkpoint_store: CheckpointStore | None = None,
+        effectful: bool = False,
+        effect_observer: Callable[[object], WorkflowEffectEvidence] | None = None,
     ) -> None:
         if not callable(getattr(runner, "start", None)) or not callable(
             getattr(runner, "resume", None)
@@ -1704,7 +2007,25 @@ class WorkflowOperationExecutor:
             _bounded_text("workflow initial state ID", workflow_id): dict(state)
             for workflow_id, state in (initial_states or {}).items()
         }
-        self._checkpoint_store = checkpoint_store or runner.checkpoint_store
+        runner_store = runner.checkpoint_store
+        if checkpoint_store is not None and checkpoint_store is not runner_store:
+            raise TaskStoreValidationError(
+                "workflow checkpoint store must match the runner checkpoint store"
+            )
+        self._checkpoint_store = runner_store
+        if not isinstance(effectful, bool):
+            raise TypeError("workflow effectful declaration must be boolean")
+        if effect_observer is not None and not callable(effect_observer):
+            raise TypeError("workflow effect observer must be callable")
+        declared_effectful = effectful or any(
+            node.effectful
+            for definition in copied_definitions.values()
+            for node in definition.nodes
+        )
+        if effect_observer is not None and not declared_effectful:
+            raise ValueError("workflow effect observer requires an effectful declaration")
+        self._effectful = declared_effectful
+        self._effect_observer = effect_observer
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         execution_started = False
@@ -1736,7 +2057,7 @@ class WorkflowOperationExecutor:
                     context=context,
                 )
             elif checkpoint.status.value == "completed":
-                return _workflow_success()
+                return _workflow_success(effectful=self._effectful)
             else:
                 execution_started = True
                 result = self._runner.resume(
@@ -1745,7 +2066,15 @@ class WorkflowOperationExecutor:
                     context=context,
                 )
             if result.state.value == "completed":
-                return _workflow_success()
+                evidence = (
+                    self._effect_observer(result)
+                    if self._effect_observer is not None
+                    else None
+                )
+                return _workflow_success(
+                    effectful=self._effectful,
+                    evidence=evidence,
+                )
             if result.state.value == "interrupted":
                 return OperationOutcome(
                     operation_status=OperationStatus.BLOCKED,
@@ -1794,7 +2123,50 @@ class WorkflowOperationExecutor:
             return _workflow_unavailable("workflow_execution_failed")
 
 
-def _workflow_success() -> OperationOutcome:
+@dataclass(frozen=True, slots=True)
+class WorkflowEffectEvidence:
+    """Trusted adapter evidence for an effect-capable workflow."""
+
+    effect_state: EffectState
+    observation_completeness: ObservationCompleteness
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.effect_state, EffectState):
+            raise TaskStoreValidationError("workflow effect state evidence is invalid")
+        if not isinstance(self.observation_completeness, ObservationCompleteness):
+            raise TaskStoreValidationError(
+                "workflow observation completeness evidence is invalid"
+            )
+
+
+def _workflow_success(
+    *,
+    effectful: bool = False,
+    evidence: WorkflowEffectEvidence | None = None,
+) -> OperationOutcome:
+    if effectful and evidence is None:
+        return OperationOutcome(
+            operation_status=OperationStatus.SUCCEEDED,
+            effect_state=EffectState.UNKNOWN,
+            transport_completion=TransportCompletion.NOT_APPLICABLE,
+            observation_completeness=ObservationCompleteness.UNAVAILABLE,
+            retry_safety=RetrySafety.REQUIRES_RECONCILIATION,
+            state_owner_outcome=StateOwnerOutcome.UNKNOWN,
+            reason_code="workflow_effect_observation_required",
+            observed_units=1,
+        )
+    if effectful:
+        if not isinstance(evidence, WorkflowEffectEvidence):
+            raise TaskStoreValidationError("workflow effect evidence is invalid")
+        return OperationOutcome(
+            operation_status=OperationStatus.SUCCEEDED,
+            effect_state=evidence.effect_state,
+            transport_completion=TransportCompletion.NOT_APPLICABLE,
+            observation_completeness=evidence.observation_completeness,
+            retry_safety=RetrySafety.UNSAFE,
+            state_owner_outcome=StateOwnerOutcome.COMPLETED,
+            observed_units=1,
+        )
     return OperationOutcome(
         operation_status=OperationStatus.SUCCEEDED,
         effect_state=EffectState.NONE,
@@ -1837,18 +2209,18 @@ def _workflow_execution_failed(
 
 @dataclass(frozen=True, slots=True)
 class SessionReference:
-    """Durable session identity plus one new user turn, without transcript state."""
+    """Durable session identity plus an opaque protected user-turn reference."""
 
     session_id: str
-    user_input: str
+    user_input_ref: str
     knowledge_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "session_id", _bounded_text("session ID", self.session_id))
         object.__setattr__(
             self,
-            "user_input",
-            _bounded_text("session user input", self.user_input, maximum=4_096),
+            "user_input_ref",
+            validate_session_input_reference(self.user_input_ref),
         )
         if len(self.knowledge_keys) > _MAX_KNOWLEDGE_KEYS:
             raise TaskStoreValidationError("session knowledge keys exceed their bound")
@@ -1862,19 +2234,98 @@ class SessionReference:
             raise TaskStoreValidationError("session task input must not copy session state")
         try:
             session_id = raw["session_id"]
-            user_input = raw["user_input"]
+            user_input_ref = raw["user_input_ref"]
         except KeyError as exc:
             raise TaskStoreValidationError(
-                "session task input requires session_id and user_input"
+                "session task input requires session_id and user_input_ref"
             ) from exc
         raw_keys = raw.get("knowledge_keys", ())
         if not isinstance(raw_keys, (tuple, list)):
             raise TaskStoreValidationError("knowledge_keys must be an array")
         return cls(
             session_id=cast(str, session_id),
-            user_input=cast(str, user_input),
+            user_input_ref=cast(str, user_input_ref),
             knowledge_keys=tuple(cast(str, item) for item in raw_keys),
         )
+
+
+def _session_user_input_ref(
+    plan_revision_id: PlanRevisionId,
+    task_id: TaskId,
+    user_input: str,
+) -> str:
+    input_digest = hashlib.sha256(user_input.encode("utf-8")).hexdigest()
+    identity = (
+        f"{plan_revision_id.plan_id.value}:"
+        f"{plan_revision_id.revision}:{task_id.value}:{input_digest}"
+    )
+    return f"session-turn-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
+
+
+def _session_admission_fields(
+    input_value: Mapping[str, object],
+) -> tuple[str, str | None, tuple[str, ...]]:
+    allowed = {"session_id", "user_input", "user_input_ref", "knowledge_keys"}
+    if set(input_value).difference(allowed):
+        raise TaskStoreValidationError(
+            "session task input must contain only declared session fields"
+        )
+    try:
+        session_id = _bounded_text("session ID", input_value["session_id"])
+    except KeyError as exc:
+        raise TaskStoreValidationError(
+            "session task input requires session_id"
+        ) from exc
+    has_reference = "user_input_ref" in input_value
+    has_user_input = "user_input" in input_value
+    if has_reference and has_user_input:
+        raise TaskStoreValidationError(
+            "session task input cannot contain both user_input and user_input_ref"
+        )
+    reference: str | None = None
+    if has_reference:
+        try:
+            reference = validate_session_input_reference(input_value["user_input_ref"])
+        except TaskValidationError as exc:
+            raise TaskStoreValidationError(
+                "session user input reference is invalid"
+            ) from exc
+    elif not has_user_input:
+        raise TaskStoreValidationError(
+            "session task input requires user_input"
+        )
+    elif not isinstance(input_value["user_input"], str):
+        raise TaskStoreValidationError("session user input must be a string")
+    raw_keys = input_value.get("knowledge_keys", ())
+    if not isinstance(raw_keys, (tuple, list)):
+        raise TaskStoreValidationError("knowledge_keys must be an array")
+    if len(raw_keys) > _MAX_KNOWLEDGE_KEYS:
+        raise TaskStoreValidationError("session knowledge keys exceed their bound")
+    knowledge_keys = tuple(
+        _bounded_text("session knowledge key", item) for item in raw_keys
+    )
+    return session_id, reference, knowledge_keys
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionPayloadBinding:
+    """Owner-local payload bound to one exact admitted task and session owner."""
+
+    plan_revision_id: PlanRevisionId
+    task_id: TaskId
+    session_id: str
+    user_input: str
+
+
+@dataclass(slots=True)
+class _SessionReplanState:
+    """Staged owner-local payload changes for one successor revision."""
+
+    predecessor_revision_id: PlanRevisionId
+    successor_revision_id: PlanRevisionId
+    successor_session_task_ids: frozenset[TaskId]
+    successor_references: dict[TaskId, str | None] = field(default_factory=dict)
+    staged_references: set[str] = field(default_factory=set)
 
 
 class SessionOperationExecutor:
@@ -1884,22 +2335,526 @@ class SessionOperationExecutor:
         self,
         application_factory: Callable[[str], SessionAgentApplication],
         *,
+        session_store: SessionStore,
         usage_meter: UsageMeter | None = None,
     ) -> None:
         if not callable(application_factory):
             raise TypeError("session application factory must be callable")
+        if not callable(getattr(session_store, "load", None)) or not callable(
+            getattr(session_store, "save", None)
+        ):
+            raise TypeError("session store must provide load and save")
         if usage_meter is not None and not callable(getattr(usage_meter, "measure", None)):
             raise TypeError("usage meter must provide measure")
         self._application_factory = application_factory
+        self._session_store = session_store
         self._task_store: TaskStore | None = None
         self._usage_meter = usage_meter or ProviderReportedUsageMeter()
         self._issued_applications: WeakSet[SessionAgentApplication] = WeakSet()
+        self._session_payloads: dict[str, _SessionPayloadBinding] = {}
+        self._staged_payloads: dict[str, _SessionPayloadBinding] = {}
+        self._staged_replans: dict[PlanRevisionId, _SessionReplanState] = {}
         self._lock = Lock()
+
+    def prepare_task_spec(
+        self,
+        plan_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+    ) -> TaskSpecPreparation:
+        """Stage a session prompt until the exact plan admission succeeds."""
+
+        if spec.executor_ref != "session" and spec.operation_kind != "session":
+            return TaskSpecPreparation(spec)
+        input_value = dict(spec.input)
+        session_id, existing_reference, _ = _session_admission_fields(input_value)
+        if existing_reference is not None:
+            try:
+                validate_task_input_boundary(spec)
+            except TaskValidationError as exc:
+                raise TaskStoreValidationError(
+                    "session task input violates the admission boundary"
+                ) from exc
+            with self._lock:
+                binding = self._session_payloads.get(existing_reference)
+                if binding is None:
+                    binding = self._staged_payloads.get(existing_reference)
+            if binding is None:
+                raise TaskStoreValidationError(
+                    "session payload reference is not owned by this task"
+                )
+            if (
+                binding.plan_revision_id != plan_revision_id
+                or binding.task_id != spec.task_id
+                or binding.session_id != session_id
+            ):
+                raise TaskStoreValidationError(
+                    "session payload reference binding does not match the task"
+                )
+            return TaskSpecPreparation(spec)
+
+        raw_user_input = input_value["user_input"]
+        if not isinstance(raw_user_input, str):
+            raise TaskStoreValidationError("session user input must be a string")
+        user_input = _bounded_text(
+            "session user input",
+            raw_user_input,
+            maximum=4_096,
+        )
+        reference = _session_user_input_ref(plan_revision_id, spec.task_id, user_input)
+        prepared_input = dict(input_value)
+        prepared_input.pop("user_input", None)
+        prepared_input["user_input_ref"] = reference
+        prepared_spec = TaskSpec(
+            task_id=spec.task_id,
+            operation_kind=spec.operation_kind,
+            executor_ref=spec.executor_ref,
+            input=prepared_input,
+            dependencies=spec.dependencies,
+            description=spec.description,
+        )
+        try:
+            validate_task_input_boundary(prepared_spec)
+        except TaskValidationError as exc:
+            raise TaskStoreValidationError(
+                "session task input violates the admission boundary"
+            ) from exc
+        binding = _SessionPayloadBinding(
+            plan_revision_id=plan_revision_id,
+            task_id=spec.task_id,
+            session_id=session_id,
+            user_input=user_input,
+        )
+        with self._lock:
+            existing = self._session_payloads.get(reference)
+            if existing is None:
+                existing = self._staged_payloads.get(reference)
+            if existing is not None:
+                if existing != binding:
+                    raise TaskStoreValidationError(
+                        "session payload reference binding does not match the task"
+                    )
+                return TaskSpecPreparation(prepared_spec)
+            if len(self._session_payloads) + len(self._staged_payloads) >= _MAX_SESSION_PAYLOADS:
+                raise TaskStoreValidationError("session payload retention exceeds its bound")
+            self._staged_payloads[reference] = binding
+        return TaskSpecPreparation(
+            prepared_spec,
+            commit=lambda: self._commit_payload(reference, binding),
+            rollback=lambda: self._rollback_payload(reference, binding),
+        )
+
+    def prepare_replan_plan(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_revision_id: PlanRevisionId,
+        specs: tuple[TaskSpec, ...],
+    ) -> PlanOwnerPreparation:
+        """Stage a complete predecessor-to-successor payload lifecycle."""
+
+        if not isinstance(predecessor_revision_id, PlanRevisionId) or not isinstance(
+            successor_revision_id,
+            PlanRevisionId,
+        ):
+            raise TaskStoreValidationError("session replan revision identity is invalid")
+        if (
+            predecessor_revision_id.plan_id != successor_revision_id.plan_id
+            or successor_revision_id.revision != predecessor_revision_id.revision + 1
+        ):
+            raise TaskStoreValidationError(
+                "session replan revisions must be adjacent within one plan"
+            )
+        session_task_ids = frozenset(
+            spec.task_id
+            for spec in specs
+            if spec.executor_ref == "session" or spec.operation_kind == "session"
+        )
+        state = _SessionReplanState(
+            predecessor_revision_id=predecessor_revision_id,
+            successor_revision_id=successor_revision_id,
+            successor_session_task_ids=session_task_ids,
+        )
+        with self._lock:
+            if successor_revision_id in self._staged_replans:
+                raise TaskStoreConflictError(
+                    "session replan payload staging already exists"
+                )
+            self._staged_replans[successor_revision_id] = state
+        return PlanOwnerPreparation(
+            commit=lambda: self._commit_replan_plan(state),
+            rollback=lambda: self._rollback_replan_plan(state),
+            validate=lambda: self._validate_replan_plan(state),
+        )
+
+    def prepare_replan_task_spec(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        successor_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+    ) -> TaskSpecPreparation:
+        """Prepare one task while retaining predecessor payloads for rollback."""
+
+        if spec.executor_ref != "session" and spec.operation_kind != "session":
+            return TaskSpecPreparation(spec)
+        with self._lock:
+            state = self._staged_replans.get(successor_revision_id)
+        if state is None or state.predecessor_revision_id != predecessor_revision_id:
+            raise TaskStoreConflictError(
+                "session replan payload staging is not available"
+            )
+        input_value = dict(spec.input)
+        session_id, existing_reference, knowledge_keys = _session_admission_fields(input_value)
+        previous = self._load_replan_predecessor_task(
+            predecessor_revision_id,
+            spec.task_id,
+        )
+        if previous is not None and (
+            previous.task.spec.executor_ref != "session"
+            and previous.task.spec.operation_kind != "session"
+        ):
+            previous = None
+        if existing_reference is not None:
+            try:
+                validate_task_input_boundary(spec)
+            except TaskValidationError as exc:
+                raise TaskStoreValidationError(
+                    "session task input violates the admission boundary"
+                ) from exc
+            if previous is None:
+                raise TaskStoreValidationError(
+                    "session payload reference has no predecessor task"
+                )
+            previous_reference = previous.task.spec.input.get("user_input_ref")
+            if previous_reference != existing_reference:
+                raise TaskStoreValidationError(
+                    "session payload reference does not match the predecessor task"
+                )
+            with self._lock:
+                binding = self._session_payloads.get(existing_reference)
+                if binding is None:
+                    binding = self._staged_payloads.get(existing_reference)
+            if binding is None:
+                if previous.status in {TaskStatus.PENDING, TaskStatus.READY}:
+                    raise TaskStoreValidationError(
+                        "session payload reference is not owned by this task"
+                    )
+                with self._lock:
+                    self._record_replan_reference(state, spec.task_id, None)
+                return TaskSpecPreparation(spec)
+            if (
+                binding.plan_revision_id != predecessor_revision_id
+                or binding.task_id != spec.task_id
+                or binding.session_id != session_id
+            ):
+                raise TaskStoreValidationError(
+                    "session payload reference binding does not match the predecessor task"
+                )
+            if previous.status not in {TaskStatus.PENDING, TaskStatus.READY}:
+                with self._lock:
+                    self._record_replan_reference(state, spec.task_id, None)
+                return TaskSpecPreparation(spec)
+            successor_binding = replace(
+                binding,
+                plan_revision_id=successor_revision_id,
+            )
+            self._stage_replan_binding(
+                state,
+                existing_reference,
+                successor_binding,
+            )
+            return TaskSpecPreparation(
+                spec,
+                rollback=lambda: self._rollback_replan_binding(
+                    state,
+                    existing_reference,
+                    successor_binding,
+                ),
+            )
+
+        raw_user_input = input_value["user_input"]
+        if not isinstance(raw_user_input, str):
+            raise TaskStoreValidationError("session user input must be a string")
+        user_input = _bounded_text(
+            "session user input",
+            raw_user_input,
+            maximum=4_096,
+        )
+        reference = _session_user_input_ref(successor_revision_id, spec.task_id, user_input)
+        prepared_input = dict(input_value)
+        prepared_input.pop("user_input", None)
+        prepared_input["user_input_ref"] = reference
+        prepared_spec = TaskSpec(
+            task_id=spec.task_id,
+            operation_kind=spec.operation_kind,
+            executor_ref=spec.executor_ref,
+            input=prepared_input,
+            dependencies=spec.dependencies,
+            description=spec.description,
+        )
+        try:
+            validate_task_input_boundary(prepared_spec)
+        except TaskValidationError as exc:
+            raise TaskStoreValidationError(
+                "session task input violates the admission boundary"
+            ) from exc
+        binding = _SessionPayloadBinding(
+            plan_revision_id=successor_revision_id,
+            task_id=spec.task_id,
+            session_id=session_id,
+            user_input=user_input,
+        )
+        self._stage_replan_binding(state, reference, binding)
+        return TaskSpecPreparation(
+            prepared_spec,
+            rollback=lambda: self._rollback_replan_binding(
+                state,
+                reference,
+                binding,
+            ),
+        )
+
+    def _load_replan_predecessor_task(
+        self,
+        predecessor_revision_id: PlanRevisionId,
+        task_id: TaskId,
+    ) -> TaskSnapshot | None:
+        if self._task_store is None:
+            raise TaskStoreValidationError(
+                "session replan requires a bound task store"
+            )
+        try:
+            return self._task_store.load_task(
+                TaskIdentity(predecessor_revision_id, task_id)
+            )
+        except (TaskPlanNotFoundError, TaskNotFoundError):
+            return None
+        except TaskStoreError as exc:
+            raise TaskStoreValidationError(
+                "session replan predecessor could not be loaded"
+            ) from exc
+
+    @staticmethod
+    def _record_replan_reference(
+        state: _SessionReplanState,
+        task_id: TaskId,
+        reference: str | None,
+    ) -> None:
+        if task_id not in state.successor_session_task_ids:
+            raise TaskStoreConflictError(
+                "session replan task is not declared in the successor plan"
+            )
+        if task_id in state.successor_references:
+            raise TaskStoreConflictError(
+                "session replan task preparation was repeated"
+            )
+        state.successor_references[task_id] = reference
+
+    def _stage_replan_binding(
+        self,
+        state: _SessionReplanState,
+        reference: str,
+        binding: _SessionPayloadBinding,
+    ) -> None:
+        with self._lock:
+            current_state = self._staged_replans.get(state.successor_revision_id)
+            if current_state is not state:
+                raise TaskStoreConflictError(
+                    "session replan payload staging is no longer available"
+                )
+            if binding.plan_revision_id != state.successor_revision_id:
+                raise TaskStoreValidationError(
+                    "session successor payload binding has the wrong revision"
+                )
+            active = self._session_payloads.get(reference)
+            if active is not None and active.plan_revision_id != state.predecessor_revision_id:
+                raise TaskStoreValidationError(
+                    "session payload reference belongs to another plan revision"
+                )
+            staged = self._staged_payloads.get(reference)
+            if staged is not None and staged != binding:
+                raise TaskStoreConflictError(
+                    "session payload reference is already staged"
+                )
+            if binding.task_id in state.successor_references:
+                raise TaskStoreConflictError(
+                    "session replan task preparation was repeated"
+                )
+            if staged is None:
+                reclaimable = any(
+                    active_binding.plan_revision_id == state.predecessor_revision_id
+                    and active_binding.task_id == binding.task_id
+                    for active_binding in self._session_payloads.values()
+                )
+                effective_count = (
+                    len(self._session_payloads)
+                    + len(self._staged_payloads)
+                    - int(reclaimable)
+                )
+                if (
+                    effective_count >= _MAX_SESSION_PAYLOADS
+                ):
+                    raise TaskStoreValidationError(
+                        "session payload retention exceeds its bound"
+                    )
+                self._staged_payloads[reference] = binding
+            self._record_replan_reference(state, binding.task_id, reference)
+            state.staged_references.add(reference)
+
+    def _rollback_replan_binding(
+        self,
+        state: _SessionReplanState,
+        reference: str,
+        binding: _SessionPayloadBinding,
+    ) -> None:
+        with self._lock:
+            if self._staged_payloads.get(reference) == binding:
+                self._staged_payloads.pop(reference, None)
+            state.staged_references.discard(reference)
+
+    def _commit_replan_plan(self, state: _SessionReplanState) -> None:
+        with self._lock:
+            current_state = self._staged_replans.get(state.successor_revision_id)
+            if current_state is None:
+                return
+            if current_state is not state:
+                raise TaskStoreConflictError(
+                    "session replan payload staging identity changed"
+                )
+            predecessor_references = {
+                reference: binding
+                for reference, binding in self._session_payloads.items()
+                if binding.plan_revision_id == state.predecessor_revision_id
+            }
+            for reference, binding in predecessor_references.items():
+                carried_reference = state.successor_references.get(binding.task_id)
+                if carried_reference != reference:
+                    del self._session_payloads[reference]
+            for reference in tuple(state.staged_references):
+                if reference in self._staged_payloads:
+                    binding = self._staged_payloads[reference]
+                    del self._staged_payloads[reference]
+                    self._session_payloads[reference] = binding
+            self._staged_replans.pop(state.successor_revision_id, None)
+
+    def _validate_replan_plan(self, state: _SessionReplanState) -> None:
+        with self._lock:
+            if self._staged_replans.get(state.successor_revision_id) is not state:
+                raise TaskStoreConflictError(
+                    "session replan payload staging is no longer available"
+                )
+            if set(state.successor_references) != set(
+                state.successor_session_task_ids
+            ):
+                raise TaskStoreConflictError(
+                    "session replan payload staging is incomplete"
+                )
+            for reference in state.staged_references:
+                binding = self._staged_payloads.get(reference)
+                if binding is None or binding.plan_revision_id != state.successor_revision_id:
+                    raise TaskStoreConflictError(
+                        "session replan payload staging is inconsistent"
+                    )
+
+    def _rollback_replan_plan(self, state: _SessionReplanState) -> None:
+        with self._lock:
+            if self._staged_replans.get(state.successor_revision_id) is not state:
+                return
+            for reference in tuple(state.staged_references):
+                binding = self._staged_payloads.get(reference)
+                if binding is not None and binding.plan_revision_id == state.successor_revision_id:
+                    self._staged_payloads.pop(reference, None)
+            self._staged_replans.pop(state.successor_revision_id, None)
+
+    def stage_task_spec(
+        self,
+        plan_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+    ) -> TaskSpecPreparation:
+        """Compatibility alias for the explicit preparation lifecycle."""
+
+        return self.prepare_task_spec(plan_revision_id, spec)
+
+    def prepare_and_commit_task_spec(
+        self,
+        plan_revision_id: PlanRevisionId,
+        spec: TaskSpec,
+    ) -> TaskSpec:
+        """Compatibility helper that stages and immediately commits one task."""
+
+        preparation = self.prepare_task_spec(plan_revision_id, spec)
+        try:
+            preparation.commit()
+        except BaseException:
+            with suppress(Exception):
+                preparation.rollback()
+            raise
+        return preparation.spec
+
+    def _commit_payload(
+        self,
+        reference: str,
+        binding: _SessionPayloadBinding,
+    ) -> None:
+        with self._lock:
+            staged = self._staged_payloads.pop(reference, None)
+            if staged is None:
+                if self._session_payloads.get(reference) == binding:
+                    return
+                raise TaskStoreConflictError(
+                    "session payload staging is no longer available"
+                )
+            if staged != binding:
+                raise TaskStoreConflictError(
+                    "session payload staging identity does not match"
+                )
+            self._session_payloads[reference] = staged
+
+    def _rollback_payload(
+        self,
+        reference: str,
+        binding: _SessionPayloadBinding,
+    ) -> None:
+        with self._lock:
+            if self._staged_payloads.get(reference) == binding:
+                self._staged_payloads.pop(reference, None)
+
+    def release_task_payload(self, identity: TaskIdentity, status: TaskStatus) -> None:
+        """Apply the task-state payload retention policy after terminal commit."""
+
+        if not isinstance(identity, TaskIdentity):
+            raise TaskStoreValidationError("session payload finalization identity is invalid")
+        if status not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            return
+        # Failed and cancelled tasks retain their payload for explicit retry or
+        # resume; blocked and stale tasks retain it for reconciliation.
+        if status is not TaskStatus.SUCCEEDED:
+            return
+        with self._lock:
+            for payloads in (self._session_payloads, self._staged_payloads):
+                references = [
+                    reference
+                    for reference, binding in payloads.items()
+                    if (
+                        binding.plan_revision_id == identity.plan_revision_id
+                        and binding.task_id == identity.task_id
+                    )
+                ]
+                for reference in references:
+                    payloads.pop(reference, None)
+
+    finalize_task = release_task_payload
 
     def bind_task_store(self, store: TaskStore) -> None:
         """Bind the trusted task store used to compose budgeted session runs."""
         if not callable(getattr(store, "load_snapshot", None)):
             raise TypeError("session operation task store must provide load_snapshot")
+        if self._task_store is not None and self._task_store is not store:
+            raise TaskStoreValidationError(
+                "session operation task store cannot be rebound"
+            )
         self._task_store = store
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
@@ -1907,11 +2862,24 @@ class SessionOperationExecutor:
             reference = SessionReference.from_task(attempt.task)
         except TaskStoreValidationError:
             return _session_unavailable("session_reference_invalid")
+        with self._lock:
+            payload = self._session_payloads.get(reference.user_input_ref)
+        if payload is None:
+            return _session_unavailable("session_payload_unavailable")
+        if (
+            payload.plan_revision_id != attempt.identity.plan_revision_id
+            or payload.task_id != attempt.task_id
+            or payload.session_id != reference.session_id
+        ):
+            return _session_unavailable("session_payload_binding_mismatch")
+        user_input = payload.user_input
         execution_started = False
         try:
             application = self._application_factory(reference.session_id)
             if getattr(application, "session_id", None) != reference.session_id:
                 return _session_unavailable("session_owner_identity_mismatch")
+            if getattr(application, "session_store", None) is not self._session_store:
+                return _session_unavailable("session_owner_store_mismatch")
             if not callable(getattr(application, "run", None)):
                 return _session_unavailable("session_application_unavailable")
             with self._lock:
@@ -1940,7 +2908,7 @@ class SessionOperationExecutor:
                     )
             execution_started = True
             result = application.run(
-                reference.user_input,
+                user_input,
                 context=context,
                 knowledge_keys=reference.knowledge_keys,
             )
@@ -2079,11 +3047,14 @@ __all__ = [
     "OperationExecutor",
     "OperationHandle",
     "OperationNotification",
+    "PlanOwnerPreparation",
     "SessionOperationExecutor",
     "SessionReference",
     "TaskTerminalPolicy",
     "TaskOutcomeDecision",
+    "TaskSpecPreparation",
     "WorkflowOperationExecutor",
+    "WorkflowEffectEvidence",
     "WorkflowReference",
     "classify_operation_outcome",
 ]

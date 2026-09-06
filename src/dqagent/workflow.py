@@ -1,5 +1,6 @@
 """Deterministic workflow graph with checkpointed execution and recovery."""
 
+import hashlib
 import json
 import math
 import re
@@ -131,9 +132,12 @@ class WorkflowNode:
     node_id: str
     handler: NodeHandler
     transition: WorkflowTransition = END
+    effectful: bool = False
 
     def __post_init__(self) -> None:
         _validate_node_id(self.node_id, "node ID")
+        if not isinstance(self.effectful, bool):
+            raise TypeError("workflow node effectful declaration must be boolean")
 
 
 def _validate_node_id(value: str, label: str) -> None:
@@ -470,14 +474,18 @@ class WorkflowRunner:
                     emitter=emitter,
                 )
                 if status is RunState.INTERRUPTED:
+                    if result.interrupt_reason is None:
+                        raise WorkflowExecutionError(
+                            "interrupted workflow result must include a reason"
+                        )
                     emitter.emit(
                         RunEventType.RUN_INTERRUPTED,
                         RunState.INTERRUPTED,
-                        {
-                            "workflow_id": current.workflow_id,
-                            "reason": result.interrupt_reason,
-                            "next_node": next_node,
-                        },
+                        self._interrupt_attributes(
+                            current.workflow_id,
+                            result.interrupt_reason,
+                            next_node,
+                        ),
                     )
                     return self._result(current, context, emitter)
 
@@ -495,7 +503,11 @@ class WorkflowRunner:
             emitter.emit(
                 RunEventType.RUN_CANCELLED,
                 RunState.CANCELLED,
-                self._error_attributes(current.workflow_id, exc),
+                self._error_attributes(
+                    current.workflow_id,
+                    exc,
+                    reason_code="workflow_cancelled",
+                ),
             )
             raise
         except RunDeadlineExceededError as exc:
@@ -503,14 +515,22 @@ class WorkflowRunner:
             emitter.emit(
                 RunEventType.RUN_TIMED_OUT,
                 RunState.TIMED_OUT,
-                self._error_attributes(current.workflow_id, exc),
+                self._error_attributes(
+                    current.workflow_id,
+                    exc,
+                    reason_code="workflow_timeout",
+                ),
             )
             raise
         except CheckpointError as exc:
             emitter.emit(
                 RunEventType.RUN_FAILED,
                 RunState.FAILED,
-                self._error_attributes(current.workflow_id, exc),
+                self._error_attributes(
+                    current.workflow_id,
+                    exc,
+                    reason_code="workflow_checkpoint_failed",
+                ),
             )
             raise
         except DQAgentError as exc:
@@ -518,7 +538,11 @@ class WorkflowRunner:
             emitter.emit(
                 RunEventType.RUN_FAILED,
                 RunState.FAILED,
-                self._error_attributes(current.workflow_id, exc),
+                self._error_attributes(
+                    current.workflow_id,
+                    exc,
+                    reason_code="workflow_execution_failed",
+                ),
             )
             raise
         except Exception as exc:
@@ -531,7 +555,11 @@ class WorkflowRunner:
                 RunEventType.RUN_FAILED,
                 RunState.FAILED,
                 {
-                    **self._error_attributes(current.workflow_id, error),
+                    **self._error_attributes(
+                        current.workflow_id,
+                        error,
+                        reason_code="workflow_execution_failed",
+                    ),
                     "cause_type": type(exc).__name__,
                 },
             )
@@ -583,10 +611,12 @@ class WorkflowRunner:
                 RunEventType.WORKFLOW_NODE_FAILED,
                 RunState.RUNNING,
                 {
-                    "workflow_id": workflow_id,
+                    **self._error_attributes(
+                        workflow_id,
+                        exc,
+                        reason_code="workflow_node_failed",
+                    ),
                     "node_id": node.node_id,
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
                 },
             )
             if isinstance(exc, DQAgentError):
@@ -697,11 +727,13 @@ class WorkflowRunner:
                     RunEventType.WORKFLOW_NODE_FAILED,
                     RunState.RUNNING,
                     {
-                        "workflow_id": workflow_id,
+                        **self._error_attributes(
+                            workflow_id,
+                            exc,
+                            reason_code="workflow_node_failed",
+                        ),
                         "node_id": branch_id,
                         "parallel": True,
-                        "error_type": type(exc).__name__,
-                        "message": str(exc),
                     },
                 )
         if errors:
@@ -823,7 +855,7 @@ class WorkflowRunner:
                 replace(
                     checkpoint,
                     status=status,
-                    last_error={"type": type(error).__name__, "message": str(error)},
+                    last_error=self._checkpoint_error_attributes(error),
                 ),
                 expected_revision=checkpoint.revision,
                 emitter=emitter,
@@ -833,7 +865,11 @@ class WorkflowRunner:
                 RunEventType.RUN_FAILED,
                 RunState.FAILED,
                 {
-                    **self._error_attributes(checkpoint.workflow_id, checkpoint_error),
+                    **self._error_attributes(
+                        checkpoint.workflow_id,
+                        checkpoint_error,
+                        reason_code="workflow_checkpoint_failed",
+                    ),
                     "original_error_type": type(error).__name__,
                 },
             )
@@ -886,14 +922,52 @@ class WorkflowRunner:
     @staticmethod
     def _error_attributes(
         workflow_id: str,
-        error: DQAgentError,
+        error: BaseException,
+        *,
+        reason_code: str,
     ) -> Mapping[str, object]:
+        if isinstance(error, DQAgentError):
+            category = error.category.value
+            retryable = error.retryable
+        else:
+            category = "internal"
+            retryable = False
         return {
             "workflow_id": workflow_id,
             "error_type": type(error).__name__,
-            "error_category": error.category.value,
-            "retryable": error.retryable,
-            "message": str(error),
+            "error_category": category,
+            "retryable": retryable,
+            "reason_code": reason_code,
+        }
+
+    @staticmethod
+    def _interrupt_attributes(
+        workflow_id: str,
+        reason: str,
+        next_node: str | None,
+    ) -> Mapping[str, object]:
+        return {
+            "workflow_id": workflow_id,
+            "reason_code": "workflow_interrupted",
+            "reason_digest": hashlib.sha256(reason.encode("utf-8")).hexdigest(),
+            "reason_characters": len(reason),
+            "next_node": next_node,
+        }
+
+    @staticmethod
+    def _checkpoint_error_attributes(error: BaseException) -> Mapping[str, object]:
+        if isinstance(error, DQAgentError):
+            return {
+                "type": type(error).__name__,
+                "category": error.category.value,
+                "retryable": error.retryable,
+                "reason_code": "workflow_execution_failed",
+            }
+        return {
+            "type": type(error).__name__,
+            "category": "internal",
+            "retryable": False,
+            "reason_code": "workflow_execution_failed",
         }
 
     @staticmethod
@@ -934,7 +1008,10 @@ class WorkflowRunner:
             RunState.FAILED,
             {
                 "error_type": type(error).__name__,
-                "message": str(error),
+                "error_category": (
+                    error.category.value if isinstance(error, DQAgentError) else "internal"
+                ),
+                "reason_code": "workflow_start_failed",
                 "run_id": context.run_id,
             },
         )

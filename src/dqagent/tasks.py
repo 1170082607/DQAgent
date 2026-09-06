@@ -33,6 +33,9 @@ _MAX_DEPENDENCIES_PER_TASK: Final[int] = 32
 _MAX_TOTAL_DEPENDENCIES: Final[int] = 512
 _MAX_ALLOWLIST_ITEMS: Final[int] = 128
 _MAX_SERIALIZED_BYTES: Final[int] = 256_000
+_MAX_SESSION_KNOWLEDGE_KEYS: Final[int] = 32
+_MAX_SESSION_REFERENCE_CHARACTERS: Final[int] = 256
+_SESSION_INPUT_REF_PREFIX: Final[str] = "session-turn-"
 
 JSONValue: TypeAlias = (
     str
@@ -214,6 +217,20 @@ def _validate_text(label: str, value: object, maximum: int) -> str:
         raise TaskValidationError(f"{label} must not exceed {maximum} characters")
     if "\x00" in text:
         raise TaskValidationError(f"{label} must not contain NUL characters")
+    return text
+
+
+def validate_session_input_reference(value: object) -> str:
+    """Accept only opaque references issued for protected session turns."""
+
+    text = _validate_text("session user input reference", value, _MAX_ID_CHARACTERS)
+    digest = text.removeprefix(_SESSION_INPUT_REF_PREFIX)
+    if (
+        not text.startswith(_SESSION_INPUT_REF_PREFIX)
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise TaskValidationError("session user input reference must be an opaque digest")
     return text
 
 
@@ -795,6 +812,66 @@ class TaskSpec:
         )
         _validate_task_spec_limits(spec, limits)
         return spec
+
+
+def validate_task_input_boundary(spec: TaskSpec) -> None:
+    """Reject payloads that are not explicit task-control references."""
+
+    if not isinstance(spec, TaskSpec):
+        raise TaskValidationError("task input boundary requires a TaskSpec")
+    input_value = spec.input
+    if spec.executor_ref == "workflow" or spec.operation_kind == "workflow":
+        allowed = {"workflow_id", "definition_id", "definition_version"}
+        if set(input_value) == {"workflow"}:
+            nested = input_value["workflow"]
+            if not isinstance(nested, Mapping):
+                raise TaskValidationError("workflow task reference must be an object")
+            input_value = nested
+        if set(input_value) != allowed:
+            raise TaskValidationError(
+                "workflow task input must contain only declared reference fields"
+            )
+        if not all(isinstance(value, str) for value in input_value.values()):
+            raise TaskValidationError("workflow task reference fields must be strings")
+        return
+    if spec.executor_ref == "session" or spec.operation_kind == "session":
+        allowed = {"session_id", "user_input_ref", "knowledge_keys"}
+        if set(input_value).difference(allowed):
+            raise TaskValidationError(
+                "session task input must contain only declared reference fields"
+            )
+        for key in ("session_id", "user_input_ref"):
+            if key not in input_value:
+                raise TaskValidationError(
+                    "session task input requires session_id and user_input_ref"
+                )
+            if not isinstance(input_value[key], str):
+                raise TaskValidationError(f"session task reference field '{key}' must be a string")
+        _validate_text(
+            "session ID",
+            input_value["session_id"],
+            _MAX_SESSION_REFERENCE_CHARACTERS,
+        )
+        validate_session_input_reference(input_value["user_input_ref"])
+        if "knowledge_keys" in input_value:
+            keys = input_value["knowledge_keys"]
+            if not isinstance(keys, (tuple, list)) or not all(
+                isinstance(value, str) for value in keys
+            ):
+                raise TaskValidationError("session knowledge keys must be an array of strings")
+            if len(keys) > _MAX_SESSION_KNOWLEDGE_KEYS:
+                raise TaskValidationError("session knowledge keys exceed their bound")
+            for value in keys:
+                _validate_text(
+                    "session knowledge key",
+                    value,
+                    _MAX_SESSION_REFERENCE_CHARACTERS,
+                )
+        return
+    if input_value:
+        raise TaskValidationError(
+            "task input for this operation must be empty or an explicit adapter reference"
+        )
 
 
 def _canonical_task_spec(value: TaskSpec) -> TaskSpec:
@@ -1997,4 +2074,5 @@ __all__ = [
     "evaluate_dependency_readiness",
     "ready_task_ids",
     "transition_task",
+    "validate_task_input_boundary",
 ]

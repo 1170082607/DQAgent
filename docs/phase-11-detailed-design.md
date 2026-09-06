@@ -1,9 +1,9 @@
 # Phase 11 Detailed Design: Durable Planning and Long-Running Task Control
 
-- Status: Proposed implementation contract; T4-T10 source implementation is present in the current
-  worktree, while T11 remains unimplemented
+- Status: Accepted bounded v1 implementation contract; T0-T11 implementation, evaluation, and
+  closure evidence are complete within the documented local scope
 - Date: 2026-08-28
-- Roadmap status: Phase 11 `Planned`
+- Roadmap status: Phase 11 `Complete`
 - Scope: bounded Phase 11 v1 only
 - Normative ADR: [ADR-0015](adr/0015-coordinate-long-running-work-through-a-durable-task-graph.md)
 
@@ -11,12 +11,12 @@
 
 This document turns the Phase 11 roadmap outcome and ADR-0015 into the smallest coherent
 implementation contract. The roadmap remains the source of truth for project direction. ADR-0015
-is the durable architecture decision. This document defines the behavioral boundary that a future
-implementation must prove. The T4-T10 implementation, tests, evaluator, and baseline are
-task-local evidence only; they do not establish Phase 11 completion, release readiness, production
-readiness, or later checkpoint capabilities. T7 adds strategy and replan implementation evidence;
-T9-T10 add deterministic production-path evaluation and a representative baseline. These task-local
-artifacts do not establish Phase 11 completion, release readiness, or production readiness.
+is the durable architecture decision. This document defines the behavioral boundary implemented
+by the bounded local v1. T4-T10 implementation, tests, evaluator, and baseline provide task-local
+evidence; T11 consumes that evidence and records phase closure without expanding it into release,
+production, distributed, isolation, rollback, exactly-once, durable-notification, or live-quality
+claims. T7 adds strategy and replan implementation evidence; T9-T10 add deterministic
+production-path evaluation and a representative baseline.
 
 The design must add a task control plane without turning `AgentRuntime` into a scheduler, merging
 task state with workflow checkpoints, or making a model-generated plan an authority source.
@@ -133,9 +133,10 @@ documentation changes. The design revision under review is documentation-only. T
 closure artifact records an audit at
 `382872dd96852980b675f31d47df9e7705f1cadd`; later Phase 10 maintenance commits are present.
 
-This document does not refresh or recertify the Phase 10 closure, change the project version, or
-change any roadmap status. Before Phase 11 implementation closure, the current `HEAD` and all
-accepted findings must receive a fresh baseline and audit.
+This document does not refresh or recertify the Phase 10 closure or change the project version.
+The current `HEAD`, accepted findings, specialist evidence, and gates were re-audited before
+Phase 11 closure. The closure result is recorded in
+[the Phase 11 Closure Record](learning/phase-11-closure.md).
 
 ## 3. Conceptual Identities and Data Flow
 
@@ -1173,7 +1174,9 @@ multi-agent readiness.
 Run focused, full, static, evaluation, artifact, credential, and documentation gates. Review
 security, ownership, concurrency, unknown-effect, budget, recovery, and evaluation validity
 boundaries. Remediate accepted findings with persisted red-to-green regressions, refresh all
-current-`HEAD` evidence, and accept ADR-0015 only within the frozen v1 scope.
+current-`HEAD` evidence, and accept ADR-0015 only within the frozen v1 scope. Completed on
+2026-09-05; the final closure artifact is
+`.local/reviews/phase11/T11/2026-09-05-p11-t11-fresh-01-closure.md`.
 
 ## 20. Acceptance Criteria
 
@@ -1229,6 +1232,7 @@ and documentation.
 - [ADR-0011: Govern Tool Actions Before Side Effects](adr/0011-govern-tool-actions-before-side-effects.md)
 - [Phase 5 LangGraph and EINO Workflow Comparison](learning/phase-5-langgraph-eino-workflow-comparison.md)
 - [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
+- [Phase 11 Closure Record](learning/phase-11-closure.md)
 - [Roadmap Reassessment After Phase 3](learning/roadmap-reassessment-after-phase-3.md)
 - [Phase 10 Detailed Design](phase-10-detailed-design.md)
 

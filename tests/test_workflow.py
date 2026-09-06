@@ -24,6 +24,14 @@ from dqagent.workflow import (
 )
 
 
+class RecordingSink:
+    def __init__(self) -> None:
+        self.events: list[RunEvent] = []
+
+    def emit(self, event: RunEvent) -> None:
+        self.events.append(event)
+
+
 def update(**values: object):
     def handler(state: Mapping[str, object], context: RunContext) -> NodeResult:
         context.check_active()
@@ -381,6 +389,62 @@ def test_checkpoint_failure_emits_terminal_failure_event() -> None:
         )
 
     assert sink.events[-1].type is RunEventType.RUN_FAILED
+
+
+def test_p11_t4_t5_sec_f003_workflow_events_and_checkpoint_sanitize_errors() -> None:
+    raw_message = "workflow-secret C:/private/result provider-body"
+
+    def fail(state: Mapping[str, object], context: RunContext) -> NodeResult:
+        del state, context
+        raise RuntimeError(raw_message)
+
+    sequential = WorkflowDefinition(
+        "sanitized-sequential",
+        "1",
+        "fail",
+        (WorkflowNode("fail", fail, END),),
+    )
+    parallel = WorkflowDefinition(
+        "sanitized-parallel",
+        "1",
+        "fanout",
+        (
+            WorkflowNode("fanout", update(), ParallelTransition(("fail", "ok"))),
+            WorkflowNode("fail", fail, END),
+            WorkflowNode("ok", update(ok=True), END),
+        ),
+    )
+
+    for definition, workflow_id in (
+        (sequential, "sanitized-sequential-run"),
+        (parallel, "sanitized-parallel-run"),
+    ):
+        sink = RecordingSink()
+        store = InMemoryCheckpointStore()
+        with pytest.raises(WorkflowExecutionError):
+            WorkflowRunner(store, max_parallelism=2, event_sinks=(sink,)).start(
+                definition,
+                {},
+                workflow_id=workflow_id,
+            )
+
+        assert sink.events
+        failed_events = [
+            event
+            for event in sink.events
+            if event.type in {RunEventType.WORKFLOW_NODE_FAILED, RunEventType.RUN_FAILED}
+        ]
+        assert failed_events
+        assert all(raw_message not in repr(event.attributes) for event in failed_events)
+        assert all("error_type" in event.attributes for event in failed_events)
+        assert all("error_category" in event.attributes for event in failed_events)
+        assert all("reason_code" in event.attributes for event in failed_events)
+        assert all("message" not in event.attributes for event in failed_events)
+        checkpoint = store.load(workflow_id)
+        assert checkpoint is not None
+        assert checkpoint.last_error is not None
+        assert raw_message not in repr(checkpoint.last_error)
+        assert "message" not in checkpoint.last_error
 
 
 @pytest.mark.parametrize(

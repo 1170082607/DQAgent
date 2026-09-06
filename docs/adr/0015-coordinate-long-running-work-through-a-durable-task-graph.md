@@ -1,7 +1,8 @@
 # ADR-0015: Coordinate Long-Running Work Through a Durable Task Graph
 
-- Status: Proposed
+- Status: Accepted for bounded local v1
 - Date: 2026-08-28
+- Accepted: 2026-09-05
 - Extends: [ADR-0005](0005-checkpointed-deterministic-workflow.md),
   [ADR-0008](0008-coordinate-end-to-end-run-above-agent-runtime.md), and
   [ADR-0011](0011-govern-tool-actions-before-side-effects.md)
@@ -55,20 +56,21 @@ The Phase 11 design therefore needs to answer four separate questions:
 3. Which bounded operation and run perform that attempt?
 4. What durable evidence is sufficient to resume, recover, or request reconciliation?
 
-This proposal was prepared after a read-only structure review on 2026-08-28. The worktree was
+This decision was prepared after a read-only structure review on 2026-08-28. The worktree was
 clean on `main` at `1154ae6c8b74d8117416f733638cc3d42ed5c429`. The Phase 10 closure artifact
 records an audit at `382872dd96852980b675f31d47df9e7705f1cadd`, and two later Phase 10 maintenance
 commits are present. This ADR does not recertify Phase 10, change its release state, or treat its
 historical closure record as a current Phase 11 implementation gate. A fresh baseline against the
-current `HEAD` is required before Phase 11 closure work.
+current `HEAD` was required before Phase 11 closure work and is recorded in the Phase 11 T11
+Final Audit and Closure artifacts.
 
 ## Decision
 
-DQAgent will add a task control plane above `AgentRuntime`, `RunCoordinator`, `WorkflowRunner`,
-and session applications. A durable task graph will represent logical long-running work, while
-existing components will continue to own the execution state they already understand.
+DQAgent adds a task control plane above `AgentRuntime`, `RunCoordinator`, `WorkflowRunner`, and
+session applications. A durable task graph represents logical long-running work, while existing
+components continue to own the execution state they already understand.
 
-The first implementation is a bounded local v1. It will use a provider-neutral task domain,
+The implementation is a bounded local v1. It uses a provider-neutral task domain,
 compare-and-swap persistence, explicit ownership leases, a local background scheduler, and
 production-path evaluation. Planning remains opt-in; the current one-loop behavior remains the
 baseline.
@@ -112,7 +114,7 @@ to an existing execution owner.
 
 ### 1. Keep task, operation, run, workflow, and session identities separate
 
-Phase 11 will use the following conceptual identities:
+Phase 11 uses the following conceptual identities:
 
 | Identity | Meaning | Durable owner |
 | --- | --- | --- |
@@ -213,12 +215,12 @@ and admits it as a plan revision.
 
 ### 3. Separate semantic policy from atomic task-store commits
 
-Phase 11 will introduce a provider-neutral `TaskStore` boundary. The initial durable adapter will
-be SQLite, with an in-memory adapter for focused tests and ephemeral use. The task schema is
+Phase 11 introduces a provider-neutral `TaskStore` boundary. The initial durable adapter is
+SQLite, with an in-memory adapter for focused tests and ephemeral use. The task schema is
 separate from session, workflow checkpoint, and memory schemas, even when the implementation
 reuses their local SQLite and serialization techniques.
 
-The store will expose atomic operations for:
+The store exposes atomic operations for:
 
 - creating an initial plan and task snapshot;
 - loading a snapshot by exact task-plan identity;
@@ -242,7 +244,7 @@ bypass the persistence boundary.
 
 The current task snapshot is the recovery source of truth. It may be accompanied by bounded
 operation records, attempt summaries, operation handles, budget summaries, and transition reasons.
-Phase 11 will not introduce unbounded event sourcing or require a durable audit log for every model
+Phase 11 does not introduce unbounded event sourcing or require a durable audit log for every model
 token.
 
 Every submitted operation identity retains a bounded immutable operation record for the configured
@@ -294,7 +296,7 @@ rejected. A new owner can only claim the task after the explicit stale-recovery 
 `ready`.
 
 Lease recovery uses the trusted local UTC clock and a single local scheduler in v1. It is an
-ownership and stale-writer defense, not a distributed lease service. The implementation will not
+ownership and stale-writer defense, not a distributed lease service. The implementation does not
 claim correctness across hosts with unsynchronized clocks or across arbitrary process boundaries.
 
 Re-execution is at-least-once. A task executor must declare `safe`, `unsafe`, or
@@ -306,7 +308,7 @@ workspace change, child process, or remote effect.
 
 ### 5. Execute tasks through an explicit operation port
 
-The task control plane will depend on a provider-neutral operation executor rather than importing
+The task control plane depends on a provider-neutral operation executor rather than importing
 provider SDKs or calling tools directly. An operation executor receives a claimed task, a bounded
 attempt identity, and a fresh operation `RunContext`; it returns bounded task outcome and evidence
 metadata.
@@ -374,7 +376,7 @@ exactly-once callbacks remain outside Phase 11.
 Planning is a policy choice. The existing one-loop behavior remains the baseline and is not
 wrapped in a mandatory plan-and-execute layer.
 
-Phase 11 will define a provider-neutral planning strategy boundary. A strategy may represent:
+Phase 11 defines a provider-neutral planning strategy boundary. A strategy may represent:
 
 - the current ReAct-like loop with no durable plan;
 - plan-and-execute, where a bounded model proposal is admitted before execution;
@@ -389,8 +391,8 @@ Replanning and reflection happen only at explicit task boundaries or other decla
 Each plan revision and reflection consumes its own budget. A reflection step is not an implicit
 unbounded second agent loop; it produces bounded structured evidence or a replan proposal.
 
-The Phase 11 evaluator will compare the strategies against the one-loop baseline using the shared
-evaluation approach from ADR-0004. It will measure task outcome and recovery behavior together with
+The Phase 11 evaluator compares the strategies against the one-loop baseline using the shared
+evaluation approach from ADR-0004. It measures task outcome and recovery behavior together with
 latency, model calls, tokens, and cost where those values are observable. No strategy is selected
 as the default before the measured comparison.
 
@@ -453,19 +455,19 @@ not enter `AgentRuntime`, task proposals, repository context, or durable task in
 
 ### 10. Reuse existing observability and production-path evaluation
 
-Every task transition and operation attempt will expose structured, correlated evidence containing
+Every task transition and operation attempt exposes structured, correlated evidence containing
 only bounded identities, revisions, attempt numbers, lease/fencing state, budget counters,
-durations, outcomes, and reason codes. It will not expose raw task prompts, model responses,
+durations, outcomes, and reason codes. It does not expose raw task prompts, model responses,
 secrets, or arbitrary operation payloads.
 
 Operation-local model, tool, workflow, and action events continue to use the existing
 `RunEvent`/`EventSink` path. Task-level state is persisted by `TaskStore`; event or notification
 delivery cannot authorize a transition or serve as the recovery source of truth.
 
-The deterministic Phase 11 evaluation runner will invoke the production task application and
+The deterministic Phase 11 evaluation runner invokes the production task application and
 operation adapters. It may replace model, clock, approval, store, and executor dependencies with
-bounded fixtures, but it will not implement a second scheduler, task state machine, plan validator,
-or agent loop. Cases will cover dependency ordering, invalid plans, ownership races, stale recovery,
+bounded fixtures, but it does not implement a second scheduler, task state machine, plan validator,
+or agent loop. Cases cover dependency ordering, invalid plans, ownership races, stale recovery,
 interruption/resume, budget exhaustion, notification loss, and the strategy comparison against the
 one-loop baseline.
 
@@ -523,8 +525,8 @@ It does not include:
 
 ## Acceptance Conditions
 
-This ADR may move from `Proposed` to `Accepted` only after a later implementation and fresh
-review demonstrate:
+The following acceptance conditions were verified before this ADR moved from `Proposed` to
+`Accepted`:
 
 - a production task application can admit a bounded plan, execute dependency-ordered tasks, return
   an operation handle, and expose terminal state through polling;
@@ -545,7 +547,31 @@ review demonstrate:
 - current `HEAD` and all accepted findings are re-audited before any Phase 11 release-state or
   roadmap status change.
 
-No implementation evidence is claimed by this proposed ADR.
+Implementation and closure evidence is recorded in
+[the Phase 11 Closure Record](../learning/phase-11-closure.md). Acceptance is limited to the
+bounded local v1 contract described in this ADR.
+
+## Acceptance Evidence
+
+The fresh T11 lifecycle consumed the T0-T10 task closures, required and triggered specialist
+reviews, accepted-finding Fixed/red-to-green evidence, and current gates. The authoritative
+closure artifact is
+`.local/reviews/phase11/T11/2026-09-05-p11-t11-fresh-01-closure.md`.
+
+The current closure gates include:
+
+- full pytest `1558 passed, 10 skipped` with `85.20%` coverage;
+- focused T4-T5 regression selector `260 passed`;
+- Ruff, strict mypy, compileall, pip check, and diff checks;
+- Phase 3/6/7/8/9/10 deterministic suites passing;
+- T9 task smoke `9/9` and T10 representative `15/15`;
+- T10 fingerprint `199af321d6cd94a4c4c7398b9c5bff9243fde3d71b7eb98ab5cda599af4a70f0`,
+  equal to the committed baseline;
+- zero new T11 findings and zero unresolved Critical/High findings.
+
+These gates prove bounded local regression behavior and contract evidence. They do not prove
+distributed ownership, process/host isolation, rollback, exactly-once effects, durable
+notification delivery, production readiness, or live-model planning quality.
 
 ## Alternatives Considered
 
@@ -611,3 +637,4 @@ v1 current snapshot plus bounded attempt evidence is sufficient for local recove
 - [Phase 5 LangGraph and EINO Workflow Comparison](../learning/phase-5-langgraph-eino-workflow-comparison.md)
 - [Roadmap Reassessment After Phase 3](../learning/roadmap-reassessment-after-phase-3.md)
 - [Phase 10 Closure Record](../learning/phase-10-closure.md)
+- [Phase 11 Closure Record](../learning/phase-11-closure.md)

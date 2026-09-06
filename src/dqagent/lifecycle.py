@@ -261,10 +261,15 @@ def _bind_error(error: DQAgentError, context: RunContext) -> None:
 
 
 def _error_attributes(error: DQAgentError) -> Mapping[str, object]:
+    if isinstance(error, RunCancelledError):
+        reason_code = "cancellation_requested"
+    elif isinstance(error, RunDeadlineExceededError):
+        reason_code = "operation_timeout"
+    else:
+        reason_code = error.category.value
     return {
         "error_type": type(error).__name__,
         "error_category": error.category.value,
         "retryable": error.retryable,
-
-        "message": str(error),
+        "reason_code": reason_code,
     }

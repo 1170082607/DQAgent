@@ -24,6 +24,7 @@ from typing import Final, NoReturn, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from dqagent.errors import (
+    ErrorCategory,
     OperationHistoryExpiredError,
     OperationNotFoundError,
     TaskBudgetError,
@@ -39,6 +40,7 @@ from dqagent.errors import (
     TaskStoreIdentityError,
     TaskStoreSchemaError,
     TaskStoreValidationError,
+    TaskValidationError,
 )
 from dqagent.models import Completion
 from dqagent.tasks import (
@@ -52,6 +54,7 @@ from dqagent.tasks import (
     TaskTransitionReason,
     compute_task_spec_digest,
     evaluate_dependency_readiness,
+    validate_task_input_boundary,
 )
 from dqagent.tool_governance import EffectState
 
@@ -564,6 +567,90 @@ class TaskReasonCode(StrEnum):
     UNKNOWN_EFFECT = "unknown_effect"
     NOTIFICATION_DELIVERY_FAILURE = "notification_delivery_failure"
     NOTIFICATION_COMMIT_NOT_OBSERVED = "notification_commit_not_observed"
+
+
+_TRUSTED_PUBLIC_CODES: Final[frozenset[str]] = frozenset(
+    {
+        *(item.value for item in TaskReasonCode),
+        *(item.value for item in TaskTransitionReason),
+        *(item.value for item in ErrorCategory),
+        "budget_exceeded",
+        "budget_exceeded_wall_clock",
+        "budget_settlement_uncertain",
+        "budget_unmeasured",
+        "cancellation_observed",
+        "deterministic_failure",
+        "fixture_failure",
+        "lease_released",
+        "linked_budget_unresolved",
+        "model_request_budget_exhausted",
+        "observation_incomplete",
+        "observation_unavailable",
+        "parent_lease_expired",
+        "parent_recovery_uncertain",
+        "parent_start_recovery_uncertain",
+        "parent_terminal_child_unresolved",
+        "partial_effect",
+        "planner_completed",
+        "planner_failed",
+        "planner_replan_completed",
+        "planner_replan_failed",
+        "model_request_failed",
+        "provider_timeout",
+        "provider_request_failed",
+        "reason",
+        "replan_admitted",
+        "safe_retry",
+        "reflection_failed",
+        "reflection_observed",
+        "session_application_not_fresh",
+        "session_application_unavailable",
+        "session_cancelled",
+        "session_cas_conflict",
+        "session_execution_failed",
+        "session_not_found",
+        "session_owner_identity_mismatch",
+        "session_owner_store_mismatch",
+        "session_reference_invalid",
+        "session_state_owner_unavailable",
+        "workflow_cancelled",
+        "workflow_checkpoint_definition_mismatch",
+        "workflow_definition_mismatch",
+        "workflow_effect_observation_required",
+        "workflow_execution_failed",
+        "workflow_initial_state_unavailable",
+        "workflow_interrupted",
+        "workflow_not_terminal",
+        "workflow_state_owner_unavailable",
+    }
+)
+
+
+def _is_sha256_digest(value: str) -> bool:
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
+def _trusted_diagnostic(
+    label: str,
+    value: object,
+    maximum: int,
+) -> str | None:
+    text = _sanitized_diagnostic(label, value, maximum)
+    if text is not None and text not in _TRUSTED_PUBLIC_CODES and not _is_sha256_digest(text):
+        raise TaskStoreValidationError(
+            f"{label} must be a trusted diagnostic code or SHA-256 digest"
+        )
+    return text
+
+
+def validate_public_diagnostic(
+    label: str,
+    value: object,
+    maximum: int,
+) -> str | None:
+    """Validate a public diagnostic against the trusted code registry."""
+
+    return _trusted_diagnostic(label, value, maximum)
 
 
 class RetrySafety(StrEnum):
@@ -3920,6 +4007,7 @@ class TaskStoreSnapshot:
     revision: int = 0
     next_operation_sequence: int = 1
     expired_operation_ids: tuple[OperationId, ...] = ()
+    recovery_operations: tuple[OperationRecord, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "plan", _canonical_plan(self.plan))
@@ -3945,6 +4033,10 @@ class TaskStoreSnapshot:
             raise TaskStoreValidationError("task store attempts must be a tuple")
         if len({item.operation_id for item in self.attempts}) != len(self.attempts):
             raise TaskStoreValidationError("attempt operation IDs must be unique")
+        if not isinstance(self.recovery_operations, tuple) or not all(
+            isinstance(item, OperationRecord) for item in self.recovery_operations
+        ):
+            raise TaskStoreValidationError("recovery operations must be a tuple")
         operation_ids = {item.operation_id for item in self.operations}
         attempt_ids = {item.operation_id for item in self.attempts}
         if operation_ids != attempt_ids:
@@ -3984,7 +4076,7 @@ class TaskStoreSnapshot:
         reservations_by_id = {
             item.reservation_id: item for item in self.budget.reservations
         }
-        for operation_item in self.operations:
+        for operation_item in self.operations + self.recovery_operations:
             reservation_id = operation_item.reservation_id
             if reservation_id is None:
                 raise TaskStoreCorruptError(
@@ -4028,8 +4120,42 @@ class TaskStoreSnapshot:
         if set(normalized_expired).intersection(operation_ids):
             raise TaskStoreValidationError("operation ID cannot be both retained and expired")
         object.__setattr__(self, "expired_operation_ids", normalized_expired)
+        recovery_operation_ids = {
+            item.operation_id for item in self.recovery_operations
+        }
+        if len(recovery_operation_ids) != len(self.recovery_operations):
+            raise TaskStoreValidationError("recovery operation IDs must be unique")
+        if recovery_operation_ids.intersection(operation_ids):
+            raise TaskStoreValidationError(
+                "recovery operation cannot also be retained in operation history"
+            )
+        if not recovery_operation_ids.issubset(set(normalized_expired)):
+            raise TaskStoreCorruptError(
+                "recovery operation must have an expired public handle"
+            )
+        for operation_item in self.recovery_operations:
+            if (
+                operation_item.task_identity.plan_revision_id != plan_revision_id
+                or operation_item.task_identity.task_id not in self.plan.task_ids
+                or not operation_item.status.is_terminal
+                or operation_item.outcome is None
+            ):
+                raise TaskStoreCorruptError("recovery operation evidence is invalid")
         task_map = {item.identity: item for item in self.tasks}
-        operations_by_id = {item.operation_id: item for item in self.operations}
+        operations_by_id = {
+            item.operation_id: item
+            for item in self.operations + self.recovery_operations
+        }
+        for operation_item in self.recovery_operations:
+            task = task_map.get(operation_item.task_identity)
+            if (
+                task is None
+                or task.status not in {TaskStatus.STALE, TaskStatus.BLOCKED}
+                or task.current_operation_id != operation_item.operation_id
+            ):
+                raise TaskStoreCorruptError(
+                    "recovery operation is not bound to a recovery task"
+                )
         carried_statuses = {
             TaskStatus.SUCCEEDED,
             TaskStatus.FAILED,
@@ -4280,6 +4406,9 @@ class TaskStoreSnapshot:
             "revision": self.revision,
             "next_operation_sequence": self.next_operation_sequence,
             "expired_operation_ids": [item.value for item in self.expired_operation_ids],
+            "recovery_operations": [
+                item.to_dict() for item in self.recovery_operations
+            ],
         }
 
     def to_json(self, *, max_bytes: int = _MAX_SNAPSHOT_JSON_BYTES) -> str:
@@ -4312,6 +4441,7 @@ class TaskStoreSnapshot:
                     "expired_operation_ids",
                 }
             ),
+            optional=frozenset({"recovery_operations"}),
             label="task store snapshot",
         )
         if normalized["schema_version"] != TASK_SNAPSHOT_SCHEMA_VERSION:
@@ -4320,6 +4450,7 @@ class TaskStoreSnapshot:
         raw_operations = normalized["operations"]
         raw_attempts = normalized["attempts"]
         raw_expired = normalized["expired_operation_ids"]
+        raw_recovery = normalized.get("recovery_operations", [])
         if (
             not isinstance(raw_tasks, list)
             or not isinstance(raw_operations, list)
@@ -4330,7 +4461,9 @@ class TaskStoreSnapshot:
         if (
             not isinstance(raw_attempts, list)
             or not isinstance(raw_expired, list)
+            or not isinstance(raw_recovery, list)
             or len(raw_attempts) > limits.max_operation_history
+            or len(raw_recovery) > limits.max_operation_history
         ):
             raise TaskStoreValidationError("task store history must be arrays")
         raw_budget = _as_mapping(normalized["budget"], "budget snapshot")
@@ -4354,6 +4487,10 @@ class TaskStoreSnapshot:
             revision=cast(int, normalized["revision"]),
             next_operation_sequence=cast(int, normalized["next_operation_sequence"]),
             expired_operation_ids=tuple(_coerce_operation_id(item) for item in raw_expired),
+            recovery_operations=tuple(
+                OperationRecord.from_dict(_as_mapping(item, "recovery operation record"))
+                for item in raw_recovery
+            ),
         )
         _validate_snapshot_limits(snapshot, limits)
         return snapshot
@@ -4843,7 +4980,7 @@ def _validate_budget_operation_link(
 ) -> None:
     if reservation.operation_id is None:
         return
-    operation = current.operation(reservation.operation_id)
+    operation = _operation_for_control_plane(current, reservation.operation_id)
     if reservation.attempt_number is None:
         raise TaskStoreValidationError(
             "operation-linked budget reservation requires an attempt identity"
@@ -4878,7 +5015,7 @@ def _validate_budget_owner(
         )
     if reservation.operation_id is None:
         raise TaskStoreValidationError("budget owner identity requires an operation reservation")
-    operation = current.operation(reservation.operation_id)
+    operation = _operation_for_control_plane(current, reservation.operation_id)
     task = current.task(operation.task_id)
     _require_owner_and_fence(
         task,
@@ -4905,7 +5042,7 @@ def _reserve_budget(
     _require_expected_budget_revision(current.budget, expected_budget_revision)
     _validate_budget_operation_link(current, reservation)
     if reservation.operation_id is not None:
-        operation = current.operation(reservation.operation_id)
+        operation = _operation_for_control_plane(current, reservation.operation_id)
         if operation.status not in {OperationStatus.ACCEPTED, OperationStatus.RUNNING}:
             raise TaskStoreConflictError(
                 "operation-linked budget admission requires a nonterminal operation"
@@ -4960,7 +5097,7 @@ def _settle_budget(
         clock=clock,
     )
     if reservation.operation_id is not None:
-        operation = current.operation(reservation.operation_id)
+        operation = _operation_for_control_plane(current, reservation.operation_id)
         if operation.status is not OperationStatus.RUNNING:
             raise TaskStoreConflictError(
                 "operation-linked budget settlement requires a running operation"
@@ -5042,15 +5179,36 @@ def _prune_history(
     snapshot: TaskStoreSnapshot,
     operations: tuple[OperationRecord, ...],
     attempts: tuple[AttemptRecord, ...],
+    tasks: tuple[TaskSnapshot, ...],
+    recovery_operations: tuple[OperationRecord, ...],
     *,
     limits: TaskStoreLimits,
 ) -> tuple[
     tuple[OperationRecord, ...],
     tuple[AttemptRecord, ...],
     tuple[OperationId, ...],
+    tuple[OperationRecord, ...],
 ]:
+    task_recovery_ids = {
+        task.current_operation_id
+        for task in tasks
+        if task.status in {TaskStatus.STALE, TaskStatus.BLOCKED}
+        and task.current_operation_id is not None
+    }
+    retained_recovery = tuple(
+        operation
+        for operation in recovery_operations
+        if operation.operation_id in task_recovery_ids
+    )
+    if len(retained_recovery) > limits.max_operation_history:
+        raise TaskStoreValidationError("recovery operation history exceeds its bound")
     if len(operations) <= limits.max_operation_history:
-        return operations, attempts, snapshot.expired_operation_ids
+        return (
+            operations,
+            attempts,
+            snapshot.expired_operation_ids,
+            retained_recovery,
+        )
     active = tuple(
         item
         for item in operations
@@ -5067,18 +5225,38 @@ def _prune_history(
         key=lambda item: item.submitted_sequence,
     )
     remove_count = len(operations) - limits.max_operation_history
-    if len(removable) < remove_count:
+    evicted_operations: list[OperationRecord] = []
+    for operation in removable:
+        if (
+            operation.operation_id in task_recovery_ids
+            and len(retained_recovery) + sum(
+                item.operation_id in task_recovery_ids
+                for item in evicted_operations
+            )
+            >= limits.max_operation_history
+        ):
+            continue
+        evicted_operations.append(operation)
+        if len(evicted_operations) == remove_count:
+            break
+    if len(evicted_operations) < remove_count:
         raise TaskStoreValidationError("operation history cannot retain all active records")
-    evicted = {item.operation_id for item in removable[:remove_count]}
+    evicted = {item.operation_id for item in evicted_operations}
     retained_operations = tuple(item for item in operations if item.operation_id not in evicted)
     retained_attempts = tuple(item for item in attempts if item.operation_id not in evicted)
     expired = list(snapshot.expired_operation_ids)
-    for operation_id in (item.operation_id for item in removable[:remove_count]):
+    recovery = list(retained_recovery)
+    for operation_id in (item.operation_id for item in evicted_operations):
         if operation_id not in expired:
             expired.append(operation_id)
-    # Exact expiry tombstones stay bounded by the snapshot byte limit instead
-    # of being silently discarded with the retained operation records.
-    return retained_operations, retained_attempts, tuple(expired)
+    for operation in evicted_operations:
+        if operation.operation_id in task_recovery_ids:
+            if len(recovery) >= limits.max_operation_history:
+                raise TaskStoreValidationError(
+                    "recovery operation history exceeds its bound"
+                )
+            recovery.append(operation)
+    return retained_operations, retained_attempts, tuple(expired), tuple(recovery)
 
 
 def _refresh_transition_budget_evidence(
@@ -5113,28 +5291,54 @@ def _candidate_snapshot(
     budget: BudgetSnapshot | None = None,
     next_operation_sequence: int | None = None,
     expired_operation_ids: tuple[OperationId, ...] | None = None,
+    recovery_operations: tuple[OperationRecord, ...] | None = None,
     limits: TaskStoreLimits,
 ) -> TaskStoreSnapshot:
+    resolved_tasks = current.tasks if tasks is None else tasks
     retained_operations = current.operations if operations is None else operations
     retained_attempts = current.attempts if attempts is None else attempts
+    retained_recovery_operations = (
+        current.recovery_operations
+        if recovery_operations is None
+        else recovery_operations
+    )
     (
         retained_operations,
         retained_attempts,
         retained_expired,
+        retained_recovery_operations,
     ) = _prune_history(
         current,
         retained_operations,
         retained_attempts,
+        resolved_tasks,
+        retained_recovery_operations,
         limits=limits,
     )
-    resolved_tasks = current.tasks if tasks is None else tasks
     newly_expired = set(retained_expired).difference(current.expired_operation_ids)
+    recovery_ids = {
+        item.operation_id for item in retained_recovery_operations
+    }
+    dropped_recovery_ids = {
+        item.operation_id for item in current.recovery_operations
+    }.difference(recovery_ids)
+    if dropped_recovery_ids:
+        resolved_tasks = tuple(
+            replace(item, transition_evidence=None)
+            if (
+                item.transition_evidence is not None
+                and item.transition_evidence.operation_id in dropped_recovery_ids
+            )
+            else item
+            for item in resolved_tasks
+        )
     if newly_expired:
         resolved_tasks = tuple(
             replace(item, transition_evidence=None)
             if (
                 item.transition_evidence is not None
                 and item.transition_evidence.operation_id in newly_expired
+                and item.transition_evidence.operation_id not in recovery_ids
             )
             else item
             for item in resolved_tasks
@@ -5159,6 +5363,7 @@ def _candidate_snapshot(
             else expired_operation_ids
             + tuple(item for item in retained_expired if item not in expired_operation_ids)
         ),
+        recovery_operations=retained_recovery_operations,
     )
 
 
@@ -5180,7 +5385,56 @@ def _find_operation_for_task(
     operation_id = _coerce_operation_id(operation_id)
     if task.current_operation_id != operation_id:
         raise TaskStoreIdentityError("operation is not the current task operation")
-    return snapshot.operation(operation_id)
+    return _operation_for_control_plane(snapshot, operation_id)
+
+
+def _operation_for_control_plane(
+    snapshot: TaskStoreSnapshot,
+    operation_id: OperationId,
+) -> OperationRecord:
+    requested = _coerce_operation_id(operation_id)
+    for operation in snapshot.operations + snapshot.recovery_operations:
+        if operation.operation_id == requested:
+            return operation
+    return snapshot.operation(requested)
+
+
+def _has_unresolved_recovery_evidence(
+    snapshot: TaskStoreSnapshot,
+    task: TaskSnapshot,
+) -> bool:
+    operation_id = task.current_operation_id
+    if operation_id is None:
+        return False
+    operation = next(
+        (
+            item
+            for item in snapshot.operations + snapshot.recovery_operations
+            if item.operation_id == operation_id
+            and item.task_identity == task.identity
+        ),
+        None,
+    )
+    if operation is None:
+        return False
+    unresolved = any(
+        reservation.operation_id == operation_id
+        and reservation.state is BudgetReservationState.UNRESOLVED
+        for reservation in snapshot.budget.reservations
+    )
+    if not unresolved:
+        return False
+    outcome = operation.outcome
+    return not (
+        operation.status is OperationStatus.BLOCKED
+        and (
+            task.task.spec.operation_kind == "workflow"
+            or task.task.spec.executor_ref == "workflow"
+        )
+        and outcome is not None
+        and outcome.reason_code == "workflow_interrupted"
+        and outcome.state_owner_outcome is StateOwnerOutcome.INTERRUPTED
+    )
 
 
 def _validate_transition_evidence_against_snapshot(
@@ -5934,6 +6188,14 @@ def _apply_task_transition(
         )
     except (TypeError, ValueError) as exc:
         raise TaskStoreValidationError("task transition status or reason is invalid") from exc
+    if (
+        task.status is TaskStatus.BLOCKED
+        and status is TaskStatus.READY
+        and _has_unresolved_recovery_evidence(current, task)
+    ):
+        raise TaskStoreConflictError(
+            "blocked task requires operation-bound recovery before explicit resolution"
+        )
     if (task.status, status) == (TaskStatus.PENDING, TaskStatus.READY):
         statuses = {item.task_id: item.status for item in current.tasks}
         readiness = evaluate_dependency_readiness(
@@ -6818,6 +7080,8 @@ def _validate_snapshot_limits(
         raise TaskStoreValidationError("operation history exceeds its bound")
     if len(snapshot.attempts) > limits.max_operation_history:
         raise TaskStoreValidationError("attempt history exceeds its bound")
+    if len(snapshot.recovery_operations) > limits.max_operation_history:
+        raise TaskStoreValidationError("recovery operation history exceeds its bound")
     if len(snapshot.budget.reservations) > limits.max_reservations:
         raise TaskStoreValidationError("budget reservation history exceeds its bound")
 
@@ -6827,7 +7091,7 @@ def _validate_snapshot_limits(
 
     def validate_safe_code(label: str, value: str | None, maximum: int) -> None:
         if value is not None:
-            _sanitized_diagnostic(label, value, maximum)
+            _trusted_diagnostic(label, value, maximum)
 
     def validate_outcome(label: str, outcome: OperationOutcome | None) -> None:
         if outcome is None:
@@ -6842,13 +7106,20 @@ def _validate_snapshot_limits(
             outcome.error_category,
             limits.max_error_category_characters,
         )
-        _sanitized_diagnostic(
+        _trusted_diagnostic(
             f"{label} diagnostic",
             outcome.diagnostic,
             limits.max_diagnostic_characters,
         )
 
     for task in snapshot.tasks:
+        if task.task.spec.executor_ref == "session" or task.task.spec.operation_kind == "session":
+            try:
+                validate_task_input_boundary(task.task.spec)
+            except TaskValidationError as exc:
+                raise TaskStoreValidationError(
+                    "task input violates the durable control-plane boundary"
+                ) from exc
         if task.current_operation_id is not None:
             _bounded_text(
                 "task current operation ID",
@@ -6866,13 +7137,13 @@ def _validate_snapshot_limits(
             task.last_error_category,
             limits.max_error_category_characters,
         )
-        _sanitized_diagnostic(
+        _trusted_diagnostic(
             "task diagnostic",
             task.last_diagnostic,
             limits.max_diagnostic_characters,
         )
 
-    for operation in snapshot.operations:
+    for operation in snapshot.operations + snapshot.recovery_operations:
         _bounded_text(
             "operation ID",
             operation.operation_id.value,
@@ -8323,6 +8594,20 @@ _SQLITE_TABLE_SHAPES: Final[
         ),
     ),
     (
+        "task_recovery_operations",
+        (
+            ("plan_id", "TEXT", 1, 1),
+            ("plan_revision", "INTEGER", 1, 2),
+            ("operation_id", "TEXT", 1, 3),
+            ("task_id", "TEXT", 1, 0),
+            ("status", "TEXT", 1, 0),
+            ("operation_revision", "INTEGER", 1, 0),
+            ("submitted_sequence", "INTEGER", 1, 0),
+            ("operation_json", "TEXT", 1, 0),
+            ("schema_version", "INTEGER", 1, 0),
+        ),
+    ),
+    (
         "task_attempts",
         (
             ("plan_id", "TEXT", 1, 1),
@@ -8407,6 +8692,22 @@ def _initialize_sqlite_schema(connection: sqlite3.Connection) -> None:
         """,
         """
         CREATE TABLE IF NOT EXISTS task_operations (
+            plan_id TEXT NOT NULL,
+            plan_revision INTEGER NOT NULL,
+            operation_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            operation_revision INTEGER NOT NULL CHECK (operation_revision >= 0),
+            submitted_sequence INTEGER NOT NULL CHECK (submitted_sequence >= 1),
+            operation_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, plan_revision, operation_id),
+            FOREIGN KEY (plan_id, plan_revision)
+                REFERENCES task_plans(plan_id, plan_revision) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_recovery_operations (
             plan_id TEXT NOT NULL,
             plan_revision INTEGER NOT NULL,
             operation_id TEXT NOT NULL,
@@ -8627,6 +8928,63 @@ def _replace_initial_planning_budget(
         raise TaskStoreCorruptError("initial planning budget row disappeared")
 
 
+def _load_sqlite_operation_records(
+    connection: sqlite3.Connection,
+    table_name: str,
+    scope: PlanRevisionId,
+    *,
+    limits: TaskStoreLimits,
+    label: str,
+) -> list[OperationRecord]:
+    rows = connection.execute(
+        f"""
+        SELECT * FROM {table_name}
+        WHERE plan_id = ? AND plan_revision = ?
+        ORDER BY submitted_sequence
+        LIMIT ?
+        """,
+        (
+            scope.plan_id.value,
+            scope.revision,
+            limits.max_operation_history + 1,
+        ),
+    ).fetchall()
+    if len(rows) > limits.max_operation_history:
+        raise TaskStoreCorruptError(f"{label} history exceeds its configured bound")
+    operations: list[OperationRecord] = []
+    for row in rows:
+        _row_schema_version(row, label)
+        _row_scope_matches(row, scope, label=label)
+        try:
+            operation = OperationRecord.from_dict(
+                _json_loads(
+                    row["operation_json"],
+                    label,
+                    maximum_bytes=limits.max_snapshot_json_bytes,
+                )
+            )
+        except TaskStoreIdentityError:
+            raise
+        except TaskStoreError:
+            raise
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError(f"{label} row is invalid") from exc
+        try:
+            if (
+                operation.task_identity.plan_revision_id != scope
+                or operation.operation_id.value != row["operation_id"]
+                or operation.task_id.value != row["task_id"]
+                or operation.status.value != row["status"]
+                or operation.operation_revision != row["operation_revision"]
+                or operation.submitted_sequence != row["submitted_sequence"]
+            ):
+                raise TaskStoreIdentityError(f"{label} row does not match its primary key")
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise TaskStoreCorruptError(f"{label} row columns are malformed") from exc
+        operations.append(operation)
+    return operations
+
+
 def _load_sqlite_snapshot(
     connection: sqlite3.Connection,
     scope: PlanRevisionId,
@@ -8732,52 +9090,20 @@ def _load_sqlite_snapshot(
             raise TaskStoreCorruptError("task row columns are malformed") from exc
         tasks.append(task)
 
-    operation_rows = connection.execute(
-        """
-        SELECT * FROM task_operations
-        WHERE plan_id = ? AND plan_revision = ?
-        ORDER BY submitted_sequence
-        LIMIT ?
-        """,
-        (
-            scope.plan_id.value,
-            scope.revision,
-            limits.max_operation_history + 1,
-        ),
-    ).fetchall()
-    if len(operation_rows) > limits.max_operation_history:
-        raise TaskStoreCorruptError("operation history exceeds its configured bound")
-    operations: list[OperationRecord] = []
-    for row in operation_rows:
-        _row_schema_version(row, "operation")
-        _row_scope_matches(row, scope, label="operation")
-        try:
-            operation = OperationRecord.from_dict(
-                _json_loads(
-                    row["operation_json"],
-                    "operation",
-                    maximum_bytes=limits.max_snapshot_json_bytes,
-                )
-            )
-        except TaskStoreIdentityError:
-            raise
-        except TaskStoreError:
-            raise
-        except (IndexError, KeyError, TypeError, ValueError) as exc:
-            raise TaskStoreCorruptError("operation row is invalid") from exc
-        try:
-            if (
-                operation.task_identity.plan_revision_id != scope
-                or operation.operation_id.value != row["operation_id"]
-                or operation.task_id.value != row["task_id"]
-                or operation.status.value != row["status"]
-                or operation.operation_revision != row["operation_revision"]
-                or operation.submitted_sequence != row["submitted_sequence"]
-            ):
-                raise TaskStoreIdentityError("operation row does not match its primary key")
-        except (IndexError, KeyError, TypeError, ValueError) as exc:
-            raise TaskStoreCorruptError("operation row columns are malformed") from exc
-        operations.append(operation)
+    operations = _load_sqlite_operation_records(
+        connection,
+        "task_operations",
+        scope,
+        limits=limits,
+        label="operation",
+    )
+    recovery_operations = _load_sqlite_operation_records(
+        connection,
+        "task_recovery_operations",
+        scope,
+        limits=limits,
+        label="recovery operation",
+    )
 
     attempt_rows = connection.execute(
         """
@@ -8888,6 +9214,7 @@ def _load_sqlite_snapshot(
             revision=snapshot_revision,
             next_operation_sequence=next_operation_sequence,
             expired_operation_ids=tuple(expired_ids),
+            recovery_operations=tuple(recovery_operations),
         )
         _validate_snapshot_limits(snapshot, limits)
         return snapshot
@@ -8934,6 +9261,10 @@ def _write_sqlite_snapshot(
     )
     connection.execute(
         "DELETE FROM task_operations WHERE plan_id = ? AND plan_revision = ?",
+        (scope.plan_id.value, scope.revision),
+    )
+    connection.execute(
+        "DELETE FROM task_recovery_operations WHERE plan_id = ? AND plan_revision = ?",
         (scope.plan_id.value, scope.revision),
     )
     connection.execute(
@@ -8997,6 +9328,27 @@ def _write_sqlite_snapshot(
                 operation_item.operation_revision,
                 operation_item.submitted_sequence,
                 _json_dumps(operation_item.to_dict(), "operation record"),
+                TASK_SNAPSHOT_SCHEMA_VERSION,
+            ),
+        )
+    for operation_item in snapshot.recovery_operations:
+        connection.execute(
+            """
+            INSERT INTO task_recovery_operations(
+                plan_id, plan_revision, operation_id, task_id, status,
+                operation_revision, submitted_sequence, operation_json, schema_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope.plan_id.value,
+                scope.revision,
+                operation_item.operation_id.value,
+                operation_item.task_id.value,
+                operation_item.status.value,
+                operation_item.operation_revision,
+                operation_item.submitted_sequence,
+                _json_dumps(operation_item.to_dict(), "recovery operation record"),
                 TASK_SNAPSHOT_SCHEMA_VERSION,
             ),
         )
@@ -9362,5 +9714,6 @@ __all__ = [
     "UsageMeasurement",
     "UsageMeter",
     "ProviderReportedUsageMeter",
+    "validate_public_diagnostic",
     "classify_stale_recovery",
 ]

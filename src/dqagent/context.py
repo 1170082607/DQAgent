@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -39,6 +40,8 @@ from dqagent.transcript import (
     split_turns,
     validate_complete_transcript,
 )
+
+_MAX_RETRIEVAL_CANDIDATE_COUNT = 32_768
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,7 +435,12 @@ class ContextWindow:
     memory_projection: MemoryProjectionEvidence | None = None
     repository_projection: RepositoryProjectionEvidence | None = None
 
-    def event_attributes(self) -> Mapping[str, object]:
+    def event_attributes(
+        self,
+        *,
+        include_retrieval_query: bool = True,
+        include_retrieval_metadata: bool = True,
+    ) -> Mapping[str, object]:
         summary = self.summary
         attributes: dict[str, object] = {
             "estimated_characters": self.estimated_characters,
@@ -440,24 +448,6 @@ class ContextWindow:
             "retained_turns": self.retained_turns,
             "omitted_turns": self.omitted_turns,
             "knowledge_keys": list(self.knowledge_keys),
-            "retrieval_query": self.retrieval.query if self.retrieval else None,
-            "retrieved_chunk_count": len(self.retrieval.chunks) if self.retrieval else 0,
-            "retrieved_chunk_ids": (
-                [item.chunk.chunk_id for item in self.retrieval.chunks]
-                if self.retrieval
-                else []
-            ),
-            "retrieval_scores": (
-                [item.score for item in self.retrieval.chunks]
-                if self.retrieval
-                else []
-            ),
-            "retriever_identity": (
-                self.retrieval.retriever_identity if self.retrieval else None
-            ),
-            "retrieval_candidate_count": (
-                self.retrieval.candidate_count if self.retrieval else None
-            ),
             "summary_method": summary.method.value if summary else None,
             "summary_source_digest": summary.source_digest if summary else None,
             "summary_source_item_count": summary.source_item_count if summary else 0,
@@ -470,6 +460,45 @@ class ContextWindow:
             "summary_source_turns": summary.summary_source_turns if summary else 0,
             "summary_omitted_turns": summary.summary_omitted_turns if summary else 0,
         }
+        if self.retrieval is None:
+            attributes["retrieval_query"] = None
+        elif include_retrieval_query:
+            attributes["retrieval_query"] = self.retrieval.query
+        else:
+            attributes.update(
+                {
+                    "retrieval_query_digest": hashlib.sha256(
+                        self.retrieval.query.encode("utf-8")
+                    ).hexdigest(),
+                    "retrieval_query_characters": len(self.retrieval.query),
+                }
+            )
+        if include_retrieval_metadata:
+            attributes.update(
+                {
+                    "retrieved_chunk_count": (
+                        len(self.retrieval.chunks) if self.retrieval else 0
+                    ),
+                    "retrieved_chunk_ids": (
+                        [item.chunk.chunk_id for item in self.retrieval.chunks]
+                        if self.retrieval
+                        else []
+                    ),
+                    "retrieval_scores": (
+                        [item.score for item in self.retrieval.chunks]
+                        if self.retrieval
+                        else []
+                    ),
+                    "retriever_identity": (
+                        self.retrieval.retriever_identity if self.retrieval else None
+                    ),
+                    "retrieval_candidate_count": (
+                        self.retrieval.candidate_count if self.retrieval else None
+                    ),
+                }
+            )
+        else:
+            attributes.update(safe_retrieval_event_attributes(self.retrieval))
         projection = self.memory_projection
         if projection is not None:
             attributes.update(
@@ -495,6 +524,70 @@ class ContextWindow:
         if repository_projection is not None:
             attributes.update(repository_projection.event_attributes())
         return MappingProxyType(attributes)
+
+
+def safe_retrieval_event_attributes(
+    retrieval: RetrievalResult | None,
+    *,
+    candidate_count_key: str = "retrieval_candidate_count",
+) -> dict[str, object]:
+    """Project untrusted retrieval provenance into bounded event attributes."""
+
+    attributes: dict[str, object]
+    if retrieval is None:
+        attributes = {
+            "retrieved_chunk_count": 0,
+            "retrieved_chunk_ids_digest": None,
+            "retrieved_document_ids_digest": None,
+            "retrieved_sources_digest": None,
+            "retrieval_score_count": 0,
+            "retrieval_score_min": None,
+            "retrieval_score_max": None,
+            "retriever_identity_digest": None,
+            "retriever_identity_present": False,
+        }
+        return attributes
+
+    scores = [
+        float(item.score)
+        for item in retrieval.chunks
+        if isinstance(item.score, (int, float))
+        and not isinstance(item.score, bool)
+        and math.isfinite(item.score)
+    ]
+    attributes = {
+        "retrieved_chunk_count": len(retrieval.chunks),
+        "retrieved_chunk_ids_digest": _digest_text_sequence(
+            item.chunk.chunk_id for item in retrieval.chunks
+        ),
+        "retrieved_document_ids_digest": _digest_text_sequence(
+            item.chunk.document_id for item in retrieval.chunks
+        ),
+        "retrieved_sources_digest": _digest_text_sequence(
+            item.chunk.source for item in retrieval.chunks
+        ),
+        "retrieval_score_count": len(retrieval.chunks),
+        "retrieval_score_min": min(scores) if scores else None,
+        "retrieval_score_max": max(scores) if scores else None,
+        "retriever_identity_digest": (
+            hashlib.sha256(retrieval.retriever_identity.encode("utf-8")).hexdigest()
+            if retrieval.retriever_identity is not None
+            else None
+        ),
+        "retriever_identity_present": retrieval.retriever_identity is not None,
+    }
+    candidate_count = retrieval.candidate_count
+    if (
+        type(candidate_count) is int
+        and 0 <= candidate_count <= _MAX_RETRIEVAL_CANDIDATE_COUNT
+    ):
+        attributes[candidate_count_key] = candidate_count
+    return attributes
+
+
+def _digest_text_sequence(values: Iterable[str]) -> str:
+    serialized = json.dumps(tuple(values), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 class ContextBuilder:
