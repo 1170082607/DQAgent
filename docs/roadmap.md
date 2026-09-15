@@ -321,6 +321,17 @@ guarantees.
 
 **Outcome:** Delegate only work that benefits from isolation or parallel ownership.
 
+The proposed architecture decision is [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md),
+and the design-only implementation contract is in the
+[Phase 12 Detailed Design](phase-12-detailed-design.md). These documents preserve the
+`Planned` status and do not authorize implementation or claim multi-agent readiness.
+
+The bounded starting point is one parent-to-one-child local delegation. The child is represented
+by a separate one-task plan/operation linked through the coordination boundary; an in-flight parent
+plan is not dynamically replanned. The detailed design defines a compressed T0-T5 implementation
+order. Mutable workspace isolation is a triggered extension only when T0 freezes a concrete
+parallel-coding use case.
+
 - Start with a subagent call that has an explicit input contract and isolated context.
 - Add durable task ownership, result envelopes, asynchronous mailboxes, and cancellation
   propagation.

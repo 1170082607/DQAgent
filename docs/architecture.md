@@ -32,6 +32,12 @@ documentation reconciliation, and pinned source-reading comparison. The evaluato
 bounded predicates and does not add a second task state machine, scheduler, planner validator, or
 agent loop. The T11 Closure Review completed the evidence lifecycle for this bounded scope.
 Live-model quality comparison and later checkpoints remain outside this implementation.
+Phase 12 has a proposed ADR and design-only coordination contract, but no Phase 12 implementation
+is described or authorized by this document. The proposed minimum boundary is one local
+parent-to-one-child delegation: a separate child plan/operation is linked through coordination
+metadata, while `TaskStore` remains the child task truth and the parent plan is not dynamically
+replanned. Mailbox, cancellation, aggregation, and mutable workspace details remain design-only
+until a separate Phase 12 readiness decision authorizes their implementation.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -1118,6 +1124,7 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 9 Coding Harness Comparison](learning/phase-9-coding-harness-comparison.md)
 - [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
 - [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
+- [Phase 12 Detailed Design](phase-12-detailed-design.md)
 - [Phase 10 Closure Record](learning/phase-10-closure.md)
 - [Phase 11 Closure Record](learning/phase-11-closure.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)
@@ -1126,3 +1133,5 @@ nondeterminism make it an unsuitable correctness gate.
 - [ADR-0012: Separate Workspace Containment from Process Isolation](adr/0012-separate-workspace-containment-from-process-isolation.md)
 - [ADR-0013: Load Repository Resources and Skills Through Context](adr/0013-load-repository-resources-through-context.md)
 - [ADR-0014: Integrate MCP Tools Through a Governed Client](adr/0014-integrate-mcp-tools-through-governed-client.md)
+- [ADR-0015: Coordinate Long-Running Work Through a Durable Task Graph](adr/0015-coordinate-long-running-work-through-a-durable-task-graph.md)
+- [ADR-0016: Coordinate Multi-Agent Work Through Explicit Delegation Contracts](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md)

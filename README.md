@@ -15,6 +15,8 @@ production-path deterministic task evaluator with a 15-case representative basel
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state,
 distributed, rollback, exactly-once, durable-notification, or host/process isolation readiness.
 Phase 12 remains planned and is not authorized by Phase 11 closure.
+The design-only Phase 12 contract starts with one local parent-to-one-child delegation and does not
+claim distributed coordination, process/host isolation, or production readiness.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -534,6 +536,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Phase 11 Closure Record](docs/learning/phase-11-closure.md)
 - [Phase 11 Detailed Design](docs/phase-11-detailed-design.md)
 - [Phase 11 Planning and Task Comparison](docs/learning/phase-11-planning-task-comparison.md)
+- [Phase 12 Detailed Design](docs/phase-12-detailed-design.md)
 - [Behavioral Evaluations](evaluations/README.md)
 
 ## License
