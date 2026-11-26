@@ -166,11 +166,10 @@ may include selected task facts, repository resources, retrieval results, memory
 artifacts only when the trusted coordinator explicitly admits them. It carries source identity,
 authority classification, limits, and a digest.
 
-A child worker gets a new run identity and a worker-owned `RunCoordinator` lifecycle. The
-`DelegationOperationExecutor` creates the fresh worker context and bridges parent cancellation
-through an explicit coordinator-owned signal. A child run is not represented by a persisted parent
-`RunContext`, a reused parent `run_id`, or a live parent application. The outer Phase 11 operation
-run and the inner worker/agent run are separate identities with one owner for each lifecycle.
+A child worker gets a new run identity. `DelegationOperationExecutor` owns its `RunCoordinator`
+lifecycle, creates the fresh worker context, and bridges parent cancellation through an explicit
+coordinator-owned signal. A model adapter uses `AgentRuntime.execute()` inside that worker scope.
+The Phase 11 scheduler owns the operation run. Each lifecycle emits its own terminal evidence.
 
 The child does not inherit the parent's live transcript, active context, policy, approval, secrets,
 or workspace by default. A parent may project bounded data into the assignment; projection is
@@ -241,10 +240,10 @@ delegation identity, assignment identity, fence, observation completeness, budge
 and required artifacts match the trusted contract. A child may return a successful model response
 and still produce `rejected`, `partial`, or `recovery_required` coordination evidence.
 
-Result validation does not select a task transition. It produces a normalized evidence decision
-that the existing `TaskService` maps to `OperationOutcome`, `TaskStatus`, and the legal
-`TaskStore` mutation. A result with unresolved effect, observation, budget, or workspace evidence
-cannot become clean success merely because its summary is plausible.
+The executor normalizes validated evidence into `OperationOutcome`. `TaskService` selects the
+task status and transition reason, and `TaskStore` fences the terminal commit and settles the task
+budget. Parent aggregation requires a confirmed child commit and complete matching coordination
+evidence.
 
 ### 9. Compare local and cross-process coordination before adopting A2A
 

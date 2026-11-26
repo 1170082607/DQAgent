@@ -1,10 +1,12 @@
 """Execution context shared across one agent run."""
 
+import logging
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from threading import Event, RLock
+from threading import Event, RLock, Thread
 from types import MappingProxyType
 from typing import TypeVar
 from uuid import uuid4
@@ -12,6 +14,7 @@ from uuid import uuid4
 from dqagent.errors import RunCancelledError, RunDeadlineExceededError
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 class RunContext:
@@ -51,6 +54,7 @@ class RunContext:
         self._cancelled = Event()
         self._cancel_lock: RLock = _parent._cancel_lock if _parent is not None else RLock()
         self._cancel_reason: str | None = None
+        self._cancel_observers: dict[object, Callable[[], None]] = {}
 
     @property
     def elapsed_seconds(self) -> float:
@@ -74,8 +78,8 @@ class RunContext:
             return self._cancel_reason
         return self._parent.cancel_reason if self._parent is not None else None
 
-    def cancel(self, reason: str = "run cancelled") -> bool:
-        """Request cancellation and return whether this call won the race."""
+    def cancel(self, reason: str = "run cancelled", *, notify_in_background: bool = False) -> bool:
+        """Record cancellation once and return whether this call won the race."""
         resolved_reason = reason.strip()
         if not resolved_reason:
             raise ValueError("cancellation reason must not be empty")
@@ -84,7 +88,50 @@ class RunContext:
                 return False
             self._cancel_reason = resolved_reason
             self._cancelled.set()
-            return True
+            observers = tuple(self._cancel_observers.values())
+            self._cancel_observers.clear()
+        if notify_in_background and observers:
+            try:
+                Thread(
+                    target=self._notify_cancellations,
+                    args=(observers,),
+                    name="dqagent-cancel-observers",
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                logger.warning("execution cancellation observers could not be started")
+        else:
+            self._notify_cancellations(observers)
+        return True
+
+    @contextmanager
+    def on_cancel(self, observer: Callable[[], None]) -> Iterator[None]:
+        """Observe explicit cancellation. Replay prior cancellation on the registering thread."""
+        token = object()
+        with self._cancel_lock:
+            cancelled = self._cancelled.is_set()
+            if not cancelled:
+                self._cancel_observers[token] = observer
+        try:
+            if cancelled:
+                self._notify_cancellation(observer)
+            yield
+        finally:
+            with self._cancel_lock:
+                self._cancel_observers.pop(token, None)
+
+    @staticmethod
+    def _notify_cancellations(observers: tuple[Callable[[], None], ...]) -> None:
+        for observer in observers:
+            RunContext._notify_cancellation(observer)
+
+    @staticmethod
+    def _notify_cancellation(observer: Callable[[], None]) -> None:
+        try:
+            observer()
+        except BaseException:
+            # Observer failures must not escape cancellation or expose worker data.
+            logger.warning("execution cancellation observer failed")
 
     def check_active(self) -> None:
         with self._cancel_lock:

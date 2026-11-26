@@ -4849,6 +4849,18 @@ class TaskStore(Protocol):
         fencing_generation: int,
     ) -> OperationRecord: ...
 
+    def require_running_claim(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        owner_id: str,
+        fencing_generation: int,
+        attempt_number: int,
+    ) -> TaskSnapshot:
+        """Read the exact active claim using the store clock without renewing its lease."""
+        ...
+
     def renew_lease(
         self,
         identity: TaskIdentity,
@@ -7826,6 +7838,36 @@ class _TaskStoreOperations:
     ) -> OperationRecord:
         scope = _canonical_plan_revision_id(plan_revision_id)
         return self.load_snapshot(scope).operation(operation_id)
+
+    def require_running_claim(
+        self,
+        identity: TaskIdentity,
+        operation_id: OperationId,
+        *,
+        owner_id: str,
+        fencing_generation: int,
+        attempt_number: int,
+    ) -> TaskSnapshot:
+        identity = _canonical_task_identity(identity)
+        attempt_number = _require_int("attempt number", attempt_number, minimum=1)
+        snapshot = self.load_snapshot(identity.plan_revision_id)
+        task = _find_task(snapshot, identity)
+        operation = _find_operation_for_task(snapshot, task, operation_id)
+        _require_owner_and_fence(
+            task, operation, owner_id=owner_id, fencing_generation=fencing_generation
+        )
+        _require_active_lease(task, operation, now=_clock_now(self._clock))
+        if operation.status is not OperationStatus.RUNNING:
+            raise TaskLeaseError("the claimed operation has not started")
+        if operation.attempt_number != attempt_number:
+            raise TaskFenceConflictError("operation attempt is no longer current")
+        if operation.reservation_id is None:
+            raise TaskStoreCorruptError("operation is missing its budget reservation")
+        if snapshot.budget.reservation(operation.reservation_id).state is not (
+            BudgetReservationState.RESERVED
+        ):
+            raise TaskBudgetError("running claim has no reserved operation budget")
+        return task
 
     def poll_operation(
         self,

@@ -183,8 +183,9 @@ atomic transaction. A remote implementation must expose every non-atomic window.
 | `WorkspaceLeaseId` | Exclusive mutable-workspace allocation | Parent task ownership |
 
 Every externally visible record carries only bounded, content-safe projections of these identities.
-Raw provider objects, open file handles, `RunContext` instances, live stores, and application
-objects never cross the worker boundary.
+Raw provider objects, open file handles, parent or operation `RunContext` instances, live stores,
+and parent application objects never cross the worker boundary. The local worker receives only
+its own execution scope.
 
 ### 3.2 Parent-child data flow
 
@@ -205,7 +206,7 @@ trusted admission: bounds, capability, budget, depth, policy, workspace mode
         +--> assignment envelope
         |
         v
-AgentDispatcher -> AgentWorker -> fresh child run
+DelegationOperationExecutor -> AgentWorker -> fresh child run
         |                               |
         |                               +--> bounded mailbox messages
         |                               +--> child artifacts and workspace diff
@@ -305,9 +306,23 @@ does not receive the parent `TaskStore`, coordinator mutation methods, or live p
 Parent cancellation is bridged by an explicit coordinator signal; `RunContext.child()` is not used
 as a durable identity boundary.
 
-The adapter returns one bounded result envelope and must not select a parent or child task
-transition. The existing `TaskService` maps normalized operation evidence to the legal
-`TaskStore` mutation.
+`OperationExecutor.execute(attempt, context)` still returns `OperationOutcome`. The child
+`TaskSpec.input` is empty, and the delegation executor reference is installed only by trusted
+composition. The bridge looks up the ready link by `attempt.identity` and
+`attempt.operation.operation_id`, checks the registered executor, live lease, owner, fence and
+attempt number, then records the immutable attempt projection under that exact key. Missing,
+foreign, corrupt, oversized, expired, or already-dispatched bindings fail before worker invocation.
+The worker receives the projection, while the bridge validates its envelope and normalizes it as
+specified in [Section 5.1](#51-agentresultenvelope).
+
+The bridge owns one fresh worker `RunCoordinator.execute()` and, for a model-backed worker,
+invokes `AgentRuntime.execute(scope=...)` inside it. The scheduler owns the separate operation
+run and still commits its outcome. The bridge correlates the IDs through bounded metadata and
+checks the worker's cancellation signal before invocation and at result handoff. Its worker
+deadline is bounded by the assignment and remaining parent/operation deadlines. Worker context
+registration and signal replay must cover cancellation racing with registration. Registration
+is removed at worker exit. A signal or deadline that interrupts evidence handoff preserves
+staged evidence and falls back to Phase 11's conservative recovery semantics.
 
 ## 5. Result Envelope and Artifact Contract
 
@@ -338,20 +353,27 @@ A result is not accepted merely because a success status appears in worker outpu
 checks artifact ownership, validates schema and size, cross-checks workspace/effect evidence, and
 rejects stale fencing generations.
 
-The validator produces evidence for the existing task-control policy:
+The validator checks identity, schema, and evidence. The bridge normalizes the validated evidence
+below. The scheduler passes the outcome to `TaskService.terminal_commit()`, which selects the
+task status and `TaskTransitionReason` and calls the fenced `TaskStore.terminal_commit()`.
 
-| Envelope evidence | Normalized operation/task decision |
-| --- | --- |
-| `succeeded` with complete observation, safe retry state, settled budget, and no possible effect | `OperationStatus.SUCCEEDED` and `TaskStatus.SUCCEEDED` through `TaskService` |
-| `succeeded` with unresolved effect, observation, budget, or workspace evidence | `OperationStatus.SUCCEEDED` with `TaskStatus.BLOCKED` |
-| `failed` with complete no-effect evidence | `OperationStatus.FAILED` and `TaskStatus.FAILED` |
-| `failed`, `partial`, or `rejected` with possible/unknown effect | normalized recovery-required outcome and `TaskStatus.BLOCKED` |
-| `cancelled` with proven no effect | `OperationStatus.CANCELLED` and `TaskStatus.CANCELLED` |
-| `cancelled` without proven no effect | normalized recovery-required outcome and `TaskStatus.BLOCKED` |
-| foreign, duplicate, or stale-fence envelope | observation/rejection only; never a current task transition |
+| Evidence in priority order | `OperationStatus` submitted | Expected `TaskStatus` and `TaskTransitionReason` |
+| --- | --- | --- |
+| Foreign identity, stale fence, or already-settled attempt | None | Retain bounded observation or replay the stored acknowledgement for an exact duplicate. No terminal mutation or budget settlement. |
+| Current attempt with a conflicting digest, malformed result after invocation, `recovery_required`, or unresolved effect, observation, usage, or required workspace evidence | `BLOCKED` with trusted recovery evidence | `BLOCKED`, `RECOVERY_REQUIRED` |
+| Valid `succeeded` with complete result, admissible effect and usage, and clean-success evidence | `SUCCEEDED` | `SUCCEEDED`, `OPERATION_SUCCEEDED`, subject to atomic budget settlement |
+| `failed`, `partial`, or `rejected` with complete proven no-effect and known usage | `FAILED` | `FAILED`, `OPERATION_FAILED`. Partial artifacts remain diagnostic evidence. |
+| `cancelled` with complete proven no-effect and known usage | `CANCELLED` | `CANCELLED`, `CANCELLATION_OBSERVED` |
 
-`ResultValidator` does not become a second task policy. It supplies normalized evidence to
-`TaskService.terminal_commit()`, `recover_uncertain_operation()`, or explicit stale recovery.
+`accepted` is a dispatch observation. A worker returning it as a terminal result has returned
+malformed evidence. Proof of no effect comes from trusted execution evidence and satisfies the
+Phase 11 no-effect predicate. An invalid delivery by itself cannot affect an active task. If the
+trusted invocation ends without a valid result, its bridge produces a blocked outcome using the
+trusted facts available. Preserve explicit unknown usage and effect flags. `STALE` is produced by
+the store's lease-expiry or uncertain-commit path. The scheduler uses
+`TaskStore.recover_uncertain_operation()` if a terminal commit remains unconfirmed under the same
+owner and fence. Restart recovery uses `expire_lease()` and, when eligible, `recover_stale_task()`.
+Neither recovery call is driven by a late envelope.
 
 ### 5.2 Artifact references
 
@@ -484,41 +506,61 @@ The trusted coordinator admits a delegation in this order:
    and validate the trusted completion policy.
 3. Validate the objective, input artifacts, output schema, and prohibited authority fields.
 4. Resolve the trusted executor and worker capability.
-5. Create an idempotent `admission_intent` in `CoordinationStore`.
-6. Build and bind the context projection, then reserve only the existing Phase 11 budget
-   dimensions required by the child operation.
+5. Atomically hold the coordinator capacity and write the intent with the exact parent task,
+   parent operation and fence, request digest, and preallocated child plan/task, operation and
+   reservation IDs. The parent task has one logical child slot. The same request returns the
+   recorded intent and IDs. A different digest or parent attempt cannot take over that slot.
+6. Bind the immutable context projection and the child's Phase 11 budget limits to the intent.
 7. Allocate a read-only artifact scope or, for a frozen coding scope, an isolated workspace lease.
 8. Create a separate one-task child plan through `TaskApplication`/`TaskStore`.
-9. Persist the parent/child link and immutable assignment projection keyed by the exact child
-   task, operation, and fence.
-10. Mark the admission intent `ready` and append the bounded assignment message.
+9. Compare the canonical child plan and budget limits with the intent, then persist the ready
+   link and immutable assignment inputs. In T2 the same coordination transaction appends the
+   assignment message. The message carries the preallocated operation identity. The fence and
+   attempt-specific assignment are bound after claim.
+10. Submit the child through the private child scheduler, passing the preallocated operation and
+    reservation IDs. The claim creates the operation reservation in the child plan.
 
 The local protocol does not claim one atomic transaction across `TaskStore`, `CoordinationStore`,
-filesystem allocation, artifact writes, and dispatch. A crash between steps leaves a durable
-intent for reconciliation. Reconciliation either completes the idempotent link, releases a
-pre-start reservation, quarantines an uncertain workspace, or marks the parent
-`recovery_required`. No worker starts before the intent is `ready`, and an incomplete intent
-cannot produce parent success.
+filesystem allocation, artifact writes, and dispatch. T2 reconciliation uses the following
+durable facts after opening both stores:
+
+| Last confirmed fact | Recovery action |
+| --- | --- |
+| Intent exists, child plan absent | Create the preallocated plan if the parent and request remain eligible. Otherwise release the pre-start coordination hold. |
+| Child plan exists, ready link absent | Read the same plan ID and compare its canonical graph and limits. Attach matching evidence once, or retain a conflict for recovery. Cancel an unused matching child through `TaskApplication` if the parent is no longer eligible. |
+| Ready link exists, submit response missing | Poll the preallocated operation. Submit only if the operation is absent and parent/child state still permits the first claim. The same operation ID, task revision and lease prevent a second claim. |
+| `ACCEPTED` or `RUNNING` operation exists | Use store lease state. Wait for a current owner or run Phase 11 expiry/recovery after lease expiry. Retain unknown usage and effect evidence for a started operation. |
+| Result staged, commit response missing | Compare the exact operation, attempt fence, and normalized outcome against durable task truth. Finalize the matching projection after confirmed settlement. Otherwise retain the staged record for recovery. |
+| Terminal task exists, result projection missing or conflicts | Rebuild from matching staged evidence if available. Prevent parent success if required evidence is still missing. |
+
+Every recovery step is idempotent by identity and observes parent cancellation and fencing
+before further dispatch. An uncertain workspace allocation, when enabled, is quarantined under
+its lease. Coordination evidence never confers a new task lease.
 
 ### 7.3 Claim and dispatch
 
 The local scheduler claims the child through the Phase 11 store:
 
-1. atomically claim the ready child task;
-2. obtain `OperationId`, lease owner, and fencing generation;
-3. create `AssignmentId` and immutable dispatch data;
-4. submit to the bound `DelegationOperationExecutor`;
-5. let that bridge load the assignment and create a fresh worker run context;
-6. commit `running` only when the adapter start boundary is known;
-7. renew the lease while the worker remains active;
-8. classify the returned envelope into existing operation evidence;
-9. commit terminal state through `TaskService` and `TaskStore`;
-10. persist the validated result projection or retain a recovery record if that write is not
-    observed;
-11. emit a bounded post-commit notification hint.
+1. `TaskApplication.submit()` ensures readiness, then the scheduler atomically claims the child
+   and obtains `OperationId`, lease owner, and fencing generation.
+2. The scheduler calls `start_operation()` before invoking the adapter, and renews the lease
+   while the adapter is active. `RUNNING` establishes operation start, which can precede worker
+   start.
+3. `DelegationOperationExecutor` verifies the ready link against the claimed attempt and binds
+   `AssignmentId`, worker run ID and the fence before invoking the worker.
+4. The bridge validates the envelope and stages its bounded digest and normalized evidence
+   under the assignment and fence before returning `OperationOutcome`.
+5. The scheduler commits the outcome through `TaskService` and `TaskStore`, then emits its
+   best-effort notification. The coordinator confirms the staged projection by polling for a
+   matching terminal commit and settled budget. T2 reconciles interrupted confirmation.
 
 The order must preserve the existing accepted/running/terminal crash-window semantics. A worker
 thread or process returning is not itself a durable terminal commit.
+
+The waiting parent and the child each have one local scheduler slot in trusted composition, using
+the same task store and distinct owner IDs. The child scheduler is private to the coordinator.
+This lets the parent wait for the child without holding the child's only slot. The parent keeps
+its own lease and returns one normalized outcome through its scheduler.
 
 ### 7.4 Late results and fencing
 
@@ -593,15 +635,17 @@ The consumer follows this sequence:
 2. validate recipient, delegation, assignment, schema, size, and expiry;
 3. check the idempotency record;
 4. if already processed, return the stored bounded processing result;
-5. apply only the admitted coordination operation through its existing owner;
+5. journal the intended action by message idempotency key, then reconcile or apply it through
+   its existing owner;
 6. record the processing result and acknowledgement in `CoordinationStore`;
 7. release the delivery lease;
 8. emit a best-effort delivery observation.
 
 A duplicate message can produce a duplicate observation, but it cannot create a second child
 assignment or bypass a task-store fence. Acknowledgement is not a cross-store atomic commit:
-when the task-store transition is not observed, the message remains recoverable and the parent
-cannot be marked successful.
+when the TaskStore response is lost, redelivery polls the exact operation or task and requires
+matching persisted evidence before acknowledgement. If eligibility is uncertain, retain the pending
+action for recovery. A message without an observed transition cannot produce parent success.
 
 ## 9. Cancellation, Timeouts, and Orphan Recovery
 
@@ -609,13 +653,15 @@ cannot be marked successful.
 
 Cancellation has two layers:
 
-1. a durable `CancellationRequest` in `CoordinationStore`, keyed by the
-   parent/delegation/assignment identity and a monotonic request epoch; and
+1. a durable `CancellationRequest` in `CoordinationStore`, keyed by the exact parent attempt
+   and a caller request ID with a monotonic parent cancellation epoch; and
 2. a best-effort signal to a local worker or transport endpoint.
 
-The Phase 11 lease and operation state remain the orphan trigger. Local v1 does not add a separate
-heartbeat service: after restart, the coordinator reloads active child links, lease state, and the
-latest cancellation/result observations before deciding whether an assignment is recoverable.
+The Phase 11 lease and operation state remain the orphan trigger. After restart, the coordinator
+reloads incomplete intents, active links, pending mailbox actions, lease state, and the latest
+cancellation and staged result observations before allowing new dispatch. A healthy unexpired
+lease remains with its current owner. Recovery never recreates a live worker context for that
+lease or infers worker observation from a recorded request.
 
 The coordinator records one of the following bounded observations:
 
@@ -633,14 +679,19 @@ leads to recovery-required/blocked semantics rather than a clean cancelled claim
 
 When a parent cancellation request is recorded:
 
-1. the coordinator persists the monotonic request epoch;
-2. it appends bounded cancellation requests to active child mailboxes;
-3. it signals local child contexts where supported;
-4. it closes or marks remote dispatches according to their declared transport capability;
-5. it waits only within the configured shutdown bound;
-6. it polls durable child state;
-7. it settles each child using its own effect and observation evidence;
-8. it aggregates the parent only after required children reach a legal terminal/recovery state.
+1. The coordination transaction deduplicates the caller request ID, increments the epoch for a
+   new request, and journals cancellation delivery for the known link. Dispatch checks the epoch
+   even if no assignment exists yet or the cancellation message has not been delivered.
+2. The bridge signals an active worker, or replays the request at registration. Before an
+   operation starts, use the existing task cancellation path. If the operation already started,
+   classify the worker's effect, observation, and usage evidence through its fenced outcome.
+3. Wait only within the shutdown bound, then poll and keep unresolved evidence if the child has
+   not settled. An expired running operation goes through `expire_lease()` and existing stale
+   recovery. A late envelope cannot promote it to success or imply a refund.
+4. Before the parent adapter returns its outcome, the coordinator records its completion
+   decision under the exact parent attempt and fence, conditional on the observed cancellation
+   epoch. If cancellation wins, the success decision is rejected. A later request is a terminal
+   race observation. TaskStore must still confirm the fenced parent commit.
 
 A child cannot cancel a sibling or clear the parent cancellation request.
 
@@ -661,7 +712,7 @@ Possible decisions:
 
 | Evidence | Decision |
 | --- | --- |
-| No start committed, no effect, safe retry | Cancel/release or create a new safe attempt |
+| No start committed, no effect, safe retry | Cancel/release. A new attempt requires a separately enabled retry policy. |
 | Start committed, no effect evidence, safe retry not proven | Block and retain unresolved evidence |
 | Effect may have occurred | Block for reconciliation; no automatic retry |
 | Complete validated result was durably committed | Ignore late worker absence for task correctness |
@@ -767,9 +818,16 @@ The deterministic aggregator:
 5. classifies each child as succeeded, failed, cancelled, partial, blocked, or unknown;
 6. evaluates the trusted completion policy;
 7. detects missing required children, duplicate identities, overlap, and unresolved usage;
-8. derives a bounded parent projection and proposed task transition;
-9. asks `TaskService`/`TaskStore` to commit the legal transition;
-10. persists the aggregation evidence after the terminal state is durable.
+8. derives a bounded parent projection and records its completion decision against the current
+   cancellation epoch as in [Section 9.2](#92-parent-to-child-propagation);
+9. returns a normalized outcome through the parent adapter and existing scheduler;
+10. confirms the parent projection only after observing the matching fenced terminal commit.
+
+For the one-child `all_required` policy, clean settled child success permits parent success.
+A clean required-child failure produces a failed parent outcome. A current cancellation request
+permits a cancelled outcome only if both parent and child have proven no effect and known usage.
+Missing, stale, conflicting, or unresolved evidence produces recovery-required when the outcome
+must be returned. Aggregation never mutates a child task or settles its budget.
 
 An LLM may help summarize succeeded child artifacts for a user-facing response, but the summary
 cannot change the aggregation decision.
@@ -836,8 +894,14 @@ trusted coordination capacity limits in local v1; they are not silently added to
 
 Because the child plan has a separate TaskStore scope, the parent-side fan-out/capacity
 reservation is owned by `CoordinationStore`, while model/attempt/token/cost settlement remains in
-the child plan's Phase 11 budget. Parent aggregation requires both reservations to be settled or
-explicitly unresolved; this does not create a second task budget state machine.
+the child plan's Phase 11 budget. Trusted admission fixes the child's budget before creating the
+plan, within the child allowance of the request. The parent and child allowances are configured
+so their sum stays within the request cap. Allowances are neither shared at runtime nor transferred
+between plans. Model-backed workers use the existing `TaskBudgetController` bound to the child
+operation, attempt, owner and fence before the first model request. The coordinator releases
+pre-start capacity only after confirming the worker could not start and settles active capacity
+against the exact child operation and retained records. The parent can report clean success only
+with confirmed child settlement and no unresolved evidence.
 
 Parent completion cannot discard an unresolved child reservation. A stale fence, worker crash, or
 uncertain terminal commit retains the reservation until explicit recovery.
@@ -989,21 +1053,23 @@ recovery authority.
 
 ### 16.1 Production-path boundary
 
-The Phase 12 evaluator must invoke `MultiAgentCoordinator` and its production composition. It may
-replace only bounded dependencies:
+The delegated evaluator invokes `MultiAgentCoordinator` through production composition. The
+representative suite uses real local SQLite task and coordination persistence for every ownership,
+mailbox, restart/recovery, cancellation, and result/usage settlement case. Store doubles are
+confined to unit tests outside that evidence. The evaluator may substitute only these inputs:
 
-- scripted workers;
-- deterministic clock and transport delivery fixtures; the local TaskStore and CoordinationStore
-  semantics remain production-owned for ownership/mailbox/recovery cases;
-- a disposable workspace provisioner only through the same bounded provisioner port and with the
-  existing `WorkspaceObserver` semantics;
-- controlled artifact content, not the result-validation or aggregation state machine;
-- fake usage meter with explicit provenance.
+| Boundary | Allowed substitution | Required production behavior |
+| --- | --- | --- |
+| Worker and model provider | Scripted worker or scripted model responses through the bounded worker port | Assignment binding, execution scope, result validation, and task terminal commit |
+| Clock and fault timing | Deterministic store clock, bounded barriers, injected interruption at a store boundary, and real reopen | Real lease checks, fences, transaction order, and recovery |
+| Mailbox delivery | Drop notification hints or replay, delay, or reorder delivery attempts | Real persisted messages, claims, idempotency records, acknowledgements, and expiry |
+| Artifacts and workspace | Controlled bytes and disposable directories through real admitted capabilities | Artifact scope, digest, and limits. Real provisioner and `WorkspaceObserver` for any T3 isolation claim. |
+| Model usage | Scripted known or unknown usage with meter/pricing identity | Real Phase 11 reservation, limit enforcement, and settlement |
 
-The evaluator must not duplicate delegation admission, lease/fence handling, mailbox state
-transitions, cancellation propagation, result validation, workspace merge logic, or aggregation.
-At least one ownership, duplicate-delivery, restart/recovery, and result-settlement case must use
-the real local persistence adapters rather than an in-memory replacement.
+Case schema and fixture digests are validated before execution. At least one interruption after
+child-plan persistence and before link confirmation must reopen both local stores and reconcile
+the same child. Evaluator tests reject overrides of coordinator, task policy, or local persistence
+authority for representative cases.
 
 ### 16.2 Case groups
 
@@ -1050,7 +1116,7 @@ The first deterministic suite should include at least:
 - late result after fencing;
 - cleanup uncertainty and quarantine.
 
-#### Workspace
+#### Workspace (T3 scope only)
 
 - separate roots for parallel mutable workers;
 - read-only snapshot isolation;
@@ -1098,9 +1164,12 @@ The primary baseline is the best single-agent path for the same task:
 - one `CodingAgentApplication` run for coding tasks;
 - one deterministic workflow when the task is deterministic.
 
-The comparison must hold task inputs, fixtures, validators, and output predicates constant. Each
-case declares its own quality predicate and whether isolation or parallel ownership is required.
-The report must emit `delegation_justified` or `single_agent_preferred`:
+The comparison holds task inputs, fixtures, validators, and output predicates constant. T0 names
+the use case, baseline candidates, required cases, ceilings, and aggregate decision rule. The
+baseline fingerprint covers schema version, ordered case IDs and fixture digests, check and
+threshold definitions, baseline configuration, and meter/pricing identities. The report records
+both delegated and baseline outcomes with raw scores and checks, including indeterminate cases.
+It emits `delegation_justified` or `single_agent_preferred`:
 
 - `delegation_justified` requires a delegated result that passes the case predicate and either
   demonstrates a required isolation/ownership capability unavailable to the baseline or exceeds
@@ -1138,6 +1207,10 @@ Read-only. Bind the current branch, `HEAD`, tag, package version, worktree, form
 revision, and Phase 11 residual limitations. Resolve the formal checkpoint mapping, select one
 concrete use case, and decide whether the frozen scope is non-coding or includes mutable coding
 workspaces.
+
+The persisted ADR and detailed design are inputs to T0. This T0-T5 mapping is authoritative for
+readiness, implementation, and review evidence. T4 owns both evaluator and representative baseline,
+while T5 owns the separate Final Audit and Closure lifecycle.
 
 T0 must explicitly freeze:
 

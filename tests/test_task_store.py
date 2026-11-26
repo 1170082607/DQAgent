@@ -16,6 +16,7 @@ from dqagent.errors import (
     OperationNotFoundError,
     TaskBudgetError,
     TaskFenceConflictError,
+    TaskLeaseError,
     TaskLeaseExpiredError,
     TaskPlanNotFoundError,
     TaskStoreConflictError,
@@ -1865,6 +1866,51 @@ def test_p11_t3_two_owners_cannot_claim_the_same_ready_task(
     assert current.owner_id == "owner-a"
     assert current.fencing_generation == 1
     assert current.current_operation_id == first.operation.operation_id
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_require_running_claim_is_exact_and_read_only(kind: StoreKind, tmp_path: Path) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan)
+    mark_ready(store, plan, "task-1")
+    task = identity(plan, "task-1")
+    claim = store.claim_ready_task(
+        task, expected_revision=1, owner_id="owner-a", lease_duration=timedelta(seconds=10)
+    )
+    operation = claim.operation
+
+    def require(*, owner: str = "owner-a", fence: int = 1, attempt: int = 1) -> None:
+        store.require_running_claim(
+            task,
+            operation.operation_id,
+            owner_id=owner,
+            fencing_generation=fence,
+            attempt_number=attempt,
+        )
+
+    with pytest.raises(TaskLeaseError, match="has not started"):
+        require()
+    store.start_operation(
+        task,
+        operation.operation_id,
+        expected_revision=claim.task.revision,
+        owner_id=operation.owner_id,
+        fencing_generation=operation.fencing_generation,
+    )
+    before = store.load_snapshot(plan.revision_id)
+    require()
+    with pytest.raises(TaskFenceConflictError):
+        require(owner="foreign-owner")
+    with pytest.raises(TaskFenceConflictError):
+        require(fence=2)
+    with pytest.raises(TaskFenceConflictError):
+        require(attempt=2)
+    clock.current = operation.lease_expires_at
+    with pytest.raises(TaskLeaseExpiredError):
+        require()
+    assert store.load_snapshot(plan.revision_id) == before
 
 
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])
