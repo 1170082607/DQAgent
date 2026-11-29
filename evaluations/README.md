@@ -303,3 +303,54 @@ baseline. Closure evidence is recorded in
 `.local/reviews/phase10/T11/2026-08-27-t11-final-audit-02-closure.md`. This is bounded regression
 evidence, not production isolation, live-model quality, arbitrary-server safety, or external-state
 correctness evidence.
+
+## Phase 12 Delegation Evaluation
+
+Run with no credentials or network calls:
+
+```bash
+python -m dqagent.delegation_evaluation_cli --smoke
+python -m dqagent.delegation_evaluation_cli
+```
+
+The [versioned fixture](cases/phase-12-delegation-v1.json) contains three frozen cases:
+`restricted-access`, `simple-billing`, and `analysis-deadline`. Smoke runs only the first
+comparison and the reopen case; it makes no representative decision. The representative runner
+compares one scoped tool/model loop, a deterministic workflow, and real local delegation. Every
+path checkpoints the same draft before analysis. Scoring checks the public workflow projection
+and reloaded checkpoint against the expected category and line-ID set, or the preserved draft,
+incomplete status and absent route after a late result. A missing or failed checkpoint read makes
+the comparison indeterminate without discarding observations already collected. An observed
+checkpoint that violates the draft predicate is a confirmed failure instead.
+Reports default to `.local/evaluations/`;
+the CLI rejects an output path that aliases the suite or baseline.
+
+The reviewed [baseline manifest](baselines/phase-12-delegation-deterministic-v1.json) binds schema,
+ordered case digests, predicates, deadline schedule, path configuration, ranking, single-loop
+meter and pricing identities, and the production delegation budget and meter configuration.
+A meter or pricing identity mismatch retains the observed usage but makes the path ineligible for
+comparison and for the overhead gate.
+This applies to the delegated settlement receipt as well as the single-loop scripted receipt;
+both use the identity declared by the reviewed configuration.
+Reports retain measured elapsed time and delta; wall time is not golden.
+Only the configured scoped fixture input, worker/provider, fault boundary, clock, delivery or
+usage are substituted. The representative path takes no coordinator, task-policy or store
+override. Real SQLite is used for the delegated path and every coordination case.
+
+The report separates the benefit decision from the behavioral gate. The local comparison
+returned `single_agent_preferred`: two determinate cases match the best baseline and the third
+preserves the draft and suppresses late publication, but retains unresolved usage in the delegated
+path. Missing usage stays `null`, fails comparison requirements and does not change the denominator.
+A successful delegated case must have measured usage within the ceilings to pass the behavioral
+gate. The deadline case may pass that gate only with the expected unresolved reservation evidence.
+The deadline checks require an actual, otherwise publishable return at each path boundary and no
+published route. The delegated result must match the assignment and expected route, with complete
+observations, known usage and no effect. Releasing the barrier alone is not proof of suppression.
+Checkpoint read errors preserve observations already collected and add only a bounded error type;
+they make the comparison indeterminate without exposing the underlying diagnostic.
+The separate coordination checks cover reopen after child-plan commit but before link, lost result
+ACK and redelivery, duplicate claim rejection, running orphan and stale result, required-child failure,
+invalid result, and unresolved usage. They supplement the focused T1-T2 regressions rather than
+replacing them. Reports contain only bounded public routing and observation fields, not note
+bodies, host paths or raw errors. No live quality, protocol implementation or T3 isolation is
+measured. See the [source comparison](../docs/learning/phase-12-delegation-protocol-comparison.md).

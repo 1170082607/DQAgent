@@ -47,6 +47,14 @@ commit, not a successful confirmation-marker write. A late lifecycle interruptio
 the returned outcome if the coordinator confirms the same durable decision for the exact parent
 attempt. Trusted composition reloads the original note reference and bytes when a restart must
 dispatch the child. The coordination journal stores the corresponding digests and line count.
+T4's [deterministic evaluator](../evaluations/README.md#phase-12-delegation-evaluation) runs
+the production coordinator with real SQLite task and coordination adapters. It compares the
+same restricted input, draft and output predicates across a scoped `AgentRuntime` loop, a
+checkpointed workflow, and local delegation. Reopen, mailbox redelivery, orphan fencing, and
+result/usage settlement are separate coordination checks, not quality scores. Behavioral checks
+pass for the frozen corpus; the benefit decision is `single_agent_preferred`, including one
+indeterminate comparison due to unresolved deadline usage. T3 is deferred. The
+[A2A v0.3.0 source comparison](learning/phase-12-delegation-protocol-comparison.md) adds no adapter.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context

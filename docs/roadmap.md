@@ -324,14 +324,16 @@ guarantees.
 The proposed architecture decision is [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md),
 and the implementation contract is in the [Phase 12 Detailed Design](phase-12-detailed-design.md).
 T1-T2 provide an opt-in restricted-triage path with one local worker, a durable coordination
-journal, cancellation and recovery, and `all_required` settlement. Phase completion awaits
-comparative evaluation and closure evidence.
+journal, cancellation and recovery, and `all_required` settlement. T4 adds a
+[credential-free deterministic comparison](../evaluations/README.md#phase-12-delegation-evaluation)
+and a [pinned A2A source comparison](learning/phase-12-delegation-protocol-comparison.md).
+The frozen corpus reports `single_agent_preferred`; Phase 12 final audit and closure are pending.
 
 The bounded starting point is one parent-to-one-child local delegation. The child is represented
 by a separate one-task plan/operation linked through the coordination boundary; an in-flight parent
 plan is not dynamically replanned. The detailed design defines a compressed T0-T5 implementation
 order. Mutable workspace isolation is a triggered extension only when T0 freezes a concrete
-parallel-coding use case.
+parallel-coding use case. T0 selected non-coding triage with no workspace, so T3 is deferred.
 
 - Start with a subagent call that has an explicit input contract and isolated context.
 - Add durable task ownership, result envelopes, asynchronous mailboxes, and cancellation

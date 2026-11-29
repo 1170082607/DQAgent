@@ -25,6 +25,7 @@ to an ADR when it becomes a durable project decision.
 - [Phase 9 Comparison: DQAgent Coding Harness and learn-claude-code](phase-9-coding-harness-comparison.md)
 - [Phase 10 Comparison: DQAgent MCP Client, Official SDK, and LangChain MCP Adapters](phase-10-mcp-client-comparison.md)
 - [Phase 11 Comparison: DQAgent Planning and Task Control](phase-11-planning-task-comparison.md)
+- [Phase 12 Comparison: Local Delegation and A2A v0.3.0](phase-12-delegation-protocol-comparison.md)
 - [Phase 9 Closure Record](phase-9-closure.md)
 - [Phase 8 Closure Record](phase-8-closure.md)
 - [Phase 10 Closure Record](phase-10-closure.md)

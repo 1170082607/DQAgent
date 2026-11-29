@@ -41,6 +41,7 @@ dqagent-memory-eval = "dqagent.memory_evaluation_cli:main"
 dqagent-mcp = "dqagent.mcp_cli:main"
 dqagent-mcp-eval = "dqagent.mcp_evaluation_cli:main"
 dqagent-task-eval = "dqagent.task_evaluation_cli:main"
+dqagent-delegation-eval = "dqagent.delegation_evaluation_cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

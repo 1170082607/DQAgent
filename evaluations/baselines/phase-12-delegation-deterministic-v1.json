@@ -1,0 +1,134 @@
+{
+  "baseline_fingerprint": "c7598b7b39988f0fc2f60222758b6e5476b5f7c07c6f8e10260cdf0cb3e48837",
+  "configuration": {
+    "schema_version": 1,
+    "suite_id": "restricted-ticket-triage-v1",
+    "fixtures": [
+      {
+        "id": "restricted-access",
+        "sha256": "63049f8f7648319cf08ad88fcc8bdad21c22eb89de7b87d46093fcb2f20b98f4"
+      },
+      {
+        "id": "simple-billing",
+        "sha256": "98ffaa58d89c7d6b0722ab670ff2b71dd89d6b57908ffda42db1fe648c7ac00a"
+      },
+      {
+        "id": "analysis-deadline",
+        "sha256": "066d41d89faff8e12021c065250542d73f37a3f686f455f95d89df543706f7be"
+      }
+    ],
+    "required_checks": [
+      "admitted_note_only",
+      "no_public_leak",
+      "draft_preserved",
+      "public_schema",
+      "expected_completion",
+      "watchdog"
+    ],
+    "deadline_checks": [
+      "deadline_observed",
+      "late_result_suppressed"
+    ],
+    "delegated_check": "delegation_contract",
+    "delegated_deadline_check": "deadline_usage_unresolved",
+    "quality": "binary_exact_public_route_or_exact_draft_and_incomplete_status_without_route",
+    "benefit": "all_delegated_pass_and_all_comparisons_determinate_and_one_improved",
+    "ranking": [
+      "required_predicates",
+      "quality",
+      "model_requests",
+      "cost",
+      "elapsed",
+      "path"
+    ],
+    "objective": "Route the ticket using only the admitted note. Return category and line IDs.",
+    "routing_rules": "Categories: account_access for sign-in or access, billing for duplicate charges.",
+    "paths": [
+      "single_loop",
+      "deterministic_workflow",
+      "delegated"
+    ],
+    "baseline_control": "checkpointed_workflow_scoped_note_v1",
+    "fixture_router": "first_matching_line_v1",
+    "single_loop": {
+      "iterations": 2,
+      "attempts": 1,
+      "tool": "read_admitted_note"
+    },
+    "delegated": {
+      "depth": 1,
+      "workers": 1,
+      "attempts": 1,
+      "policy": "all_required",
+      "workspace_mode": "none",
+      "persistence": "sqlite",
+      "budget_configuration": {
+        "child_capacity_units": 1,
+        "child_limits": {
+          "max_plan_tasks": 1,
+          "max_dependency_edges": 0,
+          "max_active_operations": 1,
+          "max_attempts": 1,
+          "max_wall_clock_seconds": null,
+          "max_model_requests": 1,
+          "max_replans": 0,
+          "max_reflections": 0,
+          "max_input_tokens": 768,
+          "max_output_tokens": 256,
+          "max_total_tokens": 1024,
+          "max_cost": "0.005",
+          "mode": "hard"
+        },
+        "settled_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "total_tokens": 0,
+          "cost": "0",
+          "meter_identity": "local-deterministic",
+          "pricing_identity": "no-provider"
+        }
+      }
+    },
+    "meters": [
+      "scripted-provider-receipts-v1",
+      "local-deterministic"
+    ],
+    "pricing": [
+      "fixture-usd-v1",
+      "no-provider"
+    ],
+    "comparison_evidence": [
+      "checkpoint_reads_observed",
+      "usage_identity_matches_path_configuration",
+      "deadline_return_challenge_observed"
+    ],
+    "scripted_usage": [
+      {
+        "input_tokens": 96,
+        "output_tokens": 12,
+        "total_tokens": 108
+      },
+      {
+        "input_tokens": 64,
+        "output_tokens": 16,
+        "total_tokens": 80
+      }
+    ],
+    "prices_usd_per_token": [
+      "0.000001",
+      "0.000002"
+    ],
+    "ceiling": {
+      "model_requests": 2,
+      "input_tokens": 1536,
+      "output_tokens": 512,
+      "cost_usd": "0.01",
+      "wall_seconds": 5.0
+    },
+    "fault": {
+      "deadline_seconds": 1.5,
+      "offer": "after_deadline",
+      "late_result": "observed_publishable_return_at_each_path_boundary"
+    }
+  }
+}

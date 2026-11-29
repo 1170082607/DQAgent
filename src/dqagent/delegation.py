@@ -92,6 +92,7 @@ _ZERO_USAGE = UsageMeasurement(
     meter_identity="local-deterministic",
     pricing_identity="no-provider",
 )
+_CHILD_CAPACITY_UNITS = 1
 _CHILD_BUDGET = BudgetLimits(
     max_plan_tasks=1,
     max_dependency_edges=0,
@@ -105,6 +106,15 @@ _CHILD_BUDGET = BudgetLimits(
     max_total_tokens=1024,
     max_cost=Decimal("0.005"),
 )
+
+
+def delegation_budget_configuration() -> dict[str, object]:
+    """Describe the production budget and meter without exposing execution overrides."""
+    return {
+        "child_capacity_units": _CHILD_CAPACITY_UNITS,
+        "child_limits": _CHILD_BUDGET.to_dict(),
+        "settled_usage": _ZERO_USAGE.to_dict(),
+    }
 
 
 class AgentWorker(Protocol):
@@ -732,7 +742,7 @@ class MultiAgentCoordinator:
         if (
             snapshot.plan != _child_plan(intent)
             or snapshot.budget.limits != _CHILD_BUDGET
-            or snapshot.budget.capacity_units != 1
+            or snapshot.budget.capacity_units != _CHILD_CAPACITY_UNITS
         ):
             if record_recovery:
                 self._coordination.record_recovery(intent, "child_contract_rejected")
@@ -820,7 +830,8 @@ class MultiAgentCoordinator:
     def _materialize_child(self, intent: AdmissionIntent) -> TaskStoreSnapshot:
         try:
             snapshot = self._children.create_plan(
-                _child_plan(intent), budget=BudgetSnapshot(capacity_units=1, limits=_CHILD_BUDGET)
+                _child_plan(intent),
+                budget=BudgetSnapshot(capacity_units=_CHILD_CAPACITY_UNITS, limits=_CHILD_BUDGET),
             )
         except TaskStoreError:
             recovered = self._load_child(intent)
