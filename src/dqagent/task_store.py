@@ -574,11 +574,19 @@ _TRUSTED_PUBLIC_CODES: Final[frozenset[str]] = frozenset(
         *(item.value for item in TaskReasonCode),
         *(item.value for item in TaskTransitionReason),
         *(item.value for item in ErrorCategory),
+        "aggregation_policy_not_satisfied",
         "budget_exceeded",
         "budget_exceeded_wall_clock",
         "budget_settlement_uncertain",
         "budget_unmeasured",
         "cancellation_observed",
+        "child_budget_unresolved",
+        "child_contract_rejected",
+        "child_orphaned",
+        "child_orphaned_before_start",
+        "child_recovery_required",
+        "child_required_failed",
+        "child_result_identity_mismatch",
         "deterministic_failure",
         "fixture_failure",
         "lease_released",
@@ -586,6 +594,7 @@ _TRUSTED_PUBLIC_CODES: Final[frozenset[str]] = frozenset(
         "model_request_budget_exhausted",
         "observation_incomplete",
         "observation_unavailable",
+        "parent_cancellation_unobserved",
         "parent_lease_expired",
         "parent_recovery_uncertain",
         "parent_start_recovery_uncertain",
@@ -8133,6 +8142,11 @@ class SqliteTaskStore(_TaskStoreOperations):
             raise
         except (OSError, sqlite3.DatabaseError) as exc:
             raise TaskStoreError("cannot initialize task database") from exc
+
+    @property
+    def database_path(self) -> Path:
+        """Filesystem identity for trusted local companion stores."""
+        return self._path
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(

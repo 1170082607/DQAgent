@@ -1024,7 +1024,7 @@ class LocalBoundedScheduler:
                     if projection.terminal:
                         return projection
                     if projection.operation_status is OperationStatus.RUNNING:
-                        self._cancel_context(handle, reason)
+                        self._cancel_running(handle, projection, reason)
                         try:
                             return self.poll(handle)
                         except TaskStoreError as exc:
@@ -1047,7 +1047,7 @@ class LocalBoundedScheduler:
                         "operation cancellation outcome could not be observed"
                     ) from exc
                 if projection.operation_status is OperationStatus.RUNNING:
-                    self._cancel_context(handle, reason)
+                    self._cancel_running(handle, projection, reason)
                     try:
                         return self.poll(handle)
                     except TaskStoreError as exc:
@@ -1062,8 +1062,30 @@ class LocalBoundedScheduler:
             terminal = self._projection_from_snapshot(snapshot, handle)
             self._notify(handle, terminal)
             return terminal
-        self._cancel_context(handle, reason)
+        self._cancel_running(handle, projection, reason)
         return self.poll(handle)
+
+    def _cancel_running(
+        self, handle: OperationHandle, projection: OperationPollingProjection, reason: str
+    ) -> None:
+        if self._may_cancel_running(handle, projection):
+            self._cancel_context(handle, reason)
+
+    def _may_cancel_running(
+        self, handle: OperationHandle, projection: OperationPollingProjection
+    ) -> bool:
+        # A trusted adapter may durably order cancellation against its completion decision.
+        if projection.owner_id == self._owner_id and any(
+            callable(getattr(executor, "prepare_operation_cancellation", None))
+            for executor in self._executors.values()
+        ):
+            identity = TaskIdentity(handle.plan_revision_id, projection.task_id)
+            task = self._store.load_task(identity)
+            executor = self._executors.get(task.task.spec.executor_ref)
+            prepare = getattr(executor, "prepare_operation_cancellation", None)
+            if callable(prepare):
+                return bool(prepare(projection))
+        return True
 
     def shutdown(self, *, wait: bool = True, timeout: float | None = None) -> None:
         if timeout is not None and (
@@ -1074,12 +1096,22 @@ class LocalBoundedScheduler:
             if self._closed:
                 return
             self._closed = True
-            contexts = tuple(self._contexts.values())
+            contexts = tuple(self._contexts.items())
             claims = tuple(self._claims.values())
             lease_states = tuple(self._lease_states.values())
             lease_threads = tuple(self._lease_threads.values())
             notification_threads = tuple(self._notification_threads)
-        for context in contexts:
+        for handle, context in contexts:
+            executor_ref = context.metadata.get("executor_ref")
+            executor = self._executors.get(executor_ref) if isinstance(executor_ref, str) else None
+            if callable(getattr(executor, "prepare_operation_cancellation", None)):
+                try:
+                    projection = self.poll(handle)
+                    if projection.terminal or not self._may_cancel_running(handle, projection):
+                        continue
+                except (DQAgentError, ValueError):
+                    # An unconfirmed arbitration is not permission to interrupt a decision.
+                    continue
             context.cancel("scheduler shutdown")
         for lease_state in lease_states:
             lease_state.stop.set()
@@ -1219,11 +1251,13 @@ class LocalBoundedScheduler:
             try:
                 executor = self._executors[attempt.task.task.spec.executor_ref]
                 adapter_invoked = False
+                returned_outcome: OperationOutcome | None = None
 
                 def invoke(scope: RunScope) -> OperationOutcome:
-                    nonlocal adapter_invoked
+                    nonlocal adapter_invoked, returned_outcome
                     adapter_invoked = True
-                    return executor.execute(attempt, scope.context)
+                    returned_outcome = executor.execute(attempt, scope.context)
+                    return returned_outcome
 
                 try:
                     coordinated = self._run_coordinator.execute(
@@ -1240,6 +1274,17 @@ class LocalBoundedScheduler:
                         exc,
                         operation_invoked=adapter_invoked,
                     )
+                    if (
+                        isinstance(exc, (RunCancelledError, RunDeadlineExceededError))
+                        and type(returned_outcome) is OperationOutcome
+                        and returned_outcome.operation_status is not OperationStatus.STALE
+                    ):
+                        # RunCoordinator still reports the interruption. Only a durable decision
+                        # from this executor may survive it, and the commit below still fences it.
+                        with suppress(Exception):
+                            confirm = getattr(executor, "has_durable_operation_outcome", None)
+                            if callable(confirm) and confirm(attempt, returned_outcome) is True:
+                                outcome = returned_outcome
                 projection = self._commit_outcome(
                     handle,
                     attempt,

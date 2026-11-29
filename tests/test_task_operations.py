@@ -1263,6 +1263,24 @@ def test_t4_direct_scheduler_uses_task_service_and_maps_executor_exceptions() ->
         scheduler.close()
 
 
+def test_scheduler_deadline_after_plain_executor_return_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = InMemoryTaskStore()
+
+    class LateSuccess:
+        def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
+            monkeypatch.setattr(context, "_deadline_monotonic", 0.0)
+            return successful_outcome()
+
+    with TaskApplication(store, executors={"deterministic": LateSuccess()}) as app:
+        plan = make_plan("task-1")
+        app.create_plan(plan)
+        parent = app.wait(app.submit(plan.revision_id, "task-1"), timeout=2)
+        assert parent.operation_status is OperationStatus.BLOCKED
+        assert parent.outcome is not None and parent.outcome.reason_code == "operation_timeout"
+
+
 def test_t4_short_operation_renews_lease_before_terminal_commit() -> None:
     store = RenewCountingStore()
     executor = GateExecutor()

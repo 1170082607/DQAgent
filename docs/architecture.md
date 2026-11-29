@@ -32,12 +32,21 @@ documentation reconciliation, and pinned source-reading comparison. The evaluato
 bounded predicates and does not add a second task state machine, scheduler, planner validator, or
 agent loop. The T11 Closure Review completed the evidence lifecycle for this bounded scope.
 Live-model quality comparison and later checkpoints remain outside this implementation.
-Phase 12 has a proposed ADR and design-only coordination contract, but no Phase 12 implementation
-is described or authorized by this document. The proposed minimum boundary is one local
-parent-to-one-child delegation: a separate child plan/operation is linked through coordination
-metadata, while `TaskStore` remains the child task truth and the parent plan is not dynamically
-replanned. Mailbox, cancellation, aggregation, and mutable workspace details remain design-only
-until a separate Phase 12 readiness decision authorizes their implementation.
+Phase 12 T1-T2 implement the opt-in, non-coding restricted-triage path. `MultiAgentCoordinator`
+uses a private child scheduler and a separate one-task plan. `CoordinationStore` journals the
+preallocated identities, ready link, typed mailbox, cancellation epochs, and bounded result and
+recovery evidence. The default SQLite composition shares a database with `TaskStore`. Each owner
+commits independently. `reconcile()` reopens the durable gaps by identity, and `TaskStore` owns
+lease expiry, task transitions, and budget settlement. A live, journaled assignment delivery
+records one durable authorization for the exact child submit; redelivery can resume that same
+submit. A separate dispatch record orders worker launch against durable
+cancellation after checking both live claims. Each nonterminal cancellation epoch has its own
+bounded delivery. Mailbox acknowledgements are observations.
+The `all_required` parent result requires matching child evidence and a matching fenced parent
+commit, not a successful confirmation-marker write. A late lifecycle interruption does not replace
+the returned outcome if the coordinator confirms the same durable decision for the exact parent
+attempt. Trusted composition reloads the original note reference and bytes when a restart must
+dispatch the child. The coordination journal stores the corresponding digests and line count.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context

@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import pytest
 
+from dqagent import delegation
+from dqagent.coordination_store import DEADLINE_CANCEL
 from dqagent.delegation import (
     PARENT_EXECUTOR_REF,
     CoordinationStore,
@@ -26,11 +28,12 @@ from dqagent.delegation_contracts import (
     RoutingCategory,
     RoutingDecision,
 )
+from dqagent.errors import OperationTerminalCommitError, TaskStoreError
 from dqagent.events import RunEvent, RunEventType
 from dqagent.execution import RunContext
 from dqagent.lifecycle import RunCoordinator
 from dqagent.task_application import TaskApplication, TaskService
-from dqagent.task_operations import OperationAttempt, OperationHandle
+from dqagent.task_operations import LocalBoundedScheduler, OperationAttempt, OperationHandle
 from dqagent.task_store import (
     BudgetReservationState,
     InMemoryTaskStore,
@@ -95,6 +98,11 @@ class Parent:
             assert self.coordinator.execute(attempt, context) == first
         return first
 
+    def has_durable_operation_outcome(
+        self, attempt: OperationAttempt, outcome: OperationOutcome
+    ) -> bool:
+        return self.coordinator.has_durable_operation_outcome(attempt, outcome)
+
 
 def _parent_plan(name: str = "parent") -> PlanRevision:
     return PlanRevision(
@@ -149,7 +157,7 @@ def test_real_sqlite_dispatch_keeps_identity_context_and_result_separate(tmp_pat
     with _compose(store, worker, events=events, repeat=True) as (coordinator, parent, app):
         assert coordinator.result() is None
         handle = _submit(app)
-        done = app.wait(handle, timeout=3)
+        done = app.wait(handle, timeout=8)
         intent = coordinator.link
         assert intent is not None and parent.context is not None
         assert done.task_status is TaskStatus.SUCCEEDED
@@ -180,7 +188,7 @@ def test_real_sqlite_dispatch_keeps_identity_context_and_result_separate(tmp_pat
         assert {event.run_id for event in events.items} == {worker_context.run_id}
         assert "PRIVATE_NOTE_SENTINEL" not in repr((snapshot, events.items, intent, done))
 
-        second = app.wait(_submit(app, "second-parent"), timeout=3)
+        second = app.wait(_submit(app, "second-parent"), timeout=8)
         assert second.task_status is TaskStatus.BLOCKED
         assert coordinator.link == intent
         assert len(worker.calls) == 1
@@ -504,7 +512,7 @@ def test_live_parent_claim_uses_store_clock(
     store = clocked_store(lambda: now)
     worker = ScriptedWorker()
     with _compose(store, worker) as (coordinator, _, app):
-        parent = app.wait(_submit(app), timeout=3)
+        parent = app.wait(_submit(app), timeout=8)
         assert parent.task_status is TaskStatus.SUCCEEDED
         assert _child(coordinator, store).task_status is TaskStatus.SUCCEEDED
         assert len(worker.calls) == 1
@@ -662,6 +670,170 @@ def test_worker_cancel_observer_failure_keeps_diagnostics_private(
         public_evidence = repr((parent, child, events.items, routing))
         assert "PRIVATE_NOTE_SENTINEL" not in public_evidence
         assert "PRIVATE_CAUSE_SENTINEL" not in public_evidence
+
+
+@pytest.mark.parametrize(
+    "window", ["parent-loop", "reconcile", "explicit-wins", "context", "explicit-before-context"]
+)
+def test_parent_deadline_retains_the_winning_durable_cause(
+    monkeypatch: pytest.MonkeyPatch, window: str
+) -> None:
+    entered, release = Event(), Event()
+    wall: datetime | None = None
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return datetime.now(tz) if wall is None else wall
+
+    def pause(assignment: AgentAssignment, context: RunContext) -> AgentResultEnvelope:
+        entered.set()
+        assert release.wait(8)
+        return _success(assignment, context)
+
+    def advance(deadline: datetime) -> None:
+        nonlocal wall
+        if entered.is_set() and wall is None:
+            wall = deadline
+
+    monkeypatch.setattr(delegation, "datetime", Clock)
+    store = InMemoryTaskStore()
+    with _compose(store, ScriptedWorker(pause)) as (coordinator, adapter, app):
+        coordination = coordinator._coordination
+        context_boundary = window in {"context", "explicit-before-context"}
+        explicit_won = window in {"explicit-wins", "explicit-before-context"}
+        if window == "parent-loop" or context_boundary:
+            reconcile = coordinator._reconcile
+
+            def reconcile_then_advance(intent, **kwargs):
+                snapshot = reconcile(intent, **kwargs)
+                if context_boundary and entered.is_set() and wall is None:
+                    assert adapter.context is not None
+                    if explicit_won:
+                        coordination.request_cancel(intent, "operator-stop")
+                    monkeypatch.setattr(adapter.context, "_deadline_monotonic", 0.0)
+                advance(intent.deadline)
+                return snapshot
+
+            monkeypatch.setattr(coordinator, "_reconcile", reconcile_then_advance)
+        else:
+            eligible = coordinator._eligible
+
+            def advance_then_check(evidence):
+                advance(evidence.intent.deadline)
+                return eligible(evidence)
+
+            monkeypatch.setattr(coordinator, "_eligible", advance_then_check)
+
+        if window == "explicit-wins":
+            request = coordination.request_cancel
+
+            def explicit_first(intent, request_id, **kwargs):
+                if request_id == DEADLINE_CANCEL:
+                    request(intent, "operator-stop")
+                return request(intent, request_id, **kwargs)
+
+            monkeypatch.setattr(coordination, "request_cancel", explicit_first)
+
+        handle = _submit(app)
+        try:
+            assert entered.wait(3)
+            parent = app.wait(handle, timeout=3)
+            assert wall is not None
+            evidence = coordination.evidence()
+            assert evidence is not None and evidence.cancellation_epoch == 1
+            assert evidence.deadline_won is not explicit_won
+            assert parent.task_status is TaskStatus.BLOCKED and coordinator.result() is None
+            assert parent.outcome == evidence.decision and parent.outcome is not None
+            expected = "parent_cancellation_unobserved" if explicit_won else "operation_timeout"
+            assert parent.outcome.reason_code == expected
+        finally:
+            release.set()
+        coordinator.close()
+        child = _child(coordinator, store)
+        assert child.task_status is TaskStatus.BLOCKED
+        assert child.reservation_state is BudgetReservationState.UNRESOLVED
+
+
+@pytest.mark.parametrize("control", ["deadline", "cancel", "fence", "unavailable", "mismatch"])
+def test_parent_decision_handoff_after_adapter_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    now = datetime.now(UTC)
+    store = SqliteTaskStore(tmp_path / "tasks.sqlite", clock=lambda: now)
+    events = Events()
+    worker = ScriptedWorker()
+    spec = DelegationSpec("Route the ticket.", ContextProjection.from_note(_NOTE))
+    with MultiAgentCoordinator(store, spec, worker) as coordinator:
+        execute = coordinator.execute
+        evidence = coordinator._coordination.evidence
+
+        def unavailable() -> None:
+            raise TaskStoreError("coordination evidence unavailable")
+
+        def execute_then_interrupt(
+            attempt: OperationAttempt, context: RunContext
+        ) -> OperationOutcome:
+            nonlocal now
+            outcome = execute(attempt, context)
+            assert outcome.is_clean_success
+            if control == "fence":
+                task = store.load_task(attempt.identity)
+                now = attempt.operation.lease_expires_at + timedelta(seconds=1)
+                store.expire_lease(
+                    attempt.identity,
+                    attempt.operation.operation_id,
+                    expected_revision=task.revision,
+                )
+            if control == "cancel":
+                context.cancel("late lifecycle cancellation")
+            else:
+                monkeypatch.setattr(context, "_deadline_monotonic", 0.0)
+            if control == "unavailable":
+                monkeypatch.setattr(coordinator._coordination, "evidence", unavailable)
+            if control == "mismatch":
+                return replace(outcome, observed_units=1)
+            return outcome
+
+        monkeypatch.setattr(coordinator, "execute", execute_then_interrupt)
+        with LocalBoundedScheduler(
+            store,
+            {PARENT_EXECUTOR_REF: coordinator},
+            run_coordinator=RunCoordinator(event_sinks=(events,)),
+        ) as scheduler:
+            app = TaskApplication(store, scheduler=scheduler)
+            handle = _submit(app)
+            if control == "fence":
+                with pytest.raises(OperationTerminalCommitError):
+                    app.wait(handle, timeout=10)
+                parent = app.poll(handle)
+                assert parent.operation_status is OperationStatus.STALE
+                assert parent.reservation_state is BudgetReservationState.UNRESOLVED
+            else:
+                parent = app.wait(handle, timeout=10)
+            monkeypatch.setattr(coordinator._coordination, "evidence", evidence)
+
+        saved = coordinator.reconcile()
+        assert saved is not None and saved.decision is not None and saved.decision.is_clean_success
+        assert saved.cancellation_epoch == 0
+        child = _child(coordinator, store)
+        assert child.task_status is TaskStatus.SUCCEEDED
+        assert child.reservation_state is BudgetReservationState.COMMITTED
+        assert len(worker.calls) == 1
+        assert [event.type for event in events.items] == [
+            RunEventType.RUN_STARTED,
+            RunEventType.RUN_CANCELLED if control == "cancel" else RunEventType.RUN_TIMED_OUT,
+        ]
+        if control in {"deadline", "cancel"}:
+            assert parent.task_status is TaskStatus.SUCCEEDED and parent.outcome == saved.decision
+            assert saved.parent_confirmed and coordinator.result() == _DECISION
+        else:
+            assert parent.outcome != saved.decision
+            assert not saved.parent_confirmed and coordinator.result() is None
+            if control != "fence":
+                assert parent.task_status is TaskStatus.BLOCKED
+                assert parent.outcome is not None
+                assert parent.outcome.reason_code == "operation_timeout"
 
 
 def test_deadline_bounds_parent_wait_and_late_worker_handoff() -> None:

@@ -512,13 +512,16 @@ The trusted coordinator admits a delegation in this order:
    recorded intent and IDs. A different digest or parent attempt cannot take over that slot.
 6. Bind the immutable context projection and the child's Phase 11 budget limits to the intent.
 7. Allocate a read-only artifact scope or, for a frozen coding scope, an isolated workspace lease.
-8. Create a separate one-task child plan through `TaskApplication`/`TaskStore`.
+8. Record that plan creation may be in flight, then create a separate one-task child plan through
+   `TaskApplication`/`TaskStore`.
 9. Compare the canonical child plan and budget limits with the intent, then persist the ready
    link and immutable assignment inputs. In T2 the same coordination transaction appends the
    assignment message. The message carries the preallocated operation identity. The fence and
    attempt-specific assignment are bound after claim.
-10. Submit the child through the private child scheduler, passing the preallocated operation and
-    reservation IDs. The claim creates the operation reservation in the child plan.
+10. Claim and journal the assignment, then record its one-time submit authorization under the
+    same live delivery lease. Submit through the private child scheduler with the intent's
+    preallocated operation and reservation IDs. Redelivery may recover the same authorization,
+    not create a second one. The TaskStore claim creates the reservation in the child plan.
 
 The local protocol does not claim one atomic transaction across `TaskStore`, `CoordinationStore`,
 filesystem allocation, artifact writes, and dispatch. T2 reconciliation uses the following
@@ -526,9 +529,9 @@ durable facts after opening both stores:
 
 | Last confirmed fact | Recovery action |
 | --- | --- |
-| Intent exists, child plan absent | Create the preallocated plan if the parent and request remain eligible. Otherwise release the pre-start coordination hold. |
+| Intent exists, child plan absent | If eligible, record the create intent and create the preallocated plan. Otherwise close admission and reload by ID. If a create may still commit, resolve that exact plan ID and cancel the unused task before releasing the hold. A claim that won the task CAS goes through normal lease and budget reconciliation. |
 | Child plan exists, ready link absent | Read the same plan ID and compare its canonical graph and limits. Attach matching evidence once, or retain a conflict for recovery. Cancel an unused matching child through `TaskApplication` if the parent is no longer eligible. |
-| Ready link exists, submit response missing | Poll the preallocated operation. Submit only if the operation is absent and parent/child state still permits the first claim. The same operation ID, task revision and lease prevent a second claim. |
+| Ready link exists, submit response missing | Poll the preallocated operation. If absent and eligibility still holds, resume the exact authorized submit after acquiring a valid delivery lease. The original authorization remains unchanged; the same operation ID, task revision and lease prevent a second claim. |
 | `ACCEPTED` or `RUNNING` operation exists | Use store lease state. Wait for a current owner or run Phase 11 expiry/recovery after lease expiry. Retain unknown usage and effect evidence for a started operation. |
 | Result staged, commit response missing | Compare the exact operation, attempt fence, and normalized outcome against durable task truth. Finalize the matching projection after confirmed settlement. Otherwise retain the staged record for recovery. |
 | Terminal task exists, result projection missing or conflicts | Rebuild from matching staged evidence if available. Prevent parent success if required evidence is still missing. |
@@ -547,12 +550,17 @@ The local scheduler claims the child through the Phase 11 store:
    while the adapter is active. `RUNNING` establishes operation start, which can precede worker
    start.
 3. `DelegationOperationExecutor` verifies the ready link against the claimed attempt and binds
-   `AssignmentId`, worker run ID and the fence before invoking the worker.
+   `AssignmentId`, worker run ID and the fence. The dispatch transaction checks the journaled
+   assignment's submit authorization, current parent and child claims and durable cancellation
+   before recording launch authorization. This orders launch authorization against
+   cancellation in `CoordinationStore`; it is not an atomic commit of TaskStore state and
+   worker invocation.
 4. The bridge validates the envelope and stages its bounded digest and normalized evidence
    under the assignment and fence before returning `OperationOutcome`.
 5. The scheduler commits the outcome through `TaskService` and `TaskStore`, then emits its
    best-effort notification. The coordinator confirms the staged projection by polling for a
-   matching terminal commit and settled budget. T2 reconciles interrupted confirmation.
+   matching terminal commit and settled budget. A routing read does not write the parent
+   confirmation marker; `reconcile()` repairs interrupted confirmation separately.
 
 The order must preserve the existing accepted/running/terminal crash-window semantics. A worker
 thread or process returning is not itself a durable terminal commit.
@@ -647,6 +655,12 @@ when the TaskStore response is lost, redelivery polls the exact operation or tas
 matching persisted evidence before acknowledgement. If eligibility is uncertain, retain the pending
 action for recovery. A message without an observed transition cannot produce parent success.
 
+For the local T2 protocol, assignment, result and recovery have at most one row each. A new
+nonterminal cancellation request gets an immutable delivery keyed by its epoch; retries of the
+same caller ID do not allocate another row. Five caller IDs and three reserved system IDs bound
+the mailbox to eleven retained rows per delegation. Expiry or ACK of one epoch does not settle
+another epoch, and a delivery failure does not erase the durable cancellation request.
+
 ## 9. Cancellation, Timeouts, and Orphan Recovery
 
 ### 9.1 Cancellation contract
@@ -673,7 +687,9 @@ The coordinator records one of the following bounded observations:
 - `terminal_race`: cancellation raced with a terminal commit.
 
 The operation outcome still controls task status. Cancellation with possible or unknown effect
-leads to recovery-required/blocked semantics rather than a clean cancelled claim.
+leads to recovery-required/blocked semantics rather than a clean cancelled claim. An exact,
+validated and staged cancellation receipt retains its known effect, observation and usage fields
+even when the local run context is cancelled. A missing or stale receipt remains uncertain.
 
 ### 9.2 Parent-to-child propagation
 
@@ -690,8 +706,20 @@ When a parent cancellation request is recorded:
    recovery. A late envelope cannot promote it to success or imply a refund.
 4. Before the parent adapter returns its outcome, the coordinator records its completion
    decision under the exact parent attempt and fence, conditional on the observed cancellation
-   epoch. If cancellation wins, the success decision is rejected. A later request is a terminal
-   race observation. TaskStore must still confirm the fenced parent commit.
+   epoch. Local scheduler cancellation and shutdown use the same arbitration for an active
+   delegation. If arbitration cannot be confirmed, shutdown still stops scheduling and lease
+   renewal but does not directly cancel that run. If cancellation wins, the success decision is
+   rejected. A later request is a terminal race observation. TaskStore must still confirm the
+   fenced parent commit.
+5. The parent loop and reconciliation use the same durable deadline request. If the deadline
+   wins, the parent records `operation_timeout` without assuming the child stopped or its
+   budget settled. A previously recorded active cancellation or parent decision takes precedence.
+   An interruption observed inside the adapter carries the selected outcome in the lifecycle
+   exception. If the scheduler observes cancellation or expiry after the adapter returns,
+   the lifecycle still reports the interruption. The scheduler uses the returned outcome only
+   when the trusted adapter confirms it matches the durable decision for that exact parent
+   attempt. Without confirmation, the normal interruption outcome applies. TaskStore still
+   owns the fenced terminal commit in both paths.
 
 A child cannot cancel a sibling or clear the parent cancellation request.
 

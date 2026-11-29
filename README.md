@@ -14,9 +14,9 @@ bounded planning/replanning/reflection, cancellation/notification observability,
 production-path deterministic task evaluator with a 15-case representative baseline. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state,
 distributed, rollback, exactly-once, durable-notification, or host/process isolation readiness.
-Phase 12 remains planned and is not authorized by Phase 11 closure.
-The design-only Phase 12 contract starts with one local parent-to-one-child delegation and does not
-claim distributed coordination, process/host isolation, or production readiness.
+Phase 12 has an opt-in checkpoint implementation for restricted ticket triage. It coordinates one
+local in-process child via a separate task plan, a bounded SQLite mailbox, and fenced parent and
+child settlement. Phase completion and comparative evaluation are pending.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed

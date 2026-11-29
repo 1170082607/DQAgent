@@ -1,14 +1,32 @@
 """Opt-in parent-to-one-child execution above the Phase 11 task control plane."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
+from time import monotonic, sleep
 from typing import Protocol
 from uuid import uuid4
 
+from dqagent.coordination_store import (
+    DEADLINE_CANCEL,
+    INELIGIBLE_CANCEL,
+    LOCAL_CANCEL,
+    AdmissionIntent,
+    CancellationObservation,
+    CancellationRequest,
+    ClaimIdentity,
+    CoordinationEvidence,
+    Delivery,
+    MessageKind,
+    ProcessingResult,
+    StagedResult,
+)
+from dqagent.coordination_store import (
+    CoordinationStore as CoordinationStore,
+)
 from dqagent.delegation_contracts import (
     CONTRACT_VERSION,
     RESULT_KIND,
@@ -28,7 +46,10 @@ from dqagent.errors import (
     RunCancelledError,
     RunDeadlineExceededError,
     RunExecutionError,
+    TaskLeaseError,
+    TaskLeaseNotExpiredError,
     TaskPlanNotFoundError,
+    TaskStoreConflictError,
     TaskStoreError,
 )
 from dqagent.execution import RunContext
@@ -36,28 +57,26 @@ from dqagent.lifecycle import RunCoordinator, RunScope
 from dqagent.task_application import TaskApplication
 from dqagent.task_operations import OperationAttempt, OperationHandle
 from dqagent.task_store import (
+    BudgetDimension,
     BudgetLimits,
     BudgetReservationState,
     BudgetSnapshot,
     ObservationCompleteness,
-    OperationId,
     OperationOutcome,
     OperationPollingProjection,
     OperationStatus,
-    ReservationId,
     RetrySafety,
+    SqliteTaskStore,
+    StaleRecoveryAction,
     StateOwnerOutcome,
-    TaskSnapshot,
     TaskStore,
+    TaskStoreSnapshot,
     TransportCompletion,
     UsageMeasurement,
+    classify_stale_recovery,
 )
 from dqagent.tasks import (
-    PlanId,
     PlanRevision,
-    PlanRevisionId,
-    TaskId,
-    TaskIdentity,
     TaskSpec,
     TaskStatus,
 )
@@ -83,6 +102,7 @@ _CHILD_BUDGET = BudgetLimits(
     max_model_requests=1,
     max_input_tokens=768,
     max_output_tokens=256,
+    max_total_tokens=1024,
     max_cost=Decimal("0.005"),
 )
 
@@ -91,133 +111,6 @@ class AgentWorker(Protocol):
     """A trusted local, deterministic adapter composed without external capabilities."""
 
     def execute(self, assignment: AgentAssignment, context: RunContext) -> AgentResultEnvelope: ...
-
-
-@dataclass(frozen=True, slots=True)
-class _ClaimIdentity:
-    task: TaskIdentity
-    operation: OperationId
-    owner: str
-    fence: int
-    attempt_number: int
-
-    @classmethod
-    def from_attempt(cls, attempt: OperationAttempt) -> "_ClaimIdentity":
-        operation = attempt.operation
-        return cls(
-            attempt.identity,
-            operation.operation_id,
-            operation.owner_id,
-            operation.fencing_generation,
-            operation.attempt_number,
-        )
-
-    def matches(self, current: OperationPollingProjection) -> bool:
-        return (
-            self.task == TaskIdentity(current.plan_revision_id, current.task_id)
-            and self.operation == current.operation_id
-            and self.owner == current.owner_id
-            and self.fence == current.fencing_generation
-            and self.attempt_number == current.attempt_number
-        )
-
-    def require_running(self, tasks: TaskStore) -> TaskSnapshot:
-        return tasks.require_running_claim(
-            self.task,
-            self.operation,
-            owner_id=self.owner,
-            fencing_generation=self.fence,
-            attempt_number=self.attempt_number,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class AdmissionIntent:
-    """Preallocated child identities and the exact parent attempt that owns them."""
-
-    parent: _ClaimIdentity
-    delegation_id: str
-    child: TaskIdentity
-    operation: OperationId
-    reservation: ReservationId
-    request_digest: str
-    deadline: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class _StagedResult:
-    claim: _ClaimIdentity
-    outcome: OperationOutcome
-    envelope: AgentResultEnvelope
-
-
-@dataclass(frozen=True, slots=True)
-class _ReadyLink:
-    intent: AdmissionIntent
-    spec: DelegationSpec
-
-
-class CoordinationStore:
-    """Process-local metadata for one delegation. TaskStore owns task and operation state."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._intent: AdmissionIntent | None = None
-        self._link: _ReadyLink | None = None
-        self._assignment: AssignmentIdentity | None = None
-        self._staged: _StagedResult | None = None
-
-    def reserve(
-        self,
-        parent: _ClaimIdentity,
-        request_digest: str,
-        deadline: datetime,
-    ) -> AdmissionIntent:
-        with self._lock:
-            if self._intent is None:
-                self._intent = AdmissionIntent(
-                    parent,
-                    uuid4().hex,
-                    TaskIdentity(
-                        PlanRevisionId(PlanId(f"child-{uuid4().hex}"), 1),
-                        TaskId("triage"),
-                    ),
-                    OperationId(f"operation-{uuid4().hex}"),
-                    ReservationId(f"reservation-{uuid4().hex}"),
-                    request_digest,
-                    deadline,
-                )
-            if self._intent.parent != parent or self._intent.request_digest != request_digest:
-                raise DelegationContractError("the local delegation slot is already reserved")
-            return self._intent
-
-    def publish(self, intent: AdmissionIntent, spec: DelegationSpec) -> None:
-        with self._lock:
-            if self._intent != intent or _request_digest(spec) != intent.request_digest:
-                raise DelegationContractError("foreign delegation intent")
-            if self._link is None:
-                self._link = _ReadyLink(intent, replace(spec, context=spec.context.copy()))
-
-    def link(self) -> _ReadyLink | None:
-        with self._lock:
-            return self._link
-
-    def bind(self, intent: AdmissionIntent, identity: AssignmentIdentity) -> bool:
-        with self._lock:
-            if self._link is None or self._link.intent != intent or self._assignment is not None:
-                return False
-            self._assignment = identity
-            return True
-
-    def stage(self, identity: AssignmentIdentity, result: _StagedResult) -> None:
-        with self._lock:
-            if identity != self._assignment or self._staged is not None:
-                raise DelegationContractError("attempt cannot stage a delegation result")
-            self._staged = result
-
-    def staged(self) -> _StagedResult | None:
-        with self._lock:
-            return self._staged
 
 
 class _CancellationSignal:
@@ -319,6 +212,18 @@ def _child_plan(intent: AdmissionIntent) -> PlanRevision:
     )
 
 
+class _DelegationCancelled(RunCancelledError):
+    def __init__(self, outcome: OperationOutcome) -> None:
+        super().__init__("delegation cancellation requested")
+        self.operation_outcome = outcome
+
+
+class _DelegationDeadlineExceeded(RunDeadlineExceededError):
+    def __init__(self, outcome: OperationOutcome) -> None:
+        super().__init__("delegation deadline exceeded")
+        self.operation_outcome = outcome
+
+
 class DelegationOperationExecutor:
     """Bind a live child operation to one worker invocation and stage its evidence."""
 
@@ -331,6 +236,7 @@ class DelegationOperationExecutor:
         owner_id: str,
         cancellation: _CancellationSignal,
         runs: RunCoordinator,
+        spec: DelegationSpec | None = None,
     ) -> None:
         self._tasks = tasks
         self._coordination = coordination
@@ -338,38 +244,44 @@ class DelegationOperationExecutor:
         self._owner_id = owner_id
         self._cancellation = cancellation
         self._runs = runs
+        self._spec = spec
         self._agent_id = uuid4().hex
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
-        link = self._coordination.link()
-        claim = _ClaimIdentity.from_attempt(attempt)
+        evidence = self._coordination.evidence()
+        claim = ClaimIdentity.from_attempt(attempt)
+        spec = self._spec
         if (
-            link is None
-            or claim.task != link.intent.child
-            or claim.operation != link.intent.operation
-            or attempt.reservation.reservation_id != link.intent.reservation
+            evidence is None
+            or not evidence.ready
+            or spec is None
+            or claim.task != evidence.intent.child
+            or claim.operation != evidence.intent.operation
+            or attempt.reservation.reservation_id != evidence.intent.reservation
             or attempt.operation.status is not OperationStatus.RUNNING
             or claim.owner != self._owner_id
             or claim.attempt_number != 1
-            or attempt.task.task.spec != _child_plan(link.intent).tasks[0]
+            or attempt.task.task.spec != _child_plan(evidence.intent).tasks[0]
         ):
             return _no_effect(OperationStatus.FAILED, "operation_execution_failed")
 
+        intent = evidence.intent
         invoked = False
+        cancelled_outcome: OperationOutcome | None = None
         try:
-            projection = link.spec.context.copy()
-            request_digest = _request_digest(replace(link.spec, context=projection))
-            if request_digest != link.intent.request_digest:
+            projection = spec.context.copy()
+            request_digest = _request_digest(replace(spec, context=projection))
+            if request_digest != intent.request_digest:
                 raise DelegationContractError("invalid child assignment binding")
             context.check_active()
             remaining = context.remaining_seconds
-            timeout = (link.intent.deadline - datetime.now(UTC)).total_seconds()
+            timeout = (intent.deadline - datetime.now(UTC)).total_seconds()
             if remaining is not None:
                 timeout = min(timeout, remaining)
             if timeout <= 0:
                 raise RunDeadlineExceededError("delegation deadline exceeded")
             identity = AssignmentIdentity(
-                link.intent.delegation_id,
+                intent.delegation_id,
                 uuid4().hex,
                 claim.operation.value,
                 self._agent_id,
@@ -391,7 +303,7 @@ class DelegationOperationExecutor:
             )
             assignment = AgentAssignment(
                 replace(identity),
-                link.spec.objective,
+                spec.objective,
                 projection,
                 claim.owner,
                 claim.attempt_number,
@@ -399,25 +311,50 @@ class DelegationOperationExecutor:
             line_count = len(projection.lines)
 
             def invoke(scope: RunScope) -> OperationOutcome:
-                nonlocal invoked
-                claim.require_running(self._tasks)
-                if not self._coordination.bind(link.intent, identity):
-                    raise DelegationContractError("child claim is unavailable for dispatch")
+                nonlocal invoked, cancelled_outcome
+                intent.parent.require_running(self._tasks)
                 context.check_active()
                 scope.context.check_active()
+                if not self._coordination.bind(intent, identity):
+                    self._dispatch_rejected(intent, scope.context)
+                context.check_active()
+                scope.context.check_active()
+                if not self._coordination.authorize_dispatch(intent, identity, claim, self._tasks):
+                    self._dispatch_rejected(intent, scope.context)
                 invoked = True
                 try:
                     supplied = self._worker.execute(assignment, scope.context)
-                except (RunCancelledError, RunDeadlineExceededError):
+                except RunCancelledError:
+                    self._coordination.observe_cancel(
+                        intent, CancellationObservation.OBSERVED_DURING_RUN
+                    )
+                    raise
+                except RunDeadlineExceededError:
                     raise
                 except Exception:
                     raise RunExecutionError("delegation worker failed") from None
                 if type(supplied) is not AgentResultEnvelope:
                     raise DelegationContractError("worker returned invalid result evidence")
                 result = supplied.validate(identity, line_count)
-                claim.require_running(self._tasks)
+                try:
+                    claim.require_running(self._tasks)
+                except (TaskLeaseError, TaskStoreConflictError):
+                    self._coordination.record_late(intent, result)
+                    raise
                 outcome = _normalize(result)
-                self._coordination.stage(identity, _StagedResult(claim, outcome, result))
+                staged = StagedResult(claim, outcome, result)
+                try:
+                    saved = self._coordination.stage(intent, staged)
+                except DelegationContractError:
+                    if not self._coordination.staged_matches(intent, staged):
+                        raise
+                    claim.require_running(self._tasks)
+                    saved = True
+                if not saved:
+                    scope.context.check_active()
+                    return _blocked("operation_cancelled_possible_effect")
+                if result.status is ResultStatus.CANCELLED:
+                    cancelled_outcome = outcome
                 return outcome
 
             def cancel_worker() -> None:
@@ -426,15 +363,28 @@ class DelegationOperationExecutor:
                 )
 
             claim.require_running(self._tasks)
+            current = self._coordination.evidence()
+            if current is not None and current.cancelling:
+                self._cancellation.request()
             with self._cancellation.register(worker_context), context.on_cancel(cancel_worker):
                 outcome = self._runs.execute(invoke, context=worker_context).value
                 worker_context.check_active()
                 context.check_active()
+                if cancelled_outcome is not None:
+                    raise _DelegationCancelled(cancelled_outcome)
                 return outcome
         except RunCancelledError:
             if not invoked:
-                return _no_effect(OperationStatus.CANCELLED, "operation_cancelled")
-            return _blocked("operation_cancelled_possible_effect")
+                self._coordination.observe_cancel(intent, CancellationObservation.NOT_STARTED)
+                outcome = _no_effect(OperationStatus.CANCELLED, "operation_cancelled")
+            elif cancelled_outcome is not None:
+                outcome = cancelled_outcome
+            else:
+                self._coordination.observe_cancel(intent, CancellationObservation.UNOBSERVED)
+                outcome = _blocked("operation_cancelled_possible_effect")
+            # The outer RunCoordinator also checks cancellation after the adapter returns.
+            # Carry this evidence through its exception path instead of risking replacement.
+            raise _DelegationCancelled(outcome) from None
         except RunDeadlineExceededError:
             if not invoked:
                 return _no_effect(OperationStatus.FAILED, "operation_timeout")
@@ -443,6 +393,13 @@ class DelegationOperationExecutor:
             if not invoked:
                 return _no_effect(OperationStatus.FAILED, "operation_execution_failed")
             return _blocked()
+
+    def _dispatch_rejected(self, intent: AdmissionIntent, context: RunContext) -> None:
+        current = self._coordination.evidence()
+        if current is not None and current.intent == intent and current.cancelling:
+            context.cancel("delegation cancellation requested")
+            context.check_active()
+        raise DelegationContractError("child claim is unavailable for dispatch")
 
 
 class MultiAgentCoordinator:
@@ -455,12 +412,14 @@ class MultiAgentCoordinator:
         worker: AgentWorker,
         *,
         worker_runs: RunCoordinator | None = None,
+        coordination: CoordinationStore | None = None,
     ) -> None:
         if type(spec) is not DelegationSpec:
             raise DelegationContractError("invalid local delegation specification")
         self._tasks = tasks
         self._spec = replace(spec, context=spec.context.copy())
-        self._coordination = CoordinationStore()
+        database = tasks.database_path if isinstance(tasks, SqliteTaskStore) else None
+        self._coordination = coordination or CoordinationStore(database)
         self._cancellation = _CancellationSignal()
         self._admission = Lock()
         self._child_owner = f"delegation-child-{uuid4().hex}"
@@ -471,6 +430,7 @@ class MultiAgentCoordinator:
             owner_id=self._child_owner,
             cancellation=self._cancellation,
             runs=worker_runs or RunCoordinator(),
+            spec=self._spec,
         )
         self._children = TaskApplication(
             tasks,
@@ -480,38 +440,62 @@ class MultiAgentCoordinator:
 
     @property
     def link(self) -> AdmissionIntent | None:
-        link = self._coordination.link()
-        return link.intent if link is not None else None
+        evidence = self._coordination.evidence()
+        return evidence.intent if evidence is not None and evidence.ready else None
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         """Run the child from an existing, live parent operation."""
-        with context.on_cancel(self._cancellation.request):
+        try:
+            intent = self._reserve(attempt, context)
+        except (DelegationContractError, TaskStoreError):
+            return _blocked("child_contract_rejected")
+
+        def cancel() -> None:
+            self._cancel(intent, LOCAL_CANCEL)
+
+        with context.on_cancel(cancel):
+            try:
+                outcome = self._run_parent(intent, context)
+            except RunCancelledError:
+                cancel()
+                try:
+                    outcome = self._run_parent(intent, context, stopping=True)
+                except (DelegationContractError, OperationError, TaskStoreError):
+                    outcome = self._finish(intent, _blocked("parent_cancellation_unobserved"))
+                raise _DelegationCancelled(outcome) from None
+            except RunDeadlineExceededError:
+                self._cancel(intent, DEADLINE_CANCEL)
+                try:
+                    outcome = self._run_parent(intent, context, stopping=True)
+                except (DelegationContractError, OperationError, TaskStoreError):
+                    outcome = self._finish(intent, _blocked("parent_cancellation_unobserved"))
+            except (DelegationContractError, OperationError, TaskStoreError):
+                outcome = self._finish(intent, _blocked("child_recovery_required"))
+
+            # Preserve the selected outcome if this adapter observes the interruption first.
             try:
                 context.check_active()
-                intent, handle = self._admit_and_submit(attempt, context)
-                child = self._wait(intent, handle, context)
             except RunDeadlineExceededError:
-                self._cancellation.request()
-                return _blocked("operation_timeout")
-            except (DelegationContractError, OperationError, TaskStoreError):
-                return _blocked()
+                raise _DelegationDeadlineExceeded(outcome) from None
+            except RunCancelledError:
+                raise _DelegationCancelled(outcome) from None
+            return outcome
 
-            if self._confirmed(child) is None:
-                return _blocked("recovery_required")
-            if child.task_status is TaskStatus.SUCCEEDED:
-                return _no_effect(OperationStatus.SUCCEEDED)
-            if child.task_status is TaskStatus.CANCELLED:
-                return _no_effect(OperationStatus.CANCELLED, "operation_cancelled")
-            if child.task_status is TaskStatus.FAILED:
-                return _no_effect(OperationStatus.FAILED, "operation_execution_failed")
-            return _blocked("recovery_required")
+    def has_durable_operation_outcome(
+        self, attempt: OperationAttempt, outcome: OperationOutcome
+    ) -> bool:
+        """Confirm the returned outcome against the exact parent attempt's durable decision."""
+        if attempt.operation.status is not OperationStatus.RUNNING:
+            return False
+        evidence = self._coordination.evidence()
+        return (
+            evidence is not None
+            and evidence.intent.parent == ClaimIdentity.from_attempt(attempt)
+            and evidence.decision == outcome
+        )
 
-    def _admit_and_submit(
-        self,
-        attempt: OperationAttempt,
-        context: RunContext,
-    ) -> tuple[AdmissionIntent, OperationHandle]:
-        parent = _ClaimIdentity.from_attempt(attempt)
+    def _reserve(self, attempt: OperationAttempt, context: RunContext) -> AdmissionIntent:
+        parent = ClaimIdentity.from_attempt(attempt)
         spec = attempt.task.task.spec
         if (
             spec.executor_ref != PARENT_EXECUTOR_REF
@@ -522,119 +506,661 @@ class MultiAgentCoordinator:
         ):
             raise DelegationContractError("invalid parent operation binding")
 
-        with self._admission:
-            if parent.require_running(self._tasks).task.spec != spec:
-                raise DelegationContractError("parent operation is no longer current")
-            context.check_active()
-            timeout = self._spec.timeout_seconds
-            remaining = context.remaining_seconds
-            if remaining is not None:
-                timeout = min(timeout, remaining)
-            intent = self._coordination.reserve(
-                parent,
-                _request_digest(self._spec),
-                datetime.now(UTC) + timedelta(seconds=timeout),
-            )
-            plan = _child_plan(intent)
-            try:
-                snapshot = self._tasks.load_snapshot(plan.revision_id)
-            except TaskPlanNotFoundError:
-                snapshot = self._children.create_plan(
-                    plan,
-                    budget=BudgetSnapshot(
-                        capacity_units=1,
-                        limits=_CHILD_BUDGET,
-                    ),
-                )
-            if (
-                snapshot.plan != plan
-                or snapshot.budget.limits != _CHILD_BUDGET
-                or snapshot.budget.capacity_units != 1
-            ):
-                raise DelegationContractError("child plan does not match its admission intent")
-            self._coordination.publish(intent, self._spec)
+        if parent.require_running(self._tasks).task.spec != spec:
+            raise DelegationContractError("parent operation is no longer current")
+        context.check_active()
+        timeout = self._spec.timeout_seconds
+        if context.remaining_seconds is not None:
+            timeout = min(timeout, context.remaining_seconds)
+        return self._coordination.reserve(
+            parent,
+            _request_digest(self._spec),
+            datetime.now(UTC) + timedelta(seconds=timeout),
+            self._spec.context.digest,
+            len(self._spec.context.lines),
+        )
 
-            handle = OperationHandle(plan.revision_id, intent.operation)
-            try:
-                self._children.poll(handle)
-            except OperationNotFoundError:
-                context.check_active()
-                if datetime.now(UTC) >= intent.deadline:
-                    raise RunDeadlineExceededError("delegation deadline exceeded") from None
-                parent.require_running(self._tasks)
-                handle = self._children.submit(
-                    plan.revision_id,
-                    intent.child.task_id,
-                    operation_id=intent.operation,
-                    reservation_id=intent.reservation,
-                )
-            return intent, handle
-
-    def _wait(
-        self,
-        intent: AdmissionIntent,
-        handle: OperationHandle,
-        context: RunContext,
-    ) -> OperationPollingProjection:
+    def _run_parent(
+        self, intent: AdmissionIntent, context: RunContext, *, stopping: bool = False
+    ) -> OperationOutcome:
+        stop_at = monotonic() + 0.1
         while True:
-            context.check_active()
-            seconds = (intent.deadline - datetime.now(UTC)).total_seconds()
-            if seconds <= 0:
-                raise RunDeadlineExceededError("delegation deadline exceeded")
-            try:
-                child = self._children.wait(handle, timeout=min(seconds, 0.01))
-            except TimeoutError:
+            evidence = self._require_evidence(intent)
+            if evidence.decision is not None:
+                return evidence.decision
+            if evidence.deadline_won:
+                return self._finish_deadline(intent)
+            if not stopping:
+                context.check_active()
+                if not evidence.cancelling and datetime.now(UTC) >= intent.deadline:
+                    raise RunDeadlineExceededError("delegation deadline exceeded")
+            snapshot = self._reconcile(intent)
+            evidence = self._require_evidence(intent)
+            if evidence.decision is not None:
+                return evidence.decision
+            if evidence.deadline_won:
+                return self._finish_deadline(intent)
+            if not stopping and evidence.cancelling:
+                stopping = True
+                stop_at = monotonic() + 0.1
+            outcome = self._aggregate(evidence, snapshot)
+            if outcome is None and stopping and monotonic() >= stop_at:
+                self._coordination.observe_cancel(intent, CancellationObservation.UNOBSERVED)
+                outcome = _blocked("parent_cancellation_unobserved")
+            if outcome is not None:
+                intent.parent.require_running(self._tasks)
+                if not self._parent_budget_within_allowance(intent):
+                    outcome = _blocked("child_budget_unresolved")
+                decided = self._coordination.decide(intent, evidence.cancellation_epoch, outcome)
+                if decided is not None:
+                    return decided
                 continue
-            context.check_active()
-            if datetime.now(UTC) >= intent.deadline:
-                raise RunDeadlineExceededError("delegation deadline exceeded")
-            return child
+            sleep(0.01)
 
-    def _confirmed(self, child: OperationPollingProjection) -> AgentResultEnvelope | None:
-        staged = self._coordination.staged()
-        if (
-            child.terminal
-            and child.reservation_state is BudgetReservationState.COMMITTED
-            and staged is not None
-            and staged.claim.matches(child)
-            and child.outcome == staged.outcome
+    def _finish_deadline(self, intent: AdmissionIntent) -> OperationOutcome:
+        with suppress(DelegationContractError, OperationError, TaskStoreError):
+            self._reconcile(intent)
+            self._coordination.observe_cancel(intent, CancellationObservation.UNOBSERVED)
+        return self._finish(intent, _blocked("operation_timeout"))
+
+    def _finish(self, intent: AdmissionIntent, outcome: OperationOutcome) -> OperationOutcome:
+        # A recovery decision may lose an epoch race, but a failed journal never permits success.
+        for _ in range(9):
+            try:
+                intent.parent.require_running(self._tasks)
+                evidence = self._require_evidence(intent)
+                decided = self._coordination.decide(intent, evidence.cancellation_epoch, outcome)
+                if decided is not None:
+                    return decided
+            except (DelegationContractError, TaskStoreError):
+                break
+        return outcome
+
+    def _require_evidence(self, intent: AdmissionIntent) -> CoordinationEvidence:
+        evidence = self._coordination.evidence()
+        if evidence is None or evidence.intent != intent:
+            raise DelegationContractError("foreign delegation intent")
+        return evidence
+
+    def request_cancel(self, parent: OperationHandle, request_id: str) -> CancellationRequest:
+        """Journal cancellation for the exact admitted parent operation and signal locally."""
+        evidence = self._coordination.evidence()
+        if evidence is None or request_id.startswith("_"):
+            raise DelegationContractError("invalid parent cancellation request")
+        intent = evidence.intent
+        if (parent.plan_revision_id, parent.operation_id) != (
+            intent.parent.task.plan_revision_id,
+            intent.parent.operation,
         ):
-            return staged.envelope
-        return None
+            raise DelegationContractError("foreign parent cancellation request")
+        current = self._poll_parent(intent)
+        if current is None or current.operation_status is OperationStatus.STALE:
+            raise DelegationContractError("stale parent cancellation request")
+        if not current.terminal:
+            intent.parent.require_running(self._tasks)
+        return self._cancel(intent, request_id, parent_terminal=current.terminal)
 
-    def result(self) -> RoutingDecision | None:
-        """Read the safe routing decision after matching child and parent settlement."""
-        intent = self.link
-        if intent is None:
-            return None
+    def prepare_operation_cancellation(self, parent: OperationPollingProjection) -> bool:
+        """Tell the local scheduler whether cancellation may interrupt the parent run."""
+        evidence = self._coordination.evidence()
+        if evidence is None or not evidence.intent.parent.matches(parent):
+            return True
+        request = self._cancel(evidence.intent, LOCAL_CANCEL, parent_terminal=parent.terminal)
+        return not request.terminal_race
+
+    def _cancel(
+        self, intent: AdmissionIntent, request_id: str, *, parent_terminal: bool = False
+    ) -> CancellationRequest:
+        if request_id in (DEADLINE_CANCEL, INELIGIBLE_CANCEL):
+            request = self._coordination.request_cancel(intent, request_id, preserve_active=True)
+        else:
+            request = self._coordination.request_cancel(
+                intent, request_id, parent_terminal=parent_terminal
+            )
+        if not request.terminal_race:
+            self._cancellation.request()
+        return request
+
+    def _poll_parent(self, intent: AdmissionIntent) -> OperationPollingProjection | None:
         try:
             parent = self._tasks.poll_operation(
                 intent.parent.task.plan_revision_id,
                 intent.parent.operation,
             )
-            if (
-                not intent.parent.matches(parent)
-                or parent.task_status is not TaskStatus.SUCCEEDED
-                or parent.reservation_state is not BudgetReservationState.COMMITTED
-                or parent.outcome is None
-                or not parent.outcome.is_clean_success
-            ):
+        except (OperationNotFoundError, TaskPlanNotFoundError):
+            return None
+        return parent if intent.parent.matches(parent) else None
+
+    def reconcile(self) -> CoordinationEvidence | None:
+        """Resume one bounded reconciliation pass after opening both local stores."""
+        evidence = self._coordination.evidence()
+        if evidence is None:
+            return None
+        self._reconcile(evidence.intent, confirm_parent=True)
+        return self._require_evidence(evidence.intent)
+
+    def _reconcile(
+        self, intent: AdmissionIntent, *, confirm_parent: bool = False
+    ) -> TaskStoreSnapshot | None:
+        with self._admission:
+            try:
+                return self._reconcile_locked(intent, confirm_parent=confirm_parent)
+            except DelegationContractError:
+                self._observe_recovery(self._require_evidence(intent), None)
+                raise
+
+    def _reconcile_locked(
+        self, intent: AdmissionIntent, *, confirm_parent: bool
+    ) -> TaskStoreSnapshot | None:
+        evidence = self._require_evidence(intent)
+        snapshot = self._load_child(intent)
+        child = self._child_operation(intent, snapshot)
+        if confirm_parent and evidence.decision is not None and not evidence.parent_confirmed:
+            parent = self._poll_parent(intent)
+            if parent is not None and parent.terminal:
+                self._confirm_parent(evidence, parent)
+        eligible = (child is None or not child.terminal) and self._eligible(evidence)
+
+        if child is None:
+            snapshot = self._reconcile_unclaimed(evidence, snapshot, eligible)
+            child = self._child_operation(intent, snapshot)
+        if child is not None:
+            assert snapshot is not None
+            if not child.terminal:
+                eligible = self._eligible(self._require_evidence(intent))
+            snapshot = self._reconcile_claim(intent, snapshot, child, eligible)
+
+        self._observe_child(self._require_evidence(intent), snapshot)
+        return snapshot
+
+    def _eligible(self, evidence: CoordinationEvidence) -> bool:
+        """Check dispatch eligibility, journaling a deadline if reconciliation observes it first."""
+        intent = evidence.intent
+        if evidence.cancelling or evidence.abandoned or evidence.decision is not None:
+            return False
+        if datetime.now(UTC) >= intent.deadline:
+            self._cancel(intent, DEADLINE_CANCEL)
+            return False
+        try:
+            intent.parent.require_running(self._tasks)
+        except (
+            OperationNotFoundError,
+            TaskPlanNotFoundError,
+            TaskLeaseError,
+            TaskStoreConflictError,
+        ):
+            return False
+        return True
+
+    def _parent_budget_within_allowance(self, intent: AdmissionIntent) -> bool:
+        budget = self._tasks.load_snapshot(intent.parent.task.plan_revision_id).budget
+        if budget.budget_unmeasured or budget.budget_exceeded or budget.unresolved_units:
+            return False
+        dimensions = BudgetDimension.measured() | {BudgetDimension.MODEL_REQUESTS}
+        for dimension in dimensions:
+            limit = _CHILD_BUDGET.limit_for(dimension)
+            assert limit is not None
+            used = (
+                budget.committed_dimensions.get(dimension)
+                + budget.reserved_dimensions.get(dimension)
+                + budget.unresolved_dimensions.get(dimension)
+            )
+            if used > limit:
+                return False
+        return True
+
+    def _load_child(
+        self, intent: AdmissionIntent, *, record_recovery: bool = True
+    ) -> TaskStoreSnapshot | None:
+        plan = _child_plan(intent)
+        try:
+            snapshot = self._tasks.load_snapshot(plan.revision_id)
+        except TaskPlanNotFoundError:
+            if not self._require_evidence(intent).ready:
                 return None
-            child = self._children.poll(
-                OperationHandle(
-                    intent.child.plan_revision_id,
+            try:
+                snapshot = self._tasks.load_snapshot(plan.revision_id)
+            except TaskPlanNotFoundError:
+                if record_recovery:
+                    self._coordination.record_recovery(intent, "child_contract_rejected")
+                raise DelegationContractError("published child plan is missing") from None
+        return self._validate_child_snapshot(intent, snapshot, record_recovery=record_recovery)
+
+    def _validate_child_snapshot(
+        self, intent: AdmissionIntent, snapshot: TaskStoreSnapshot, *, record_recovery: bool = True
+    ) -> TaskStoreSnapshot:
+        if (
+            snapshot.plan != _child_plan(intent)
+            or snapshot.budget.limits != _CHILD_BUDGET
+            or snapshot.budget.capacity_units != 1
+        ):
+            if record_recovery:
+                self._coordination.record_recovery(intent, "child_contract_rejected")
+            raise DelegationContractError("child plan does not match its intent")
+        return snapshot
+
+    def _child_operation(
+        self,
+        intent: AdmissionIntent,
+        snapshot: TaskStoreSnapshot | None,
+        *,
+        record_recovery: bool = True,
+    ) -> OperationPollingProjection | None:
+        if snapshot is None:
+            return None
+        try:
+            operation = snapshot.operation(intent.operation)
+        except OperationNotFoundError:
+            task = snapshot.task(intent.child.task_id)
+            if task.attempt_number == 0 and task.current_operation_id is None:
+                return None
+            operation = None
+        if (
+            operation is None
+            or operation.task_identity != intent.child
+            or operation.reservation_id != intent.reservation
+            or operation.attempt_number != 1
+            or snapshot.task(intent.child.task_id).current_operation_id != intent.operation
+        ):
+            if record_recovery:
+                self._coordination.record_recovery(intent, "child_result_identity_mismatch")
+            raise DelegationContractError("foreign child operation evidence")
+        return OperationPollingProjection.from_snapshot(snapshot, operation)
+
+    def _reconcile_unclaimed(
+        self, evidence: CoordinationEvidence, snapshot: TaskStoreSnapshot | None, eligible: bool
+    ) -> TaskStoreSnapshot | None:
+        intent = evidence.intent
+        if not eligible or not self._parent_budget_within_allowance(intent):
+            return self._abandon(intent)
+        if (
+            _request_digest(self._spec) != intent.request_digest
+            or self._spec.context.digest != intent.context_digest
+        ):
+            self._coordination.record_recovery(intent, "child_contract_rejected")
+            raise DelegationContractError("the admitted context is unavailable")
+        if snapshot is None:
+            if not self._coordination.begin_plan_creation(intent):
+                return self._abandon(intent)
+            snapshot = self._materialize_child(intent)
+
+        published = self._coordination.publish(intent)
+        if not published or not self._eligible(self._require_evidence(intent)):
+            return self._abandon(intent)
+        if self._child_operation(intent, snapshot) is not None:
+            return snapshot
+        delivery = self._journal(intent, MessageKind.ASSIGNMENT)
+        try:
+            permitted = delivery is not None and self._coordination.authorize_assignment_submit(
+                intent, delivery
+            )
+        except DelegationContractError:
+            permitted = False
+        if not permitted:
+            return self._load_child(intent)
+        try:
+            self._children.submit(
+                intent.child.plan_revision_id,
+                intent.child.task_id,
+                operation_id=intent.operation,
+                reservation_id=intent.reservation,
+            )
+        except (OperationError, TaskStoreError):
+            snapshot = self._load_child(intent)
+            if self._child_operation(intent, snapshot) is None:
+                if not self._eligible(self._require_evidence(intent)):
+                    return self._abandon(intent)
+                raise
+        else:
+            snapshot = self._load_child(intent)
+        if self._child_operation(intent, snapshot) is not None:
+            self._ack(intent, delivery, ProcessingResult.OBSERVED)
+        return snapshot
+
+    def _materialize_child(self, intent: AdmissionIntent) -> TaskStoreSnapshot:
+        try:
+            snapshot = self._children.create_plan(
+                _child_plan(intent), budget=BudgetSnapshot(capacity_units=1, limits=_CHILD_BUDGET)
+            )
+        except TaskStoreError:
+            recovered = self._load_child(intent)
+            if recovered is None:
+                raise
+            snapshot = recovered
+        return self._validate_child_snapshot(intent, snapshot)
+
+    def _abandon(self, intent: AdmissionIntent) -> TaskStoreSnapshot | None:
+        creating = self._coordination.abandon(intent)
+        snapshot = self._load_child(intent)
+        if snapshot is None and creating:
+            # Resolve an uncertain/in-flight create with the same unique ID, then fence claims
+            # by cancelling the actual task before releasing the hold.
+            snapshot = self._materialize_child(intent)
+        delivery = self._journal(intent, MessageKind.CANCELLATION)
+        if snapshot is not None:
+            if self._child_operation(intent, snapshot) is not None:
+                return snapshot
+            task = snapshot.task(intent.child.task_id)
+            if task.status in (TaskStatus.PENDING, TaskStatus.READY):
+                with suppress(TaskStoreConflictError, OperationError):
+                    self._children.cancel_task(intent.child.plan_revision_id, intent.child.task_id)
+            snapshot = self._load_child(intent)
+            if self._child_operation(intent, snapshot) is not None:
+                return snapshot
+            if (
+                snapshot is None
+                or snapshot.task(intent.child.task_id).status is not TaskStatus.CANCELLED
+            ):
+                return snapshot
+        self._coordination.observe_cancel(intent, CancellationObservation.NOT_STARTED)
+        self._coordination.release(intent)
+        self._ack(intent, delivery, ProcessingResult.OBSERVED)
+        return snapshot
+
+    def _reconcile_claim(
+        self,
+        intent: AdmissionIntent,
+        snapshot: TaskStoreSnapshot,
+        child: OperationPollingProjection,
+        eligible: bool,
+    ) -> TaskStoreSnapshot:
+        delivery = None
+        if not eligible and not child.terminal:
+            evidence = self._require_evidence(intent)
+            if not evidence.cancelling and evidence.decision is None:
+                self._cancel(intent, INELIGIBLE_CANCEL)
+            self._cancellation.request()
+            delivery = self._journal(intent, MessageKind.CANCELLATION)
+            if (
+                child.operation_status is OperationStatus.ACCEPTED
+                and child.owner_id == self._child_owner
+            ):
+                handle = OperationHandle(intent.child.plan_revision_id, intent.operation)
+                self._children.cancel(handle)
+                refreshed = self._load_child(intent)
+                assert refreshed is not None
+                snapshot = refreshed
+
+        if not child.terminal and self._needs_expiry(intent, child):
+            try:
+                snapshot = self._tasks.expire_lease(
+                    intent.child,
                     intent.operation,
+                    expected_revision=child.task_revision,
+                )
+            except (TaskLeaseNotExpiredError, TaskStoreConflictError):
+                refreshed = self._load_child(intent)
+                assert refreshed is not None
+                snapshot = refreshed
+        current = self._child_operation(intent, snapshot)
+        assert current is not None
+        operation = snapshot.operation(intent.operation)
+        if current.operation_status is OperationStatus.STALE:
+            evidence = self._require_evidence(intent)
+            if evidence.staged is not None:
+                self._coordination.discard_stale_result(intent, evidence.staged)
+            self._coordination.record_recovery(intent, "child_orphaned")
+            if current.task_status is TaskStatus.STALE and current.outcome is not None:
+                decision = classify_stale_recovery(current.outcome)
+                if decision.action is StaleRecoveryAction.BLOCKED:
+                    try:
+                        snapshot = self._tasks.recover_stale_task(
+                            intent.child,
+                            intent.operation,
+                            expected_revision=current.task_revision,
+                            decision=decision,
+                        )
+                    except TaskStoreConflictError:
+                        refreshed = self._load_child(intent)
+                        assert refreshed is not None
+                        snapshot = refreshed
+            self._coordination.observe_cancel(intent, CancellationObservation.UNOBSERVED)
+        elif current.terminal and operation.started_at is None and current.outcome is not None:
+            if current.outcome.reason_code == "lease_expired_before_start":
+                self._coordination.record_recovery(intent, "child_orphaned_before_start")
+            self._coordination.observe_cancel(intent, CancellationObservation.NOT_STARTED)
+        if current.terminal:
+            self._ack(intent, delivery, ProcessingResult.OBSERVED)
+        return snapshot
+
+    def _needs_expiry(self, intent: AdmissionIntent, child: OperationPollingProjection) -> bool:
+        if child.operation_status is OperationStatus.ACCEPTED:
+            return True  # Only the TaskStore clock can classify an accepted lease as expired.
+        claim = ClaimIdentity(
+            intent.child,
+            intent.operation,
+            child.owner_id,
+            child.fencing_generation,
+            child.attempt_number,
+        )
+        try:
+            claim.require_running(self._tasks)
+        except (TaskLeaseError, TaskStoreConflictError):
+            return True
+        return False
+
+    def _journal(self, intent: AdmissionIntent, kind: MessageKind) -> Delivery | None:
+        recipient = (
+            intent.child_mailbox
+            if kind in {MessageKind.ASSIGNMENT, MessageKind.CANCELLATION}
+            else intent.parent_mailbox
+        )
+        try:
+            delivery = self._coordination.claim(intent, recipient, kind)
+            if delivery is not None:
+                self._coordination.journal(intent, delivery)
+            return delivery
+        except DelegationContractError:
+            return None
+
+    def _ack(
+        self, intent: AdmissionIntent, delivery: Delivery | None, result: ProcessingResult
+    ) -> None:
+        if delivery is not None:
+            # The action's evidence survives a lost or expired delivery lease.
+            with suppress(DelegationContractError):
+                self._coordination.acknowledge(intent, delivery, result)
+
+    def _observe_child(
+        self, evidence: CoordinationEvidence, snapshot: TaskStoreSnapshot | None
+    ) -> None:
+        intent = evidence.intent
+        child = self._child_operation(intent, snapshot)
+        if child is None:
+            if evidence.abandoned:
+                delivery = self._journal(intent, MessageKind.ASSIGNMENT)
+                self._ack(intent, delivery, ProcessingResult.REJECTED)
+            return
+        delivery = self._journal(intent, MessageKind.ASSIGNMENT)
+        self._ack(intent, delivery, ProcessingResult.OBSERVED)
+        if not child.terminal:
+            return
+        assert snapshot is not None
+        envelope = self._confirmed(evidence, snapshot, child)
+        pre_worker_cancel = self._pre_worker_cancel(evidence, snapshot, child)
+        if (envelope is not None and self._child_no_effect(child)) or pre_worker_cancel:
+            self._coordination.release(intent)
+        elif child.operation_status is not OperationStatus.STALE:
+            self._coordination.record_recovery(
+                intent,
+                "child_budget_unresolved"
+                if not self._budget_settled(snapshot)
+                else "child_recovery_required",
+            )
+        if evidence.cancelling:
+            observation = (
+                CancellationObservation.NOT_STARTED
+                if pre_worker_cancel
+                else CancellationObservation.TERMINAL_RACE
+                if envelope is not None
+                else CancellationObservation.UNOBSERVED
+            )
+            self._coordination.observe_cancel(intent, observation)
+            delivery = self._journal(intent, MessageKind.CANCELLATION)
+            self._ack(intent, delivery, ProcessingResult.OBSERVED)
+        delivery = self._journal(intent, MessageKind.RESULT)
+        if delivery is not None:
+            message = delivery.message
+            matches = (
+                envelope is not None
+                and message.reference == envelope.result_digest
+                and message.assignment_id == envelope.identity.assignment_id
+                and message.fence == envelope.identity.fence
+            )
+            self._ack(
+                intent,
+                delivery,
+                ProcessingResult.OBSERVED if matches else ProcessingResult.REJECTED,
+            )
+        self._observe_recovery(self._require_evidence(intent), child)
+
+    def _observe_recovery(
+        self, evidence: CoordinationEvidence, child: OperationPollingProjection | None
+    ) -> None:
+        if evidence.recovery_code is None:
+            return
+        delivery = self._journal(evidence.intent, MessageKind.RECOVERY)
+        if delivery is not None:
+            message = delivery.message
+            assignment = evidence.assignment
+            valid = message.reference == evidence.recovery_code and (
+                message.assignment_id is None
+                or (
+                    assignment is not None
+                    and child is not None
+                    and message.assignment_id == assignment.assignment_id
+                    and message.fence == assignment.fence == child.fencing_generation
                 )
             )
-        except OperationNotFoundError:
-            return None
-        envelope = self._confirmed(child)
+            self._ack(
+                evidence.intent,
+                delivery,
+                ProcessingResult.OBSERVED if valid else ProcessingResult.REJECTED,
+            )
+
+    @staticmethod
+    def _budget_settled(snapshot: TaskStoreSnapshot) -> bool:
+        budget = snapshot.budget
+        return (
+            not budget.budget_unmeasured
+            and not budget.budget_exceeded
+            and all(
+                item.state in (BudgetReservationState.COMMITTED, BudgetReservationState.RELEASED)
+                for item in budget.reservations
+            )
+        )
+
+    @staticmethod
+    def _child_no_effect(child: OperationPollingProjection) -> bool:
+        outcome = child.outcome
+        return (
+            outcome is not None
+            and outcome.effect_state is EffectState.NONE
+            and outcome.observation_completeness is ObservationCompleteness.COMPLETE
+            and not outcome.has_possible_effect
+            and not outcome.budget_unmeasured
+            and not outcome.budget_exceeded
+            and outcome.retry_safety is RetrySafety.SAFE
+        )
+
+    def _pre_worker_cancel(
+        self,
+        evidence: CoordinationEvidence,
+        snapshot: TaskStoreSnapshot,
+        child: OperationPollingProjection,
+    ) -> bool:
+        return (
+            child.task_status is TaskStatus.CANCELLED
+            and self._child_no_effect(child)
+            and self._budget_settled(snapshot)
+            and (
+                snapshot.operation(evidence.intent.operation).started_at is None
+                or not evidence.dispatched
+                or evidence.cancellation is CancellationObservation.NOT_STARTED
+            )
+        )
+
+    def _confirmed(
+        self,
+        evidence: CoordinationEvidence,
+        snapshot: TaskStoreSnapshot,
+        child: OperationPollingProjection,
+    ) -> AgentResultEnvelope | None:
+        staged = evidence.staged
         if (
-            child.task_status is TaskStatus.SUCCEEDED
-            and envelope is not None
-            and envelope.decision is not None
+            not child.terminal
+            or child.reservation_state is not BudgetReservationState.COMMITTED
+            or not self._budget_settled(snapshot)
+            or staged is None
+            or evidence.assignment is None
+            or not staged.claim.matches(child)
+            or child.outcome != staged.outcome
         ):
-            return replace(envelope.decision)
+            return None
+        envelope = staged.envelope.validate(evidence.assignment, evidence.intent.line_count)
+        return envelope if _normalize(envelope) == child.outcome else None
+
+    def _aggregate(
+        self, evidence: CoordinationEvidence, snapshot: TaskStoreSnapshot | None
+    ) -> OperationOutcome | None:
+        child = self._child_operation(evidence.intent, snapshot)
+        cancelled = _no_effect(OperationStatus.CANCELLED, "operation_cancelled")
+        if child is None:
+            if evidence.cancelling and evidence.abandoned and not evidence.capacity_held:
+                return cancelled
+            return _blocked("child_recovery_required") if evidence.abandoned else None
+        if not child.terminal:
+            return None
+        assert snapshot is not None
+        envelope = self._confirmed(evidence, snapshot, child)
+        if envelope is None:
+            if self._pre_worker_cancel(evidence, snapshot, child):
+                if evidence.cancelling:
+                    return cancelled
+                return _no_effect(OperationStatus.FAILED, "child_required_failed")
+            return _blocked(evidence.recovery_code or "child_recovery_required")
+        if not self._child_no_effect(child):
+            return _blocked("child_recovery_required")
+        if evidence.cancelling:
+            return cancelled
+        if child.task_status is TaskStatus.SUCCEEDED and envelope.decision is not None:
+            return _no_effect(OperationStatus.SUCCEEDED)
+        if child.task_status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            return _no_effect(OperationStatus.FAILED, "child_required_failed")
+        return _blocked("aggregation_policy_not_satisfied")
+
+    def _confirm_parent(
+        self, evidence: CoordinationEvidence, parent: OperationPollingProjection
+    ) -> None:
+        if parent.terminal and parent.outcome is not None and parent.outcome == evidence.decision:
+            self._coordination.confirm_parent(evidence.intent, parent.outcome)
+
+    def result(self) -> RoutingDecision | None:
+        """Read the safe routing decision after matching child and parent settlement."""
+        try:
+            evidence = self._coordination.evidence()
+            if evidence is None or not evidence.ready or evidence.decision is None:
+                return None
+            intent = evidence.intent
+            parent = self._poll_parent(intent)
+            if (
+                parent is None
+                or parent.task_status is not TaskStatus.SUCCEEDED
+                or parent.reservation_state is not BudgetReservationState.COMMITTED
+                or parent.outcome != evidence.decision
+                or not evidence.decision.is_clean_success
+                or not self._parent_budget_within_allowance(intent)
+            ):
+                return None
+            snapshot = self._load_child(intent, record_recovery=False)
+            child = self._child_operation(intent, snapshot, record_recovery=False)
+            if snapshot is None or child is None or child.task_status is not TaskStatus.SUCCEEDED:
+                return None
+            envelope = self._confirmed(evidence, snapshot, child)
+            if envelope is not None and envelope.decision is not None:
+                return replace(envelope.decision)
+        except (DelegationContractError, TaskStoreError):
+            return None
         return None
 
     def close(self) -> None:

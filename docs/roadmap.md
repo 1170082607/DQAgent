@@ -322,9 +322,10 @@ guarantees.
 **Outcome:** Delegate only work that benefits from isolation or parallel ownership.
 
 The proposed architecture decision is [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md),
-and the design-only implementation contract is in the
-[Phase 12 Detailed Design](phase-12-detailed-design.md). These documents preserve the
-`Planned` status and do not authorize implementation or claim multi-agent readiness.
+and the implementation contract is in the [Phase 12 Detailed Design](phase-12-detailed-design.md).
+T1-T2 provide an opt-in restricted-triage path with one local worker, a durable coordination
+journal, cancellation and recovery, and `all_required` settlement. Phase completion awaits
+comparative evaluation and closure evidence.
 
 The bounded starting point is one parent-to-one-child local delegation. The child is represented
 by a separate one-task plan/operation linked through the coordination boundary; an in-flight parent
