@@ -4,7 +4,7 @@
 
 This document describes the implemented Phase 8 T5-T13 architecture, the completed Phase 9 T1-T15
 foundations, the completed bounded Phase 10 T8-T11 MCP application/evaluation/closure path, and
-the completed bounded Phase 11 T0-T11 task-control path.
+the completed bounded Phase 11 T0-T11 task-control path and Phase 12 local delegation path.
 Memory management is available as a
 model-free explicit application service,
 request-time policy-filtered recall, an optional durable session read stage, a bounded context
@@ -55,6 +55,8 @@ result/usage settlement are separate coordination checks, not quality scores. Be
 pass for the frozen corpus; the benefit decision is `single_agent_preferred`, including one
 indeterminate comparison due to unresolved deadline usage. T3 is deferred. The
 [A2A v0.3.0 source comparison](learning/phase-12-delegation-protocol-comparison.md) adds no adapter.
+T5 closed the audit for the measured local v1 scope. See the
+[Phase 12 Closure Record](learning/phase-12-closure.md) for the evaluation limits and deferred work.
 The roadmap remains the source of truth for deferred capabilities.
 
 ## System Context
@@ -1142,6 +1144,7 @@ nondeterminism make it an unsuitable correctness gate.
 - [Phase 10 MCP Client Comparison](learning/phase-10-mcp-client-comparison.md)
 - [Phase 11 Planning and Task Comparison](learning/phase-11-planning-task-comparison.md)
 - [Phase 12 Detailed Design](phase-12-detailed-design.md)
+- [Phase 12 Closure Record](learning/phase-12-closure.md)
 - [Phase 10 Closure Record](learning/phase-10-closure.md)
 - [Phase 11 Closure Record](learning/phase-11-closure.md)
 - [ADR-0009: Policy-Governed Long-Term Memory](adr/0009-policy-governed-long-term-memory.md)

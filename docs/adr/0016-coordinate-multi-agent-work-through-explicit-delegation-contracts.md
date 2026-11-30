@@ -1,7 +1,8 @@
 # ADR-0016: Coordinate Multi-Agent Work Through Explicit Delegation Contracts
 
-- Status: Proposed
+- Status: Accepted for bounded local v1
 - Date: 2026-09-06
+- Accepted: 2026-11-30
 - Extends: [ADR-0015](0015-coordinate-long-running-work-through-a-durable-task-graph.md),
   [ADR-0008](0008-coordinate-end-to-end-run-above-agent-runtime.md), and
   [ADR-0011](0011-govern-tool-actions-before-side-effects.md)
@@ -9,6 +10,7 @@
   [ADR-0013](0013-load-repository-resources-through-context.md)
 - Roadmap: [Phase 12: Multi-Agent Coordination](../roadmap.md#phase-12-multi-agent-coordination)
 - Detailed design: [Phase 12 Detailed Design](../phase-12-detailed-design.md)
+- Evidence: [Phase 12 Closure Record](../learning/phase-12-closure.md)
 
 ## Context
 
@@ -49,50 +51,41 @@ successful aggregate answer is not evidence that every child was correct.
 
 ## Decision
 
-DQAgent will introduce a provider-neutral multi-agent coordination boundary above the Phase 11
-task control plane. The first implementation contract is bounded, opt-in, and local. Its minimum
-vertical slice coordinates one parent task with one child assignment at delegation depth one.
+DQAgent uses a provider-neutral multi-agent coordination boundary above the Phase 11 task control
+plane. The accepted v1 is opt-in, in-process restricted ticket triage with one parent, one child
+at delegation depth one, one child attempt, and trusted `all_required` aggregation. It has no
+workspace or external-effect tools.
 The child is admitted as a separate one-task plan/operation; the parent plan is never mutated or
 replanned while its operation is in flight. `CoordinationStore` links the exact parent task to the
 child plan and retains coordination evidence, while `TaskStore` remains the child task truth.
 
-The coordinator will reuse existing owners rather than create a second agent runtime:
+The coordinator reuses existing owners rather than create a second agent runtime:
 
 ```text
 trusted composition
     -> MultiAgentCoordinator
-         -> DelegationService
-              -> TaskApplication / TaskService / TaskStore
-              -> bounded CoordinationStore
+         -> TaskApplication / TaskService / TaskStore
+         -> bounded CoordinationStore
          -> DelegationOperationExecutor
-              -> AgentWorker
-                   -> fresh worker RunCoordinator / RunContext
-                   -> AgentRuntime or CodingAgentApplication
-                   -> existing governed tools and validators
-         -> ResultValidator -> TaskService / TaskStore
-         -> deterministic ResultAggregator
-         -> WorkspaceProvisioner (only for a frozen coding scope)
+              -> AgentWorker in a fresh RunCoordinator / RunContext
+         -> validated result and fenced task settlement
+         -> deterministic all_required aggregation
 ```
 
-This ADR is a design decision only. It does not authorize source changes, new dependencies,
-Phase 12 implementation, a package-version change, or a release claim. Phase 12 remains
-`Planned` until a separate readiness decision and implementation lifecycle establish current-HEAD
-evidence.
+Acceptance applies only to the scope verified by the T5 Final Closure. The deterministic frozen
+corpus reports `single_agent_preferred`; accepting the coordination contract does not make
+delegation the default. T3 mutable workspaces, other completion policies, cross-process workers,
+and external protocol adapters remain outside the accepted scope. This ADR does not authorize
+Phase 13 implementation, a package-version change, or a release.
 
 ### 1. Use explicit delegation contracts
 
-The coordinator admits a bounded `DelegationSpec` before any worker is started. The contract
-contains at least:
-
-- a parent task identity and one stable delegation identity;
-- a bounded objective and input artifact references;
-- an explicit output schema or result kind;
-- a context projection identity and digest;
-- a trusted allowlist of operation kinds, executor references, and technical capabilities;
-- a child budget reservation and deadline;
-- a completion policy such as `all_required`, an explicit quorum, or trusted best-effort;
-- a workspace mode and workspace lease requirements;
-- a reply mailbox identity and cancellation propagation policy.
+The coordinator admits a bounded `DelegationSpec` before any worker is started. In local v1 the
+spec carries the objective, restricted context projection, and timeout. The durable admission
+intent, child plan, and assignment bind the parent and delegation identities, input digests,
+reply mailbox, lease and fence, and child budget. Trusted composition fixes the executor,
+result contract, and `all_required` policy. These are constraints of the composed path, not fields
+that a caller or model may populate to select a different policy or workspace.
 
 Model-produced text may propose an objective or task inputs, but it cannot select its own
 executor, workspace root, policy, approval provider, secret set, budget limit, isolation
@@ -168,8 +161,9 @@ authority classification, limits, and a digest.
 
 A child worker gets a new run identity. `DelegationOperationExecutor` owns its `RunCoordinator`
 lifecycle, creates the fresh worker context, and bridges parent cancellation through an explicit
-coordinator-owned signal. A model adapter uses `AgentRuntime.execute()` inside that worker scope.
-The Phase 11 scheduler owns the operation run. Each lifecycle emits its own terminal evidence.
+coordinator-owned signal. The Phase 11 scheduler owns the operation run. Each lifecycle emits
+its own terminal evidence. A future model adapter can use `AgentRuntime.execute()` inside that
+worker scope; the closed v1 does not validate a live model worker.
 
 The child does not inherit the parent's live transcript, active context, policy, approval, secrets,
 or workspace by default. A parent may project bounded data into the assignment; projection is
@@ -196,12 +190,12 @@ atomic with the mailbox row.
 
 ### 6. Isolate mutable workspaces before parallel coding
 
-No two coding assignments may hold a lease for the same mutable workspace root. Core local
-delegation may use `none` or `read_only_snapshot` workspace modes. The mutable-copy mode is a
-triggered extension only when T0 freezes a concrete parallel-coding use case. In that mode, the
-workspace provisioner creates a child workspace from a trusted immutable baseline snapshot or
-equivalent copy and returns a logical workspace identity, a lease, baseline identity, and cleanup
-limits. The worker receives only the child workspace scope.
+The accepted triage path uses no workspace, and T3 was not triggered. An extension would require
+its own frozen parallel-coding use case. No two coding assignments may hold a lease for the same
+mutable workspace root. In a future mutable-copy mode, the workspace provisioner creates a child
+workspace from a trusted immutable baseline snapshot or equivalent copy and returns a logical
+workspace identity, a lease, baseline identity, and cleanup limits. The worker receives only the
+child workspace scope.
 
 Workspace separation is not process, host, network, credential, syscall, or descendant-process
 isolation. Those guarantees remain outside Phase 12 and are owned by the Phase 13 production
@@ -247,16 +241,17 @@ evidence.
 
 ### 9. Compare local and cross-process coordination before adopting A2A
 
-The application boundary will expose a neutral worker/transport port so that the same delegation
-contract can be exercised by:
+The accepted path uses a neutral in-process worker boundary. A separate decision may compare
+the same delegation contract across:
 
 1. an in-process deterministic worker;
 2. a bounded local subprocess worker, only as a later comparison; and
 3. a separately evaluated cross-process protocol design.
 
-The project will not implement or adopt A2A or another external protocol in the minimum local
-vertical slice. Comparison requires a selected version/source, contract mapping, failure analysis,
-and quality/latency/cost evidence against the local baseline. Any later adapter must preserve
+Local v1 implements no external protocol. T4's [A2A v0.3.0 comparison](../learning/phase-12-delegation-protocol-comparison.md)
+compares source contracts, not interoperability or runtime performance. Before adopting an
+adapter, require a selected version, contract mapping, failure analysis, and measured
+quality/latency/cost evidence against the local baseline. Any later adapter must preserve
 DQAgent's identity, authority, cancellation, result, and workspace boundaries.
 
 ## Consequences
@@ -265,13 +260,13 @@ DQAgent's identity, authority, cancellation, result, and workspace boundaries.
 - Existing task ownership, budget, effect, workflow, session, and coding evidence remain reusable.
 - Parent and child progress can be recovered from durable records even when messages are lost.
 - Duplicate delivery and duplicate claims become explicit test cases rather than hidden assumptions.
-- Parallel coding can proceed without concurrent mutation of one shared workspace.
+- Any future parallel-coding extension must prevent concurrent mutation of a shared workspace.
 - The coordinator must validate more identities and retain more bounded evidence.
 - At-least-once delivery requires idempotent message handling and makes exactly-once claims
   unavailable.
-- Local admission uses reconciliation for cross-store and filesystem crash windows; it does not
-  claim distributed atomic commit.
-- Local workspace copies add storage, setup, cleanup, and baseline-drift costs.
+- Local admission uses reconciliation for gaps between store commits; it does not claim
+  cross-store atomic commit.
+- A future workspace-copy extension would add storage, setup, cleanup, and baseline-drift costs.
 - A child run adds latency and model/tool cost; delegation is therefore opt-in and must be
   justified by evaluation.
 - A local worker or workspace copy does not provide hostile-code isolation, rollback, tenancy,

@@ -351,6 +351,19 @@ they make the comparison indeterminate without exposing the underlying diagnosti
 The separate coordination checks cover reopen after child-plan commit but before link, lost result
 ACK and redelivery, duplicate claim rejection, running orphan and stale result, required-child failure,
 invalid result, and unresolved usage. They supplement the focused T1-T2 regressions rather than
-replacing them. Reports contain only bounded public routing and observation fields, not note
+replacing them. These report metrics do not change behavior gates or baseline ranking:
+
+- `cancellation_observation` counts one sample per selected delegated deadline case. Only the
+  durable `observed_before_effect` and `observed_during_run` statuses count as worker observation;
+  a request, `unobserved`, a terminal race, or a mailbox ACK does not. The rate divides observed
+  samples by all selected samples. No sample (smoke) or missing status evidence gives a `null`
+  rate; a complete sample with `unobserved` contributes zero to the numerator.
+- `reopen-and-redeliver` reports actual result-mailbox claim attempts through the redelivery
+  claim, including the probe denied by the active lease. It reports successful claims and
+  same-message reclaims separately, and computes time from message creation to the first claim
+  and from first claim to redelivery in the `fixture_coordination_store` clock domain. These
+  fixture-clock durations are not wall time; `elapsed_seconds` still measures the whole case.
+
+Reports contain only bounded public routing and observation fields, not note
 bodies, host paths or raw errors. No live quality, protocol implementation or T3 isolation is
 measured. See the [source comparison](../docs/learning/phase-12-delegation-protocol-comparison.md).

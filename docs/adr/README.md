@@ -39,5 +39,7 @@ Start from [0000-template.md](0000-template.md).
 - [ADR-0015: Coordinate Long-Running Work Through a Durable Task Graph](0015-coordinate-long-running-work-through-a-durable-task-graph.md)
 - [ADR-0016: Coordinate Multi-Agent Work Through Explicit Delegation Contracts](0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md)
 
-ADR-0016 remains `Proposed`. See the [Phase 12 deterministic evidence](../../evaluations/README.md#phase-12-delegation-evaluation)
-and [A2A v0.3.0 source comparison](../learning/phase-12-delegation-protocol-comparison.md).
+ADR-0016 is `Accepted` for bounded local v1 restricted triage only. See the
+[Phase 12 Closure Record](../learning/phase-12-closure.md),
+[deterministic evidence](../../evaluations/README.md#phase-12-delegation-evaluation), and
+[A2A v0.3.0 source comparison](../learning/phase-12-delegation-protocol-comparison.md).

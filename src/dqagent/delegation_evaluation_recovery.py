@@ -134,6 +134,24 @@ def _reopen(path: Path, spec: DelegationSpec) -> tuple[dict[str, bool], dict[str
     no_calls_before = worker.calls == 0
     first: Delivery | None = None
     acknowledge = journal.acknowledge
+    claim = journal.claim
+    result_attempts = 0
+    result_claims: list[tuple[Delivery, datetime]] = []
+
+    def record_result_claim(delivery: Delivery | None) -> Delivery | None:
+        nonlocal result_attempts
+        result_attempts += 1
+        if delivery is not None:
+            result_claims.append((delivery, clock()))
+        return delivery
+
+    def observe_claim(
+        bound: AdmissionIntent, recipient: str, kind: MessageKind
+    ) -> Delivery | None:
+        delivery = claim(bound, recipient, kind)
+        if bound == intent and recipient == intent.parent_mailbox and kind is MessageKind.RESULT:
+            return record_result_claim(delivery)
+        return delivery
 
     def lose_result_ack(
         bound: AdmissionIntent,
@@ -148,6 +166,7 @@ def _reopen(path: Path, spec: DelegationSpec) -> tuple[dict[str, bool], dict[str
 
     with (
         MultiAgentCoordinator(tasks, spec, worker, coordination=journal) as reopened,
+        patch.object(journal, "claim", new=observe_claim),
         patch.object(journal, "acknowledge", new=lose_result_ack),
     ):
         linked = reopened.reconcile()
@@ -157,11 +176,16 @@ def _reopen(path: Path, spec: DelegationSpec) -> tuple[dict[str, bool], dict[str
     if first is None:
         raise ValueError("missing persisted result delivery")
     tasks, journal = SqliteTaskStore(path), CoordinationStore(path, clock=clock)
-    first_active = journal.claim(intent, intent.parent_mailbox, MessageKind.RESULT) is None
+    first_active = record_result_claim(
+        journal.claim(intent, intent.parent_mailbox, MessageKind.RESULT)
+    ) is None
     clock.value += timedelta(seconds=3)
-    second = journal.claim(intent, intent.parent_mailbox, MessageKind.RESULT)
+    second = record_result_claim(journal.claim(intent, intent.parent_mailbox, MessageKind.RESULT))
     if second is None:
         raise ValueError("missing redelivery")
+    redelivered = second.message == first.message and second.token != first.token
+    first_claim_at = next((when for delivery, when in result_claims if delivery == first), None)
+    second_claim_at = next((when for delivery, when in result_claims if delivery == second), None)
     stale_ack_rejected = False
     try:
         journal.acknowledge(intent, first, ProcessingResult.OBSERVED)
@@ -197,10 +221,7 @@ def _reopen(path: Path, spec: DelegationSpec) -> tuple[dict[str, bool], dict[str
             worker.calls == len(child.operations) == len(child.budget.reservations) == 1
             and child.reservation(intent.reservation).state is BudgetReservationState.COMMITTED
         ),
-        "redelivery_fenced": first_active
-        and stale_ack_rejected
-        and second.message == first.message
-        and second.token != first.token,
+        "redelivery_fenced": first_active and stale_ack_rejected and redelivered,
         "ack_idempotent_not_task_truth": ack is repeat_ack is ProcessingResult.OBSERVED
         and unpublished_after_ack,
         "polling_recovers_confirmed_result": outcome.is_clean_success
@@ -212,8 +233,24 @@ def _reopen(path: Path, spec: DelegationSpec) -> tuple[dict[str, bool], dict[str
         and messages[0].processing_result is ProcessingResult.OBSERVED,
     }, {
         "worker_invocations": worker.calls,
-        "mailbox_reclaims_exercised": 1,
-        "mailbox_redelivery_delay_seconds": 3,
+        "mailbox_clock": "fixture_coordination_store",
+        "mailbox_delivery_attempts": result_attempts,
+        "mailbox_successful_claims": len(result_claims),
+        "mailbox_reclaims_exercised": sum(
+            delivery.message.message_id == first.message.message_id
+            and delivery.token != first.token
+            for delivery, _ in result_claims
+        ),
+        "mailbox_first_delivery_latency_seconds": (
+            (first_claim_at - first.message.created_at).total_seconds()
+            if first_claim_at is not None
+            else None
+        ),
+        "mailbox_redelivery_delay_seconds": (
+            (second_claim_at - first_claim_at).total_seconds()
+            if redelivered and first_claim_at is not None and second_claim_at is not None
+            else None
+        ),
         "result_messages": len(messages),
     }
 

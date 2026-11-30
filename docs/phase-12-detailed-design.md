@@ -1,23 +1,25 @@
 # Phase 12 Detailed Design: Explicit Multi-Agent Delegation and Coordination
 
-- Status: Proposed design-only contract
+- Status: Accepted design for the bounded local v1; conditional extensions are not accepted
 - Prepared: 2026-09-06
-- Roadmap status: Phase 12 `Planned`
+- Roadmap status: Phase 12 `Complete` within the frozen local v1 (2026-11-30)
 - Normative ADR: [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md)
-- Baseline inspected: branch `phase-12-Multi-Agent-Coordination`,
+- Completion evidence: [Phase 12 Closure Record](learning/phase-12-closure.md)
+- Original design baseline: branch `phase-12-Multi-Agent-Coordination`,
   `HEAD=7065c1ab73d883a69741b8b142fa6a1fd6533f70`
 
 ## 1. Purpose and Authority
 
-This document turns the Phase 12 roadmap outcome and ADR-0016 into a bounded implementation
-contract. It is a design artifact, not implementation evidence. It does not authorize source
-changes, package-version changes, dependency additions, release-state changes, or a claim that
-multi-agent coordination is currently available.
+This document specifies the Phase 12 contracts and evaluation criteria. The Phase 12 Closure
+Record documents the implemented and verified subset: opt-in, in-process restricted ticket
+triage, with one parent and one child at depth one, one child attempt, `all_required`, no workspace,
+and no external-effect tools. Conditional or future alternatives in this design are not part of
+the completed scope.
 
 The roadmap remains the source of truth for project direction. ADR-0016 is the normative decision
 for delegation and coordination boundaries. This document defines the contracts, ownership,
-failure semantics, evaluation gates, and implementation order that a later Phase 12 readiness
-decision must validate.
+failure semantics, evaluation gates, and the checkpoint order used to validate the accepted scope.
+Completion does not authorize Phase 13 implementation, a version change, or a release.
 
 The design deliberately reuses the Phase 11 control plane:
 
@@ -89,7 +91,7 @@ an external protocol adapter before its own readiness decision.
 
 ## 2. Existing Architecture and Ownership
 
-### 2.1 Current owners reused by Phase 12
+### 2.1 Existing owners and extension boundaries
 
 | Existing component | Existing responsibility | Phase 12 relationship |
 | --- | --- | --- |
@@ -97,15 +99,15 @@ an external protocol adapter before its own readiness decision.
 | `TaskService` | Readiness and normalized operation outcome policy | Remains the only semantic task-transition policy |
 | `TaskStore` | Identity, revision, lease, fence, budget, atomic persistence | Owns child task/operation ownership and recovery |
 | `LocalBoundedScheduler` | Local claims, fresh contexts, executor calls, notifications | Dispatches bounded local assignments |
-| `DelegationOperationExecutor` | Proposed Phase 12 bridge from a claimed child operation to an assignment | Loads the exact immutable assignment and invokes one `AgentWorker`; never owns task transitions |
+| `DelegationOperationExecutor` | Phase 12 bridge from a claimed child operation to an assignment | Loads the exact immutable assignment and invokes one `AgentWorker`; never owns task transitions |
 | `RunCoordinator` | One run lifecycle and terminal evidence | The operation and worker adapters each own an explicit, distinct lifecycle |
-| `AgentRuntime` | One model/tool loop | Executes a worker's model stage only |
-| `CodingAgentApplication` | One coding request, workspace observation, validators | Runs a coding child inside a leased child workspace |
-| `Workspace` / `WorkspaceObserver` | Containment and immutable observation | Owns child-root path authority and diff evidence |
-| `ContextBuilder` | Bounded active model context | Builds assignment-specific context projections |
-| `RepositoryContextLoader` | Target-aware repository guidance | Supplies lower-authority, provenance-bound child context |
-| `PlanningService` | Strategy output and plan admission | May propose delegation tasks but cannot grant authority |
-| `EventSink` | Best-effort structured observations | Receives coordination events; never becomes recovery truth |
+| `AgentRuntime` | One model/tool loop | Runs a baseline evaluation path; reuse inside a model-backed delegated worker is outside the accepted scope |
+| `CodingAgentApplication` | One coding request, workspace observation, validators | Candidate execution owner for deferred coding delegation |
+| `Workspace` / `WorkspaceObserver` | Containment and immutable observation | Would own child-root path authority and diff evidence if T3 were activated |
+| `ContextBuilder` | Bounded active model context | Reusable for a future model-backed worker; local v1 receives a restricted note projection |
+| `RepositoryContextLoader` | Target-aware repository guidance | Candidate for explicitly admitted child context; not used for local triage |
+| `PlanningService` | Strategy output and plan admission | Cannot grant delegation authority; planner-driven delegation is outside local v1 |
+| `EventSink` | Best-effort structured observations | Events are observations, never recovery truth |
 | Evaluation runners | Case isolation and behavioral predicates | Add deterministic coordination cases through production paths |
 
 The Phase 12 layer must not reach around these owners. In particular:
@@ -117,7 +119,10 @@ The Phase 12 layer must not reach around these owners. In particular:
 - a parent summary cannot override child effect or observation evidence;
 - an evaluator cannot reproduce the coordinator state machine.
 
-### 2.2 Proposed dependency direction
+### 2.2 Conceptual dependency direction
+
+The diagram includes extension roles, not necessarily implemented types. The accepted local
+composition is described in [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md#decision).
 
 ```text
 trusted composition
@@ -159,9 +164,9 @@ EvaluationRunner
 delegation and mailbox records must reference exact task/operation identities and preserve
 transaction boundaries. It owns admission intents, parent-child links, immutable assignments,
 mailbox/idempotency records, result projections, cancellation requests, and optional workspace
-lease metadata. A local implementation may use the same SQLite database, but local v1 still uses
-explicit reconciliation across separate store and filesystem operations rather than claiming one
-atomic transaction. A remote implementation must expose every non-atomic window.
+lease metadata where a workspace extension exists. The local v1 SQLite composition uses explicit
+reconciliation across separate task and coordination commits, with no workspace allocation. A
+future filesystem or remote implementation must expose its additional non-atomic windows.
 
 ## 3. Conceptual Identities and Data Flow
 
@@ -1210,10 +1215,18 @@ denominator.
 
 ## 17. Compressed Implementation Plan
 
-The following six checkpoints are the normative Phase 12 execution units. They are intentionally
-coarse enough to own a complete failure surface. Each implementation checkpoint still stops at its
-handoff and enters the separate specialist-review, Review + Disposition, authorized Fix, and fresh
-Closure lifecycle.
+The following six checkpoints define the Phase 12 implementation and review sequence. Each
+implementation checkpoint stops at its handoff and enters the separate specialist review,
+Review + Disposition, authorized Fix, and fresh Closure lifecycle. Recorded outcomes are:
+
+| Checkpoint | Outcome |
+| --- | --- |
+| T0 | Scope frozen for local restricted triage; GO for T1 only |
+| T1 | Closed: minimal local delegation |
+| T2 | Closed: durable coordination, cancellation, and aggregation |
+| T3 | Deferred: no parallel-coding use case selected |
+| T4 | Closed: deterministic evaluation, baseline, and pinned A2A source comparison |
+| T5 | Closed: Final Audit and `P12-T5-AUD-F001`; see the [Closure Record](learning/phase-12-closure.md) for the user-authorized review exception |
 
 ```text
 T0 Readiness and frozen scope
@@ -1332,6 +1345,8 @@ artifact/credential/link gates, performs Final Audit + Disposition, waits for an
 authorized Finding Fix, and performs a fresh final Closure Review.
 
 ADR acceptance, roadmap completion, version/tag governance, and release remain separate decisions.
+The first two were recorded during formal documentation closeout after T5. Version/tag governance
+and release were not part of that closeout.
 
 ## 18. Checkpoints and Handoff Requirements
 
@@ -1414,6 +1429,7 @@ later evidence:
 ## 21. Related Material
 
 - [ADR-0016: Coordinate Multi-Agent Work Through Explicit Delegation Contracts](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md)
+- [Phase 12 Closure Record](learning/phase-12-closure.md)
 - [Phase 11 Detailed Design](phase-11-detailed-design.md)
 - [ADR-0015: Coordinate Long-Running Work Through a Durable Task Graph](adr/0015-coordinate-long-running-work-through-a-durable-task-graph.md)
 - [ADR-0008: Coordinate the End-to-End Run Above `AgentRuntime`](adr/0008-coordinate-end-to-end-run-above-agent-runtime.md)

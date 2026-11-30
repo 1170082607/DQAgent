@@ -2,6 +2,7 @@ import inspect
 import json
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,9 @@ import pytest
 from dqagent import delegation
 from dqagent import delegation_evaluation as ev
 from dqagent import delegation_evaluation_cli as cli
+from dqagent import delegation_evaluation_recovery as recovery
 from dqagent.checkpoint import JsonFileCheckpointStore, WorkflowCheckpoint
+from dqagent.coordination_store import AdmissionIntent, CoordinationStore, Delivery, MessageKind
 from dqagent.delegation_contracts import AgentAssignment, AgentResultEnvelope, ContextProjection
 from dqagent.delegation_evaluation import (
     _compare,
@@ -51,6 +54,13 @@ def test_representative_runs_all_paths_and_real_recovery() -> None:
         assert case["paths"][2]["usage"]["model_requests"] == 0
     assert deadline["reason"] == "comparison_indeterminate"
     assert not deadline["qualifies"]
+    assert wire["cancellation_observation"] == {
+        "sample_count": 1,
+        "observed_count": 0,
+        "missing_count": 0,
+        "status_counts": {"unobserved": 1},
+        "observation_rate": 0.0,
+    }
     for baseline in deadline["paths"][:2]:
         assert baseline["determinate"] and baseline["checks"]["late_result_suppressed"]
     delegated = deadline["paths"][2]
@@ -87,7 +97,93 @@ def test_smoke_cli_does_not_claim_a_representative_decision(tmp_path: Path) -> N
     assert report["mode"] == "smoke"
     assert report["comparison_count"] == 1
     assert report["decision"] is None
+    assert report["cancellation_observation"] == {
+        "sample_count": 0,
+        "observed_count": 0,
+        "missing_count": 0,
+        "status_counts": {},
+        "observation_rate": None,
+    }
     assert report["coordination"][0]["checks"]["redelivery_fenced"]
+
+
+@pytest.mark.parametrize(
+    ("status", "observed", "missing", "rate", "status_counts"),
+    [
+        (None, 0, 1, None, {}),
+        ("observed_during_run", 1, 0, 1.0, {"observed_during_run": 1}),
+        ("requested", 0, 0, 0.0, {"requested": 1}),
+    ],
+    ids=["missing-evidence", "worker-observed", "requested-only"],
+)
+def test_cancellation_report_distinguishes_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str | None,
+    observed: int,
+    missing: int,
+    rate: float | None,
+    status_counts: dict[str, int],
+) -> None:
+    delegate = ev._delegated
+
+    def project(
+        case: ev._Case, projection: ContextProjection, root: Path, remaining: float
+    ) -> ev._Analysis:
+        analysis = delegate(case, projection, root, remaining)
+        if not case.deadline:
+            return analysis
+        facts = dict(analysis.facts or {})
+        if status is None:
+            facts.pop("cancellation")
+        else:
+            facts["cancellation"] = status
+        return replace(analysis, facts=facts)
+
+    monkeypatch.setattr(ev, "_delegated", project)
+    report = run_delegation_evaluation(DEFAULT_SUITE, DEFAULT_BASELINE)
+    assert report["decision"] == "single_agent_preferred"
+    assert report["behavior_passed"] is True
+    assert report["frozen_comparison_count"] == 3
+    assert report["cancellation_observation"] == {
+        "sample_count": 1,
+        "observed_count": observed,
+        "missing_count": missing,
+        "status_counts": status_counts,
+        "observation_rate": rate,
+    }
+
+
+def test_mailbox_report_measures_real_result_claims_and_fixture_clock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    claim = CoordinationStore.claim
+    result_claims: list[Delivery | None] = []
+
+    def delay_probe(
+        store: CoordinationStore, intent: AdmissionIntent, recipient: str, kind: MessageKind
+    ) -> Delivery | None:
+        delivery = claim(store, intent, recipient, kind)
+        clock = store._clock
+        if isinstance(clock, recovery._Clock) and kind is MessageKind.RESULT:
+            result_claims.append(delivery)
+            if len(result_claims) == 2 and delivery is None:
+                clock.value += timedelta(seconds=1)
+        return delivery
+
+    monkeypatch.setattr(CoordinationStore, "claim", delay_probe)
+    output = tmp_path / "report.json"
+    assert main(["--smoke", "--output", str(output)]) == 0
+    first, blocked, second = result_claims[:3]
+    assert first is not None and blocked is None and second is not None
+    assert first.message == second.message and first.token != second.token
+    row = json.loads(output.read_text(encoding="utf-8"))["coordination"][0]
+    facts = row["observations"]
+    assert facts["mailbox_redelivery_delay_seconds"] == 4.0
+    assert facts["mailbox_first_delivery_latency_seconds"] == 0.0
+    assert facts["mailbox_clock"] == "fixture_coordination_store"
+    assert facts["mailbox_delivery_attempts"] == 3
+    assert facts["mailbox_successful_claims"] == 2
+    assert facts["mailbox_reclaims_exercised"] == 1
 
 
 @pytest.mark.parametrize("tamper", ["fixture", "schema", "field", "duplicate", "baseline", "size"])

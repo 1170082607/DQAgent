@@ -15,7 +15,7 @@ from time import perf_counter
 from typing import TypedDict, cast
 
 from dqagent.checkpoint import JsonFileCheckpointStore, WorkflowCheckpoint
-from dqagent.coordination_store import CoordinationStore
+from dqagent.coordination_store import CancellationObservation, CoordinationStore
 from dqagent.delegation import (
     PARENT_EXECUTOR_REF,
     MultiAgentCoordinator,
@@ -900,6 +900,32 @@ def _compare(case: _Case, rows: Sequence[_PathResult]) -> dict[str, object]:
     }
 
 
+def _cancellation_metrics(samples: Sequence[object]) -> dict[str, object]:
+    status_counts = {
+        status.value: count
+        for status in CancellationObservation
+        if (count := samples.count(status.value))
+    }
+    sample_count = len(samples)
+    missing_count = sample_count - sum(status_counts.values())
+    observed_count = sum(
+        status_counts.get(status.value, 0)
+        for status in (
+            CancellationObservation.OBSERVED_BEFORE_EFFECT,
+            CancellationObservation.OBSERVED_DURING_RUN,
+        )
+    )
+    return {
+        "sample_count": sample_count,
+        "observed_count": observed_count,
+        "missing_count": missing_count,
+        "status_counts": status_counts,
+        "observation_rate": (
+            observed_count / sample_count if sample_count and not missing_count else None
+        ),
+    }
+
+
 def _baseline_spec(
     cases: Sequence[_Case], delegated_budget: Mapping[str, object]
 ) -> dict[str, object]:
@@ -981,9 +1007,13 @@ def run_delegation_evaluation(
     selected = cases[:1] if smoke else cases
     delegated_identity = _delegated_usage_identity(delegated_budget)
     comparisons = []
+    cancellation_samples: list[object] = []
     for case in selected:
         # Validate expected behavior independently of the fixture router and candidate outputs.
         rows = tuple(_compare_path(case, path, delegated_identity) for path in _PATHS)
+        if case.deadline:
+            delegated = next(row for row in rows if row["path"] == "delegated")
+            cancellation_samples.append(delegated["observations"].get("cancellation"))
         comparisons.append(_compare(case, rows))
     recovery = run_recovery_cases(cases[0].note, smoke=smoke)
     delegated_passed = sum(
@@ -1015,6 +1045,7 @@ def run_delegation_evaluation(
         "behavior_passed": delegated_passed == len(selected)
         and all(case["passed"] for case in recovery),
         "workspace_isolation": "deferred",
+        "cancellation_observation": _cancellation_metrics(cancellation_samples),
         "comparisons": comparisons,
         "coordination": recovery,
     }

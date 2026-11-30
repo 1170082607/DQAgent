@@ -30,3 +30,4 @@ to an ADR when it becomes a durable project decision.
 - [Phase 8 Closure Record](phase-8-closure.md)
 - [Phase 10 Closure Record](phase-10-closure.md)
 - [Phase 11 Closure Record](phase-11-closure.md)
+- [Phase 12 Closure Record](phase-12-closure.md)

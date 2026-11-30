@@ -317,17 +317,20 @@ guarantees.
 
 ### Phase 12: Multi-Agent Coordination
 
-**Status:** Planned
+**Status:** Complete (bounded local v1)
 
 **Outcome:** Delegate only work that benefits from isolation or parallel ownership.
 
-The proposed architecture decision is [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md),
-and the implementation contract is in the [Phase 12 Detailed Design](phase-12-detailed-design.md).
+The architecture decision, [ADR-0016](adr/0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md),
+is accepted only for the measured local v1 scope. The implementation contract is in the
+[Phase 12 Detailed Design](phase-12-detailed-design.md).
 T1-T2 provide an opt-in restricted-triage path with one local worker, a durable coordination
 journal, cancellation and recovery, and `all_required` settlement. T4 adds a
 [credential-free deterministic comparison](../evaluations/README.md#phase-12-delegation-evaluation)
 and a [pinned A2A source comparison](learning/phase-12-delegation-protocol-comparison.md).
-The frozen corpus reports `single_agent_preferred`; Phase 12 final audit and closure are pending.
+The frozen corpus reports `single_agent_preferred` and retains the indeterminate deadline case in
+the comparison denominator. T5 Final Audit and Closure are complete. The
+[Phase 12 Closure Record](learning/phase-12-closure.md) records the evidence and its limitations.
 
 The bounded starting point is one parent-to-one-child local delegation. The child is represented
 by a separate one-task plan/operation linked through the coordination boundary; an in-flight parent
@@ -339,12 +342,14 @@ parallel-coding use case. T0 selected non-coding triage with no workspace, so T3
 - Add durable task ownership, result envelopes, asynchronous mailboxes, and cancellation
   propagation.
 - Define concurrency limits, duplicate claims, partial failure, and orphan recovery.
-- Isolate mutable workspaces for parallel coding tasks.
+- Isolate mutable workspaces if parallel coding is selected (T3 deferred in this phase).
 - Compare local delegation with cross-process agent protocols before adopting A2A or equivalent.
 - Evaluate quality, latency, and cost against the best single-agent baseline.
 
-Multi-agent coordination is a distributed system with nondeterministic workers. It should not be
-used as a role-playing abstraction or as a substitute for a function, tool, or workflow node.
+The local coordinator handles duplicate delivery, stale ownership, and uncertain outcomes without
+claiming a distributed service, process isolation, A2A support, or production readiness. Prefer a
+function, tool, workflow node, or one agent when it meets the same outcome. This completion does
+not authorize Phase 13 implementation or a release.
 
 ### Phase 13: Production Readiness and Capstone
 

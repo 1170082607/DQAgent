@@ -109,4 +109,5 @@ authoritative. Unknown effect and unknown usage remain unresolved unless trusted
 them. The deterministic evaluator uses controlled local fixtures and does not certify production
 readiness or arbitrary external safety.
 
-Phase 12 remains `Planned` and is not authorized by this closure.
+This Phase 11 closure did not authorize Phase 12. Its later status is tracked in the
+[roadmap](../roadmap.md#phase-12-multi-agent-coordination).

@@ -14,12 +14,13 @@ bounded planning/replanning/reflection, cancellation/notification observability,
 production-path deterministic task evaluator with a 15-case representative baseline. Release
 version `0.10.0` does not claim production, live-model, arbitrary-server, external-state,
 distributed, rollback, exactly-once, durable-notification, or host/process isolation readiness.
-Phase 12 has an opt-in checkpoint implementation for restricted ticket triage. It coordinates one
-local in-process child via a separate task plan, a bounded SQLite mailbox, and fenced parent and
-child settlement. Its [deterministic comparison](evaluations/README.md#phase-12-delegation-evaluation)
-reports `single_agent_preferred` for the frozen triage corpus. The deadline case retains
-unresolved usage rather than claiming a measured delegation benefit. T3 mutable workspaces are
-deferred; Phase 12 final audit and closure are pending.
+Phase 12 is complete within its bounded local v1 scope for opt-in restricted ticket triage. It
+coordinates one in-process child via a separate task plan, a bounded SQLite mailbox, and fenced
+parent and child settlement. Its [deterministic comparison](evaluations/README.md#phase-12-delegation-evaluation)
+reports `single_agent_preferred` for the frozen triage corpus and retains the deadline case with
+unresolved usage in the comparison. T3 mutable workspaces are deferred. The
+[Phase 12 Closure Record](docs/learning/phase-12-closure.md) documents the evidence and limits;
+phase completion is not a release or a production-readiness claim.
 DQAgent supports durable bounded sessions, explicit local RAG, optional
 exact-scope read-only memory recall, explicit source-to-transient-candidate extraction, and the
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
@@ -540,6 +541,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Phase 11 Detailed Design](docs/phase-11-detailed-design.md)
 - [Phase 11 Planning and Task Comparison](docs/learning/phase-11-planning-task-comparison.md)
 - [Phase 12 Detailed Design](docs/phase-12-detailed-design.md)
+- [Phase 12 Closure Record](docs/learning/phase-12-closure.md)
 - [Behavioral Evaluations](evaluations/README.md)
 
 ## License
