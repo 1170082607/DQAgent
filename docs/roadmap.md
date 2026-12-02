@@ -353,18 +353,34 @@ not authorize Phase 13 implementation or a release.
 
 ### Phase 13: Production Readiness and Capstone
 
-**Status:** Planned
+**Status:** In preparation (T0 ready; no implementation authorized)
 
 **Outcome:** Demonstrate and operate one coherent agent product under production constraints.
 
-- Integrate the accumulated capabilities into a repository-maintenance capstone or another domain
-  chosen through an ADR before this phase begins.
-- Add streaming and user-visible progress without weakening terminal-state guarantees.
-- Add durable telemetry delivery, cost budgets, rate limiting, backpressure, and overload behavior.
-- Define authentication, tenancy, secret management, data retention, and audit requirements.
-- Move untrusted execution behind a process, container, or remote-worker isolation boundary.
+[ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md) selects a bounded
+repository-maintenance product for T0: a local single-operator CLI takes one reproducible repair
+ticket and delivers a reviewable patch and validation evidence. It does not merge, push, or make
+a public service. The [Phase 13 Detailed Design](phase-13-detailed-design.md) defines the
+T0-T6 checkpoint order, operating boundaries, and required evidence.
+
+- Integrate the accumulated capabilities into one product flow. Keep one coding agent by
+  default, exercise selected retrieval, memory, session and read-only MCP capabilities in a
+  relevant opt-in profile, and retain the Phase 12 delegation comparison without forcing it.
+- Perform a required, shallow source-package migration after the controlled product slice.
+  Group existing code by responsibility, preserving public imports, CLI entry points, behavior,
+  and deterministic baselines.
+- Implement and verify one execution sandbox for repository-controlled code without silent
+  fallback to the local subprocess backend.
+- Add streaming task progress and recovery without weakening terminal-state guarantees.
+- Add bounded durable telemetry delivery, budgets, rate limiting, backpressure, and overload
+  behavior. Define local operator authorization, tenancy limits, secret handling, retention and
+  audit.
 - Run fault-injection, load, recovery, security, and end-to-end evaluation suites.
-- Publish an architecture narrative, benchmark report, operations runbook, and recorded demo.
+- Deliver a quickstart, architecture narrative, benchmark report, operations runbook, recorded
+  demo, and interview questions and reference answers grounded in implementation evidence.
+
+T0 is scope and readiness only. Starting T1, accepting the proposed ADR as implemented,
+and releasing remain separate decisions.
 
 This phase closes production gaps; it does not postpone all production thinking. The cross-cutting
 tracks below apply from Phase 4 onward.

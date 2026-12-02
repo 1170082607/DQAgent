@@ -26,6 +26,11 @@ exact-scope read-only memory recall, explicit source-to-transient-candidate extr
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
 workspace actions, bounded diffs, trusted validators, and deterministic regression tests.
 
+Phase 13 is at T0 readiness. The
+[Phase 13 Detailed Design](docs/phase-13-detailed-design.md) describes the repository-maintenance
+capstone, required shallow package migration, and sandbox acceptance gates. These are planned
+capabilities; there is no Phase 13 implementation or new isolation claim at T0.
+
 ## Goals
 
 - Learn the core abstractions and execution models behind modern AI Agents.

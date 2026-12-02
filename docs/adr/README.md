@@ -38,8 +38,12 @@ Start from [0000-template.md](0000-template.md).
 - [ADR-0014: Integrate MCP Tools Through a Governed Client Boundary](0014-integrate-mcp-tools-through-governed-client.md)
 - [ADR-0015: Coordinate Long-Running Work Through a Durable Task Graph](0015-coordinate-long-running-work-through-a-durable-task-graph.md)
 - [ADR-0016: Coordinate Multi-Agent Work Through Explicit Delegation Contracts](0016-coordinate-multi-agent-work-through-explicit-delegation-contracts.md)
+- [ADR-0017: Deliver a Bounded Repository-Maintenance Capstone](0017-deliver-a-bounded-repository-maintenance-capstone.md)
 
 ADR-0016 is `Accepted` for bounded local v1 restricted triage only. See the
 [Phase 12 Closure Record](../learning/phase-12-closure.md),
 [deterministic evidence](../../evaluations/README.md#phase-12-delegation-evaluation), and
 [A2A v0.3.0 source comparison](../learning/phase-12-delegation-protocol-comparison.md).
+
+ADR-0017 is `Proposed` and records the scope selected for Phase 13 T0. See the
+[Phase 13 Detailed Design](../phase-13-detailed-design.md) for implementation gates and limits.
