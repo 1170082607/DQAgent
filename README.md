@@ -26,10 +26,10 @@ exact-scope read-only memory recall, explicit source-to-transient-candidate extr
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
 workspace actions, bounded diffs, trusted validators, and deterministic regression tests.
 
-Phase 13 is at T0 readiness. The
-[Phase 13 Detailed Design](docs/phase-13-detailed-design.md) describes the repository-maintenance
-capstone, required shallow package migration, and sandbox acceptance gates. These are planned
-capabilities; there is no Phase 13 implementation or new isolation claim at T0.
+The [Phase 13 Detailed Design](docs/phase-13-detailed-design.md) describes the repository-maintenance
+capstone, required shallow package migration, and sandbox acceptance gates. The
+[controlled repair](docs/phase-13-controlled-repair.md) exercises the bundled pagination fixture
+offline. It is not a Phase 13 completion or an isolation claim.
 
 ## Goals
 
