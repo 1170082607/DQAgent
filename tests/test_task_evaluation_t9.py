@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-import dqagent.task_evaluation as task_evaluation
+from dqagent.evaluators import task_evaluation
 from dqagent.task_application import TaskApplication, TaskService
 from dqagent.task_evaluation import (
     TaskEvaluationCaseResult,

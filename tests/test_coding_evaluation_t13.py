@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from dqagent import coding as coding_module
-from dqagent import coding_evaluation as coding_evaluation_module
 from dqagent.coding import CodingFailureEvidence
 from dqagent.coding_evaluation import (
     CodingEvaluationDefinitionError,
@@ -16,6 +15,7 @@ from dqagent.coding_evaluation import (
     load_coding_evaluation_suite,
 )
 from dqagent.coding_evaluation_cli import main as coding_evaluation_cli_main
+from dqagent.evaluators import coding_evaluation as coding_evaluation_module
 from dqagent.events import RunEventType
 from dqagent.tool_governance import ApprovalOutcome, EffectState
 from dqagent.validators import TaskVerdict

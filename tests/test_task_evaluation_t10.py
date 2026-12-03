@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-import dqagent.task_evaluation as task_evaluation
 from dqagent.errors import PlanAdmissionError
+from dqagent.evaluators import task_evaluation
 from dqagent.planning import ReflectionNote, ReflectionResult
 from dqagent.task_application import TaskApplication
 from dqagent.task_evaluation import (

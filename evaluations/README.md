@@ -1,5 +1,8 @@
 # Behavioral Evaluations
 
+Runner implementations are under [`dqagent.evaluators`](../src/dqagent/evaluators/). The existing
+console commands and `python -m dqagent.*_evaluation_cli` entry modules are unchanged.
+
 ## Phase 11 Task Evaluation
 
 `cases/phase-11-task-smoke-v1.json` is the versioned deterministic T9 substrate for the durable
@@ -270,8 +273,10 @@ deterministic cases and runs the production `MCPAgentApplication`. The cases cov
 The representative suite directly covers a pre-send timeout and a real stdio cancellation after
 possible send; repeated cursors, local/direct catalog collisions, and EOF-after-send remain covered
 by focused MCP tests and the T9 smoke suite. The suite stays small rather than duplicating every
-combinatorial boundary. The controlled stdio fixture is test infrastructure, not a supported DQAgent
-MCP server.
+combinatorial boundary. The [controlled stdio fixture](../src/dqagent/evaluators/_mcp_stdio_fixture.py)
+ships beside the evaluator. The command in the case JSON remains a logical identifier; the runner
+checks the bundled script's digest and executes it with the current Python interpreter. This is test
+infrastructure, not a supported DQAgent MCP server.
 
 Run the representative suite locally:
 

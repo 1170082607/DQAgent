@@ -10,11 +10,11 @@ from dotenv import load_dotenv
 
 from dqagent.config import Settings
 from dqagent.errors import DQAgentError
-from dqagent.providers import create_llm_client
-from dqagent.retrieval_answer_evaluation import (
+from dqagent.evaluators.retrieval_answer_evaluation import (
     RetrievalAnswerEvaluationRunner,
     load_retrieval_answer_evaluation_suite,
 )
+from dqagent.providers import create_llm_client
 
 DEFAULT_SUITE = Path("evaluations/cases/phase-7-rag-answer-v1.json")
 

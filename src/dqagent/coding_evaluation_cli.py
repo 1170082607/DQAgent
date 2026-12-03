@@ -8,12 +8,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from dqagent.coding_evaluation import (
+from dqagent.errors import DQAgentError
+from dqagent.evaluators.coding_evaluation import (
     CodingEvaluationMode,
     CodingEvaluationRunner,
     load_coding_evaluation_suite,
 )
-from dqagent.errors import DQAgentError
 
 DEFAULT_SUITE = Path("evaluations/cases/phase-9-coding-baseline-v1.json")
 DEFAULT_OUTPUT = Path(".local/evaluations/phase-9-coding-baseline-report.json")

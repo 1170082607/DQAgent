@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 from dqagent.config import Settings
 from dqagent.errors import DQAgentError
-from dqagent.evaluation import EvaluationMode, EvaluationRunner, load_evaluation_suite
+from dqagent.evaluators.evaluation import EvaluationMode, EvaluationRunner, load_evaluation_suite
 from dqagent.providers import create_llm_client
 
 DEFAULT_SUITE = Path("evaluations/cases/phase-3-baseline-v1.json")

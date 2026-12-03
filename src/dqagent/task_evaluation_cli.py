@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dqagent.errors import DQAgentError
-from dqagent.task_evaluation import (
+from dqagent.evaluators.task_evaluation import (
     TaskEvaluationMode,
     TaskEvaluationRunner,
     load_task_evaluation_suite,

@@ -166,7 +166,7 @@ Module ownership and dependency direction are concrete:
   attempted in `finally`.
 - `mcp_cli.py` owns strict config-file/provider composition, foreground or fail-closed approval,
   sanitized output, and exit status.
-- `mcp_evaluation.py` consumes `MCPAgentApplication`; most cases use `ScriptedMCPClient`, while
+- `evaluators/mcp_evaluation.py` consumes `MCPAgentApplication`; most cases use `ScriptedMCPClient`, while
   one representative case uses the controlled stdio fixture through a bounded evaluator adapter.
   It has no alternate catalog, registry, governance, or agent loop.
 
@@ -618,6 +618,10 @@ event. Absence remains `None`, so reports do not confuse unknown usage with zero
 
 ## Evaluation Harness
 
+Evaluator implementations live under [`dqagent.evaluators`](../src/dqagent/evaluators/). They
+consume production applications and do not own application state. CLI modules stay at the root;
+legacy evaluator module paths re-export the same public objects.
+
 Evaluation suites are JSON documents with a schema version, suite identity, and isolated cases. Each
 case defines input, eligible modes, expected answer predicates, exact ordered tool behavior, trace
 constraints, and deterministic completion fixtures when applicable.
@@ -849,6 +853,10 @@ one allowed source and that chunk contains the same lexical claim. This tests ci
 source linkage, not semantic entailment.
 
 ## Dependency Rules
+
+Delegation contracts, orchestration, and coordination evidence live under
+[`dqagent.coordination`](../src/dqagent/coordination/). Coordination uses the existing task APIs;
+`TaskStore` still owns task facts. Legacy coordination module paths forward to the new owners.
 
 ```text
 CLI -> AgentApplication -> RunCoordinator + AgentRuntime

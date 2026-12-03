@@ -7,22 +7,22 @@ from pathlib import Path
 
 import pytest
 
-from dqagent import delegation
-from dqagent import delegation_evaluation as ev
 from dqagent import delegation_evaluation_cli as cli
-from dqagent import delegation_evaluation_recovery as recovery
 from dqagent.checkpoint import JsonFileCheckpointStore, WorkflowCheckpoint
+from dqagent.coordination import delegation
 from dqagent.coordination_store import AdmissionIntent, CoordinationStore, Delivery, MessageKind
 from dqagent.delegation_contracts import AgentAssignment, AgentResultEnvelope, ContextProjection
-from dqagent.delegation_evaluation import (
+from dqagent.delegation_evaluation_cli import DEFAULT_BASELINE, DEFAULT_SUITE, main
+from dqagent.errors import CheckpointError, RunDeadlineExceededError
+from dqagent.evaluators import delegation_evaluation as ev
+from dqagent.evaluators import delegation_evaluation_recovery as recovery
+from dqagent.evaluators.delegation_evaluation import (
     _compare,
     _load_cases,
     _PathResult,
     baseline_manifest,
     run_delegation_evaluation,
 )
-from dqagent.delegation_evaluation_cli import DEFAULT_BASELINE, DEFAULT_SUITE, main
-from dqagent.errors import CheckpointError, RunDeadlineExceededError
 from dqagent.events import RunEvent, RunState
 from dqagent.execution import RunContext
 from dqagent.models import Completion, ConversationItem, ToolDefinition

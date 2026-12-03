@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dqagent.errors import DQAgentError
-from dqagent.memory_evaluation import (
+from dqagent.evaluators.memory_evaluation import (
     MemoryEvaluationRunner,
     load_memory_evaluation_suite,
 )

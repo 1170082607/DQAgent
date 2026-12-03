@@ -9,15 +9,15 @@ from uuid import uuid4
 
 import pytest
 
-from dqagent import delegation
-from dqagent.coordination_store import DEADLINE_CANCEL
-from dqagent.delegation import (
+from dqagent.coordination import delegation
+from dqagent.coordination.delegation import (
     PARENT_EXECUTOR_REF,
     CoordinationStore,
     DelegationOperationExecutor,
     MultiAgentCoordinator,
     _CancellationSignal,
 )
+from dqagent.coordination_store import DEADLINE_CANCEL
 from dqagent.delegation_contracts import (
     AgentAssignment,
     AgentResultEnvelope,

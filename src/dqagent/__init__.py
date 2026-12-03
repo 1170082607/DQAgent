@@ -22,29 +22,6 @@ from dqagent.coding import (
     create_coding_agent_application,
     create_coding_application,
 )
-from dqagent.coding_evaluation import (
-    CODING_EVALUATION_REPORT_SCHEMA_VERSION,
-    CODING_EVALUATION_SCHEMA_VERSION,
-    CodingEvaluationCase,
-    CodingEvaluationCaseResult,
-    CodingEvaluationChangeExpectation,
-    CodingEvaluationCheck,
-    CodingEvaluationComposition,
-    CodingEvaluationDefinitionError,
-    CodingEvaluationDiffExpectation,
-    CodingEvaluationExpected,
-    CodingEvaluationFixture,
-    CodingEvaluationLimits,
-    CodingEvaluationMode,
-    CodingEvaluationReport,
-    CodingEvaluationRunner,
-    CodingEvaluationSuite,
-    CodingEvaluationValidatorExpectation,
-    CodingEvaluationValidatorFixture,
-    CodingRepositoryFixture,
-    compute_coding_fixture_digest,
-    load_coding_evaluation_suite,
-)
 from dqagent.coding_tools import (
     CODING_TOOL_LIMITS,
     DEFAULT_CODING_TOOL_LIMITS,
@@ -90,6 +67,45 @@ from dqagent.context import (
     SummaryDraft,
     SummaryMethod,
     SummaryProvenance,
+)
+from dqagent.evaluators.coding_evaluation import (
+    CODING_EVALUATION_REPORT_SCHEMA_VERSION,
+    CODING_EVALUATION_SCHEMA_VERSION,
+    CodingEvaluationCase,
+    CodingEvaluationCaseResult,
+    CodingEvaluationChangeExpectation,
+    CodingEvaluationCheck,
+    CodingEvaluationComposition,
+    CodingEvaluationDefinitionError,
+    CodingEvaluationDiffExpectation,
+    CodingEvaluationExpected,
+    CodingEvaluationFixture,
+    CodingEvaluationLimits,
+    CodingEvaluationMode,
+    CodingEvaluationReport,
+    CodingEvaluationRunner,
+    CodingEvaluationSuite,
+    CodingEvaluationValidatorExpectation,
+    CodingEvaluationValidatorFixture,
+    CodingRepositoryFixture,
+    compute_coding_fixture_digest,
+    load_coding_evaluation_suite,
+)
+from dqagent.evaluators.task_evaluation import (
+    TASK_EVALUATION_REPORT_SCHEMA_VERSION,
+    TASK_EVALUATION_SCHEMA_VERSION,
+    TaskEvaluationCase,
+    TaskEvaluationCaseResult,
+    TaskEvaluationCheck,
+    TaskEvaluationDefinitionError,
+    TaskEvaluationExpected,
+    TaskEvaluationFixture,
+    TaskEvaluationMode,
+    TaskEvaluationReport,
+    TaskEvaluationRunner,
+    TaskEvaluationSuite,
+    compute_task_fixture_digest,
+    load_task_evaluation_suite,
 )
 from dqagent.events import RunEvent, RunEventType, RunState
 from dqagent.execution import RunContext
@@ -263,22 +279,6 @@ from dqagent.subprocesses import (
     validate_isolation_capabilities,
 )
 from dqagent.task_application import TaskApplication, TaskService
-from dqagent.task_evaluation import (
-    TASK_EVALUATION_REPORT_SCHEMA_VERSION,
-    TASK_EVALUATION_SCHEMA_VERSION,
-    TaskEvaluationCase,
-    TaskEvaluationCaseResult,
-    TaskEvaluationCheck,
-    TaskEvaluationDefinitionError,
-    TaskEvaluationExpected,
-    TaskEvaluationFixture,
-    TaskEvaluationMode,
-    TaskEvaluationReport,
-    TaskEvaluationRunner,
-    TaskEvaluationSuite,
-    compute_task_fixture_digest,
-    load_task_evaluation_suite,
-)
 from dqagent.task_operations import (
     DeterministicOperationExecutor,
     LocalBoundedScheduler,

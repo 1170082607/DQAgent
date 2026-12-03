@@ -5,7 +5,6 @@ import json
 import os
 import sys
 from dataclasses import replace
-from pathlib import Path
 from threading import Thread
 from time import sleep
 
@@ -14,6 +13,7 @@ from mcp_types import CallToolResult, ListToolsResult, Tool
 
 import dqagent.mcp_tools as mcp_tools
 from dqagent.errors import RunCancelledError
+from dqagent.evaluators.mcp_evaluation import _STDIO_FIXTURE_PATH
 from dqagent.events import RunEventEmitter, RunEventType, RunState
 from dqagent.execution import RunContext
 from dqagent.mcp import (
@@ -39,7 +39,7 @@ from dqagent.models import ToolCall, ToolErrorCode, ToolOutcome
 from dqagent.tool_governance import EffectState
 from dqagent.tools import ToolExecutionContext, ToolRegistry, _RunActionRecordCollector
 
-FIXTURE = Path(__file__).parent / "fixtures" / "mcp_stdio_fixture.py"
+FIXTURE = _STDIO_FIXTURE_PATH
 INPUT_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",

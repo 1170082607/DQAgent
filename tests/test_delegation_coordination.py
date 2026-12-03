@@ -7,7 +7,14 @@ from threading import Event
 
 import pytest
 
-from dqagent import delegation
+from dqagent.coordination import delegation
+from dqagent.coordination.delegation import (
+    _CHILD_BUDGET,
+    PARENT_EXECUTOR_REF,
+    MultiAgentCoordinator,
+    _child_plan,
+    _normalize,
+)
 from dqagent.coordination_store import (
     DEADLINE_CANCEL,
     INELIGIBLE_CANCEL,
@@ -20,13 +27,6 @@ from dqagent.coordination_store import (
     MessageKind,
     ProcessingResult,
     StagedResult,
-)
-from dqagent.delegation import (
-    _CHILD_BUDGET,
-    PARENT_EXECUTOR_REF,
-    MultiAgentCoordinator,
-    _child_plan,
-    _normalize,
 )
 from dqagent.delegation_contracts import (
     AgentAssignment,

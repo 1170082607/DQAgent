@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dqagent.errors import DQAgentError
-from dqagent.retrieval_evaluation import (
+from dqagent.evaluators.retrieval_evaluation import (
     RetrievalEvaluationRunner,
     load_retrieval_evaluation_suite,
 )

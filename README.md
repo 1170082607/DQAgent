@@ -473,15 +473,15 @@ src/dqagent/       Application and provider code
 src/dqagent/runtime.py Observable agent runtime and retry policy
 src/dqagent/execution.py Run identity, deadline, and cancellation context
 src/dqagent/events.py Shared agent/workflow lifecycle events
-src/dqagent/evaluation.py Behavioral case loader, runner, checks, and reports
-src/dqagent/task_evaluation.py Versioned Phase 11 task-control-plane smoke/representative runner
-and reports
+src/dqagent/evaluators/ Behavioral, context, retrieval, memory, coding, MCP, task, and delegation evaluators
+src/dqagent/evaluators/task_evaluation.py Versioned Phase 11 task-control-plane smoke/representative runner and reports
+src/dqagent/coordination/ Delegation contracts, orchestration, and durable coordination evidence
 src/dqagent/task_evaluation_cli.py `dqagent-task-eval` command-line entry point
 src/dqagent/context.py Prompt assembly, knowledge loading, budgets, and compaction
 src/dqagent/repository_context.py Contained instructions, skill catalog/body loading, and provenance
 src/dqagent/coding.py Production coding application and bounded run evidence
 src/dqagent/coding_cli.py Foreground `dqagent-code` composition and output boundary
-src/dqagent/coding_evaluation.py Versioned disposable coding cases and production-path reports
+src/dqagent/evaluators/coding_evaluation.py Versioned disposable coding cases and production-path reports
 src/dqagent/coding_evaluation_cli.py `dqagent-coding-eval` command-line entry point
 src/dqagent/mcp.py Bounded MCP config, catalog, client, and protocol-neutral values
 src/dqagent/mcp_transport.py Official SDK v2 stdio lifecycle and result projection
@@ -489,9 +489,9 @@ src/dqagent/mcp_tools.py Governed MCP adapters and content-free action records
 src/dqagent/mcp_application.py One-run MCP application and failure evidence
 src/dqagent/mcp_cli.py Foreground `dqagent-mcp` composition and safe output boundary
 src/dqagent/session.py Durable transcript model and session stores
-src/dqagent/context_evaluation.py Deterministic context regression runner
+src/dqagent/evaluators/context_evaluation.py Deterministic context regression runner
 src/dqagent/retrieval.py Ingestion, embedding, local index, retrieval, and provenance
-src/dqagent/retrieval_evaluation.py Recall-oriented retrieval regression runner
+src/dqagent/evaluators/retrieval_evaluation.py Recall-oriented retrieval regression runner
 src/dqagent/memory.py Domain values and policy contracts for selected memory
 src/dqagent/memory_consolidation.py Store-neutral deterministic consolidation
 src/dqagent/memory_service.py Explicit memory management application service
@@ -501,7 +501,7 @@ src/dqagent/memory_cli.py Independent model-free memory management CLI
 src/dqagent/task_application.py TaskService and TaskApplication composition root
 src/dqagent/task_operations.py Operation port, local scheduler, handles, polling, and state-owner adapters
 src/dqagent/planning.py Provider-neutral strategies, authority validation, replan, and reflection
-src/dqagent/memory_evaluation.py Production-path Phase 8 memory evaluation runner and metrics
+src/dqagent/evaluators/memory_evaluation.py Production-path Phase 8 memory evaluation runner and metrics
 src/dqagent/memory_evaluation_cli.py Credential-free Phase 8 memory evaluation CLI
 src/dqagent/workflow.py Deterministic workflow definition and runner
 src/dqagent/checkpoint.py Workflow checkpoint contract and stores

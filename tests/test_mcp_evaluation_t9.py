@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import dqagent.mcp_application as mcp_application
-import dqagent.mcp_evaluation as mcp_evaluation
+from dqagent.evaluators import mcp_evaluation
 from dqagent.events import RunEvent, RunEventType, RunState
 from dqagent.mcp import MCPClientCloseResult, MCPConfigurationError
 from dqagent.mcp_evaluation import (

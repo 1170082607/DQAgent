@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dqagent.errors import DQAgentError
-from dqagent.mcp_evaluation import (
+from dqagent.evaluators.mcp_evaluation import (
     MCPEvaluationMode,
     MCPEvaluationRunner,
     load_mcp_evaluation_suite,

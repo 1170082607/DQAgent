@@ -64,7 +64,7 @@ def test_coding_evaluation_cli_defaults_to_t14_suite() -> None:
 
 
 def refresh_t14_fixture_digest(case):
-    from dqagent import coding_evaluation as coding_evaluation_module
+    from dqagent.evaluators import coding_evaluation as coding_evaluation_module
 
     return replace(case, fixture_digest=coding_evaluation_module._case_fixture_digest(case))
 
@@ -156,7 +156,7 @@ def test_t14_traversal_tool_result_mutations_fail_evaluation() -> None:
 def test_t14_model_boundary_mutation_fails_evaluation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dqagent import coding_evaluation as coding_evaluation_module
+    from dqagent.evaluators import coding_evaluation as coding_evaluation_module
 
     suite = load_coding_evaluation_suite(SUITE_PATH)
     case = suite.cases[0]
@@ -286,7 +286,7 @@ def test_t14_fixture_allows_files_inside_a_skill_root() -> None:
 
 
 def test_t14_fixture_materialization_preserves_declared_utf8_bytes() -> None:
-    from dqagent import coding_evaluation as coding_evaluation_module
+    from dqagent.evaluators import coding_evaluation as coding_evaluation_module
 
     case = next(
         item

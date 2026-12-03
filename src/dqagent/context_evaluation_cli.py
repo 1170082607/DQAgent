@@ -6,11 +6,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from dqagent.context_evaluation import (
+from dqagent.errors import DQAgentError
+from dqagent.evaluators.context_evaluation import (
     ContextEvaluationRunner,
     load_context_evaluation_suite,
 )
-from dqagent.errors import DQAgentError
 
 DEFAULT_SUITE = Path("evaluations/cases/phase-6-context-v1.json")
 

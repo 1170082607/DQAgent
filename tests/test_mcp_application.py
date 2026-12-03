@@ -13,6 +13,7 @@ import dqagent.mcp_application as mcp_application
 from dqagent import mcp_cli
 from dqagent.approval_cli import ForegroundApprovalProvider
 from dqagent.errors import ErrorCategory, LLMProviderError
+from dqagent.evaluators.mcp_evaluation import _STDIO_FIXTURE_PATH
 from dqagent.events import RunEventType, RunState
 from dqagent.execution import RunContext
 from dqagent.mcp import (
@@ -50,7 +51,7 @@ from dqagent.models import (
 from dqagent.runtime import AgentRunResult
 from dqagent.tool_governance import ApprovalOutcome, EffectState, ScriptedApprovalProvider
 
-FIXTURE = Path(__file__).parent / "fixtures" / "mcp_stdio_fixture.py"
+FIXTURE = _STDIO_FIXTURE_PATH
 SCHEMA = {
     "type": "object",
     "properties": {"query": {"type": "string", "maxLength": 32}},

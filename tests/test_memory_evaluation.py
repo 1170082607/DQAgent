@@ -7,7 +7,7 @@ import pytest
 from dqagent import memory_evaluation_cli
 from dqagent.context import ContextBuilder
 from dqagent.errors import DQAgentError
-from dqagent.memory_evaluation import (
+from dqagent.evaluators.memory_evaluation import (
     MemoryEvaluationRunner,
     _ScriptedAnswerLLM,
     load_memory_evaluation_suite,
@@ -82,7 +82,7 @@ def test_memory_answer_fixture_requires_expected_memory_context() -> None:
 def test_answer_utilization_rejects_an_answer_that_ignores_available_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import dqagent.memory_evaluation as memory_evaluation
+    from dqagent.evaluators import memory_evaluation
 
     original_complete = memory_evaluation._ScriptedAnswerLLM.complete
 
@@ -108,7 +108,7 @@ def test_answer_utilization_rejects_an_answer_that_ignores_available_memory(
 
 
 def test_runner_injects_configured_memory_selector(monkeypatch: pytest.MonkeyPatch) -> None:
-    import dqagent.memory_evaluation as memory_evaluation
+    from dqagent.evaluators import memory_evaluation
 
     observed_selectors: list[object] = []
     production_service = memory_evaluation.MemoryService
@@ -146,7 +146,7 @@ def test_disabled_memory_is_excluded_from_no_result_denominator() -> None:
 def test_memory_budget_metric_rejects_tampered_projection_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import dqagent.memory_evaluation as memory_evaluation
+    from dqagent.evaluators import memory_evaluation
 
     class BudgetTamperingContextBuilder(ContextBuilder):
         def build(self, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]

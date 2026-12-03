@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from dqagent.delegation_evaluation import run_delegation_evaluation
+from dqagent.evaluators.delegation_evaluation import run_delegation_evaluation
 
 DEFAULT_SUITE = Path("evaluations/cases/phase-12-delegation-v1.json")
 DEFAULT_BASELINE = Path("evaluations/baselines/phase-12-delegation-deterministic-v1.json")

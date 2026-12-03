@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import dqagent.mcp_application as mcp_application
-import dqagent.mcp_evaluation as mcp_evaluation
+from dqagent.evaluators import mcp_evaluation
 from dqagent.mcp_evaluation import MCPEvaluationRunner, load_mcp_evaluation_suite
 from dqagent.models import ToolCall, ToolOutcome, ToolResult
 
