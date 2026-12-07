@@ -58,8 +58,13 @@ indeterminate comparison due to unresolved deadline usage. T3 is deferred. The
 T5 closed the audit for the measured local v1 scope. See the
 [Phase 12 Closure Record](learning/phase-12-closure.md) for the evaluation limits and deferred work.
 The roadmap remains the source of truth for deferred capabilities.
-The [Phase 13 Detailed Design](phase-13-detailed-design.md) is a T0 planning document and does
-not describe an implemented capstone, package migration, or sandbox.
+The [Phase 13 Detailed Design](phase-13-detailed-design.md) defines checkpoints, not completion.
+The [controlled repair composition](phase-13-controlled-repair.md) uses the `SubprocessRunner`
+port for one fixed Docker Desktop Linux validator profile. Its companion evidence store binds
+the profile, named execution unit, and engine observations to the exact TaskStore claim. It
+cannot settle a task. A fenced commit binds either the deliverable result or a patch-free
+failure proof. Reopening never runs Docker and can show claim-bound cleanup observations.
+This profile does not extend isolation to the general coding or MCP subprocess paths.
 
 ## System Context
 

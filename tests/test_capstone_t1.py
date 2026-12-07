@@ -72,12 +72,12 @@ def _manual_attempt(root: Path, *, started: bool = True, clock=None):
 
 def _bind(root: Path, variant: str = "exact"):
     evidence = capstone._Evidence(root)
-    key, _, data = capstone._request(capstone._IDENTITY)
+    key, _, data = capstone._request(capstone._IDENTITY, sandboxed=False)
     if variant == "corrupt":
         data = b"not-a-request"
     if variant == "foreign":
         identity = replace(capstone._IDENTITY, plan_revision_id=PlanRevisionId(PlanId("other"), 1))
-        _, _, data = capstone._request(identity)
+        _, _, data = capstone._request(identity, sandboxed=False)
     evidence.write("request", key, data)
     return evidence
 
@@ -101,9 +101,10 @@ def _assert_recovery_without_artifact(root, result):
     assert result["reason"] == "recovery_required"
     store = SqliteTaskStore(root / "tasks.sqlite3")
     task = store.load_task(capstone._IDENTITY)
-    assert store.poll_operation(
-        task.plan_revision_id, task.current_operation_id
-    ).reservation_state is BudgetReservationState.UNRESOLVED
+    assert (
+        store.poll_operation(task.plan_revision_id, task.current_operation_id).reservation_state
+        is BudgetReservationState.UNRESOLVED
+    )
     _assert_no_result_record(root)
     assert capstone.read_repair(root) == result
 
@@ -127,7 +128,7 @@ def test_controlled_cli_red_to_green_and_reopened_patch(tmp_path, monkeypatch, c
 
     monkeypatch.setattr(CodingAgentApplication, "run", observe_coding)
     root = tmp_path / "state"
-    assert capstone.main(["run", capstone.CASE_ID, "--state-dir", str(root)]) == 0
+    assert capstone.main(["run-trusted-fixture", capstone.CASE_ID, "--state-dir", str(root)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert capstone.main(["show", "--state-dir", str(root)]) == 0
     assert json.loads(capsys.readouterr().out) == result
@@ -193,20 +194,20 @@ def test_controlled_cli_red_to_green_and_reopened_patch(tmp_path, monkeypatch, c
         }
     )
     assert set(path.name for path in root.iterdir()) == {"tasks.sqlite3", "evidence.sqlite3"}
-    assert capstone.main(["run", capstone.CASE_ID, "--state-dir", str(root)]) == 1
+    assert capstone.main(["run-trusted-fixture", capstone.CASE_ID, "--state-dir", str(root)]) == 1
     assert len(coding_runs) == 1
 
 
 def test_admission_refuses_unknown_case_and_tampered_bundle(tmp_path, monkeypatch):
     state = tmp_path / "state"
     with pytest.raises(capstone.RepairEvidenceError, match="unsupported"):
-        capstone.run_repair(state, case_id="arbitrary-repo")
+        capstone.run_trusted_fixture(state, case_id="arbitrary-repo")
     assert not state.exists()
     fake = tmp_path / "untrusted.py"
     fake.write_text("raise RuntimeError('not the fixture')\n", encoding="utf-8")
     monkeypatch.setattr(capstone, "_BASELINE_FILE", fake)
     with pytest.raises(capstone.RepairEvidenceError, match="baseline identity"):
-        capstone.run_repair(state)
+        capstone.run_trusted_fixture(state)
     assert not state.exists()
 
 
@@ -228,7 +229,9 @@ def test_refused_binding_or_stale_claim_never_calls_coding(tmp_path, monkeypatch
         )
     calls = []
     monkeypatch.setattr(CodingAgentApplication, "run", lambda *args, **kw: calls.append(args))
-    outcome = capstone._RepairExecutor(store, evidence).execute(attempt, RunContext())
+    outcome = capstone._RepairExecutor(store, evidence, sandboxed=False).execute(
+        attempt, RunContext()
+    )
     assert outcome.operation_status is OperationStatus.BLOCKED
     assert outcome.effect_state is EffectState.NONE
     assert calls == []
@@ -267,7 +270,7 @@ def test_out_of_profile_action_denied_before_workspace_mutation(
 
     monkeypatch.setattr(capstone._ScriptedModel, "complete", request_action)
     monkeypatch.setattr(CodingAgentApplication, "run", observe_coding)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     _assert_not_published(result)
     assert result["task_status"] == "blocked"
     assert observations[0].diff.changes == ()
@@ -299,7 +302,7 @@ def test_real_candidate_assertion_failure_commits_failed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capstone._ScriptedModel, "complete", wrong_cursor)
     monkeypatch.setattr(ValidatorRunner, "run_one", observe_validator)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     assert result["task_status"] == result["operation_status"] == "failed"
     _assert_not_published(result)
     assert len(checks) == 2
@@ -340,7 +343,7 @@ def test_incomplete_candidate_evidence_is_blocked(tmp_path, monkeypatch, fault):
 
     monkeypatch.setattr(ValidatorRunner, "run_one", probe_validator)
     monkeypatch.setattr(CodingAgentApplication, "run", probe_coding)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     if fault == "validator-cleanup":
         (incomplete,) = incomplete_cleanup
         assert incomplete.status is ValidatorStatus.PASSED and incomplete.returncode == 0
@@ -372,7 +375,7 @@ def test_candidate_validator_stream_read_failure_blocks_publication(tmp_path, mo
         return result
 
     monkeypatch.setattr(ValidatorRunner, "run_one", validate)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     ((digest, proof),) = observed
     assert proof.spawned and proof.cleanup_succeeded
     assert proof.status is ValidatorStatus.PASSED and proof.returncode == 0
@@ -409,7 +412,7 @@ def test_incomplete_action_collection_never_dispatches_candidate(
     monkeypatch.setattr(coding, "_RunActionRecordCollector", FailingCollector)
     monkeypatch.setattr(CodingAgentApplication, "run", capture_coding)
     monkeypatch.setattr(ValidatorRunner, "run_one", capture_validation)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     (coding_result,) = observed
     assert coding_result.verdict is TaskVerdict.INDETERMINATE
     assert "action_record_collection_unavailable" in coding_result.observation_limitations
@@ -435,7 +438,7 @@ def test_invalid_coding_identity_cannot_commit_clean_success(tmp_path, monkeypat
         return bundle
 
     monkeypatch.setattr(capstone._RepairExecutor, "_run_fixture", with_invalid_identity)
-    _assert_recovery_without_artifact(tmp_path, capstone.run_repair(tmp_path))
+    _assert_recovery_without_artifact(tmp_path, capstone.run_trusted_fixture(tmp_path))
 
 
 def test_precommit_result_is_not_visible_and_expired_commit_is_refused(tmp_path):
@@ -443,7 +446,9 @@ def test_precommit_result_is_not_visible_and_expired_commit_is_refused(tmp_path)
     store, attempt = _manual_attempt(tmp_path, clock=lambda: now)
     evidence = _bind(tmp_path)
     operation = attempt.operation
-    outcome = capstone._RepairExecutor(store, evidence).execute(attempt, RunContext())
+    outcome = capstone._RepairExecutor(store, evidence, sandboxed=False).execute(
+        attempt, RunContext()
+    )
     assert outcome.is_clean_success and outcome.diagnostic
     assert evidence.read("result", outcome.diagnostic)
     _assert_not_published(capstone.read_repair(tmp_path))
@@ -468,7 +473,7 @@ def test_precommit_result_is_not_visible_and_expired_commit_is_refused(tmp_path)
 
 @pytest.mark.parametrize("fault", ["missing", "corrupt", "cross-attempt"])
 def test_success_without_matching_retained_artifact_is_not_delivered(tmp_path, fault):
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     evidence = capstone._Evidence(tmp_path)
     assert result["validation"] == "validated"
     digest = result["evidence_sha256"]
@@ -508,7 +513,7 @@ def test_candidate_outside_pre_reviewed_bytes_never_reaches_host_validator(tmp_p
 
     monkeypatch.setattr(capstone._ScriptedModel, "complete", out_of_profile)
     monkeypatch.setattr(ValidatorRunner, "run_one", observe_validator)
-    result = capstone.run_repair(tmp_path)
+    result = capstone.run_trusted_fixture(tmp_path)
     assert result["task_status"] == "blocked"
     assert validations == [capstone._BASELINE_SHA]
     _assert_not_published(result)
@@ -529,7 +534,9 @@ def test_expiry_during_baseline_validation_prevents_coding(tmp_path, monkeypatch
 
     monkeypatch.setattr(ValidatorRunner, "run_one", expire_after_validation)
     monkeypatch.setattr(CodingAgentApplication, "run", lambda *args, **kwargs: calls.append(args))
-    outcome = capstone._RepairExecutor(store, evidence).execute(attempt, RunContext())
+    outcome = capstone._RepairExecutor(store, evidence, sandboxed=False).execute(
+        attempt, RunContext()
+    )
     assert outcome.operation_status is OperationStatus.BLOCKED
     assert calls == []
 
@@ -583,10 +590,10 @@ def test_lost_live_claim_prevents_new_validator_dispatch(tmp_path, monkeypatch, 
     monkeypatch.setattr(CodingAgentApplication, "run", observe_coding)
     if phase == "candidate-fenced":
         with pytest.raises(OperationTerminalCommitError):
-            capstone.run_repair(tmp_path)
+            capstone.run_trusted_fixture(tmp_path)
         result = capstone.read_repair(tmp_path)
     else:
-        result = capstone.run_repair(tmp_path)
+        result = capstone.run_trusted_fixture(tmp_path)
 
     expected = [] if phase == "baseline-expiry" else [(capstone._BASELINE_SHA, True, 3)]
     assert validations == expected
@@ -596,9 +603,10 @@ def test_lost_live_claim_prevents_new_validator_dispatch(tmp_path, monkeypatch, 
     _assert_no_result_record(tmp_path)
     store = ClockedStore(tmp_path / "tasks.sqlite3")
     task = store.load_task(capstone._IDENTITY)
-    assert store.poll_operation(
-        task.plan_revision_id, task.current_operation_id
-    ).reservation_state is BudgetReservationState.UNRESOLVED
+    assert (
+        store.poll_operation(task.plan_revision_id, task.current_operation_id).reservation_state
+        is BudgetReservationState.UNRESOLVED
+    )
     assert capstone.read_repair(tmp_path) == result
     assert validations == expected
     assert len(coding_runs) == len(expected)
@@ -636,7 +644,7 @@ def test_update_to_existing_off_target_file_is_denied(tmp_path, monkeypatch):
     monkeypatch.setattr(capstone, "create_coding_agent_application", with_other_file)
     monkeypatch.setattr(capstone._ScriptedModel, "complete", wrong_path)
     monkeypatch.setattr(CodingAgentApplication, "run", observe_coding)
-    _assert_not_published(capstone.run_repair(tmp_path))
+    _assert_not_published(capstone.run_trusted_fixture(tmp_path))
     assert observed[0].diff.changes == ()
     record = observed[0].action_records[0]
     assert record.policy_decision.outcome is PolicyOutcome.DENY
@@ -649,7 +657,9 @@ def test_update_to_existing_off_target_file_is_denied(tmp_path, monkeypatch):
 def test_well_hashed_but_inconsistent_bundle_is_not_delivered(tmp_path, field, value):
     store, attempt = _manual_attempt(tmp_path)
     evidence = _bind(tmp_path)
-    outcome = capstone._RepairExecutor(store, evidence).execute(attempt, RunContext())
+    outcome = capstone._RepairExecutor(store, evidence, sandboxed=False).execute(
+        attempt, RunContext()
+    )
     assert outcome.is_clean_success
     bundle = json.loads(evidence.read("result", outcome.diagnostic))
     if field == "patch":
@@ -675,6 +685,9 @@ def test_well_hashed_but_inconsistent_bundle_is_not_delivered(tmp_path, field, v
     assert result["task_status"] == "succeeded"
     assert result["validation"] == "evidence_unavailable"
     _assert_not_published(result)
-    assert store.poll_operation(
-        attempt.identity.plan_revision_id, operation.operation_id
-    ).reservation_state is BudgetReservationState.COMMITTED
+    assert (
+        store.poll_operation(
+            attempt.identity.plan_revision_id, operation.operation_id
+        ).reservation_state
+        is BudgetReservationState.COMMITTED
+    )

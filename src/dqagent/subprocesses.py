@@ -58,6 +58,7 @@ class IsolationCapability(StrEnum):
     DIRECT_CHILD_REAP = "direct_child_reap"
     PROCESS_GROUP_TERMINATION = "process_group_termination"
     DESCENDANT_TREE_TERMINATION = "descendant_tree_termination"
+    RESTRICTED_CONTAINER = "restricted_container"
 
 
 def normalize_isolation_capabilities(

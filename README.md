@@ -29,7 +29,8 @@ workspace actions, bounded diffs, trusted validators, and deterministic regressi
 The [Phase 13 Detailed Design](docs/phase-13-detailed-design.md) describes the repository-maintenance
 capstone, required shallow package migration, and sandbox acceptance gates. The
 [controlled repair](docs/phase-13-controlled-repair.md) exercises the bundled pagination fixture
-offline. It is not a Phase 13 completion or an isolation claim.
+offline, with a fixed Docker Desktop Linux validation profile for `P13-FIX-01`. That profile does
+not cover arbitrary repositories, hostile multi-tenant execution, or Phase 13 completion.
 
 ## Goals
 

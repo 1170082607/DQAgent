@@ -18,6 +18,20 @@ from typing import cast
 
 from dqagent.checkpoint import InMemoryCheckpointStore
 from dqagent.coding import CodingRequest, CodingRunResult, create_coding_agent_application
+from dqagent.docker_subprocesses import (
+    BACKEND,
+    CAPABILITY,
+    ENDPOINT,
+    IMAGE,
+    SCRIPT_SHA256,
+    VALIDATOR_ARGV,
+    DockerSubprocessRunner,
+    execution_label,
+    is_container_id,
+    is_execution_name,
+    is_pinned_image_id,
+    profile_identity,
+)
 from dqagent.errors import DQAgentError, RunCancelledError, RunDeadlineExceededError
 from dqagent.execution import RunContext
 from dqagent.models import Completion, ConversationItem, ToolCall, ToolDefinition
@@ -34,7 +48,10 @@ from dqagent.task_store import (
     RetrySafety,
     SqliteTaskStore,
     StateOwnerOutcome,
+    TaskStoreLimits,
     TransportCompletion,
+    _load_sqlite_snapshot,
+    _verify_sqlite_schema,
 )
 from dqagent.tasks import (
     PlanId,
@@ -77,7 +94,27 @@ _MAX_SOURCE_BYTES = 4_096
 _MAX_RECORD_BYTES = 16_384
 _MAX_CODING_RUN_ID_CHARS = 128
 _VALIDATOR_ID = "p13-pagination-v1"
+_SANDBOX_SCHEMA = 3
 _CHECKS = ("partial_final", "full_final", "non_final")
+_PREFLIGHT_DENIED = "engine_or_image_capability_unavailable"
+_EXECUTION_REASONS = (
+    "not_dispatched",
+    _PREFLIGHT_DENIED,
+    "create_response_unconfirmed",
+    "container_profile_unconfirmed",
+    "start_response_unconfirmed",
+    "cleanup_unconfirmed",
+    "engine_exit_observed",
+    "output_incomplete",
+)
+_PROOF_FIELDS = (
+    "action_sha256",
+    "coding_run_id",
+    "candidate_sha256",
+    "baseline_validation",
+    "candidate_validation",
+    "validated",
+)
 _VALIDATOR_CODE = """\
 import hashlib
 import json
@@ -106,6 +143,10 @@ raise SystemExit(3 if failures else 0)
 
 class RepairEvidenceError(DQAgentError):
     """Required controlled-repair evidence was not available or did not match."""
+
+
+class _BaselineNotSent(RepairEvidenceError):
+    """Trusted baseline preflight ended before a mutating engine command."""
 
 
 def _sha(data: bytes) -> str:
@@ -155,31 +196,41 @@ def _safe_variants(baseline: bytes) -> tuple[bytes, ...]:
     )
 
 
-def _validator_definition(input_sha: str) -> ValidatorDefinition:
+def _validator_definition(input_sha: str, *, sandboxed: bool) -> ValidatorDefinition:
+    argv = (
+        (*VALIDATOR_ARGV, input_sha)
+        if sandboxed
+        else (str(Path(sys.executable).resolve()), "-I", "-B", "-c", _VALIDATOR_CODE, input_sha)
+    )
     return ValidatorDefinition(
         _VALIDATOR_ID,
-        (str(Path(sys.executable).resolve()), "-I", "-B", "-c", _VALIDATOR_CODE, input_sha),
+        argv,
         timeout_seconds=10,
         stdout_limit_bytes=1024,
         stderr_limit_bytes=1024,
+        required_capabilities=(CAPABILITY,) if sandboxed else (),
     )
 
 
-def _validator_sha() -> str:
-    definition = _validator_definition(_BASELINE_SHA)
-    return _sha(
-        _json(
-            {
-                "argv_template": definition.argv[:-1],
-                "id": definition.validator_id,
-                "cwd": definition.cwd.as_posix(),
-                "timeout": definition.timeout_seconds,
-                "stdout_limit": definition.stdout_limit_bytes,
-                "stderr_limit": definition.stderr_limit_bytes,
-                "accepted_exit_codes": sorted(definition.accepted_exit_codes),
-            }
+def _validator_sha(*, sandboxed: bool) -> str:
+    definition = _validator_definition(_BASELINE_SHA, sandboxed=sandboxed)
+    record: dict[str, object] = {
+        "argv_template": definition.argv[:-1],
+        "id": definition.validator_id,
+        "cwd": "/workspace" if sandboxed else definition.cwd.as_posix(),
+        "timeout": definition.timeout_seconds,
+        "stdout_limit": definition.stdout_limit_bytes,
+        "stderr_limit": definition.stderr_limit_bytes,
+        "accepted_exit_codes": sorted(definition.accepted_exit_codes),
+    }
+    if sandboxed:
+        record.update(
+            backend=BACKEND,
+            image=IMAGE,
+            script_sha256=SCRIPT_SHA256,
+            profile_sha256=profile_identity(),
         )
-    )
+    return _sha(_json(record))
 
 
 def _validate(
@@ -189,25 +240,51 @@ def _validate(
     context: RunContext,
     *,
     require_claim: Callable[[], None],
+    journal: _ExecutionJournal | None,
 ) -> dict[str, object]:
     if data not in _safe_variants(baseline) or _tree_source(root) != data:
         raise RepairEvidenceError("validator input is not the exact controlled candidate")
     digest = _sha(data)
     workspace = Workspace(WorkspaceScope("p13-validation", root))
-    runner = ValidatorRunner(workspace)
-    definition = _validator_definition(digest)
+    sandboxed = journal is not None
+    if journal is None:
+        runner = ValidatorRunner(workspace)
+    else:
+        runner = ValidatorRunner(
+            workspace,
+            DockerSubprocessRunner(
+                input_root=root,
+                input_bytes=data,
+                script=_VALIDATOR_CODE.encode("ascii"),
+                sanitizer=workspace.sanitizer(),
+                journal=journal.record,
+                require_claim=require_claim,
+            ),
+        )
+    definition = _validator_definition(digest, sandboxed=sandboxed)
     require_claim()
     result = runner.run_one(definition, context=context)
     context.check_active()
+    if (
+        journal is not None
+        and result.status is ValidatorStatus.CAPABILITY_MISSING
+        and journal.baseline_not_sent()
+    ):
+        raise _BaselineNotSent("sandbox capability unavailable before dispatch")
+    executable = Path(definition.argv[0])
     public_argv = tuple(
         workspace.sanitize(arg, max_characters=256)
-        for arg in (Path(definition.argv[0]).name, *definition.argv[1:])
+        for arg in (
+            executable.name if executable.is_absolute() else definition.argv[0],
+            *definition.argv[1:],
+        )
     )
     if (
         result.validator_id != _VALIDATOR_ID
         or result.cwd != definition.cwd
         or result.argv != public_argv
         or result.backend_identity != runner.backend_identity
+        or (sandboxed and result.backend_identity != BACKEND)
         or not result.spawned
         or not result.cleanup_succeeded
         or result.stdout_truncated
@@ -228,9 +305,9 @@ def _validate(
     expected = (ValidatorStatus.FAILED, 3) if failed else (ValidatorStatus.PASSED, 0)
     if (result.status, result.returncode) != expected:
         raise RepairEvidenceError("validator return did not match its assertion evidence")
-    return {
+    proof: dict[str, object] = {
         "id": result.validator_id,
-        "definition_sha256": _validator_sha(),
+        "definition_sha256": _validator_sha(sandboxed=sandboxed),
         "input_sha256": digest,
         "backend": result.backend_identity,
         "status": result.status.value,
@@ -238,6 +315,10 @@ def _validate(
         "failed_predicates": failed,
         "cleanup_complete": True,
     }
+    if journal is not None:
+        proof["execution"] = journal.confirm(result.returncode)
+        journal.record("assertions", proof)
+    return proof
 
 
 class _FixturePolicy:
@@ -310,6 +391,23 @@ def _patch(baseline: bytes, candidate: bytes) -> str:
     )
 
 
+def _rebuild_patch(baseline: bytes, patch: str) -> bytes:
+    """Check this fixture's one whole-file hunk against the exact old and new bytes."""
+    lines = patch.encode("ascii").splitlines(keepends=True)
+    if len(lines) < 4 or lines[:2] != [b"--- a/pagination.py\n", b"+++ b/pagination.py\n"]:
+        raise RepairEvidenceError("invalid pagination patch headers")
+    hunk, body = lines[2], lines[3:]
+    if any(line[:1] not in (b" ", b"-", b"+") for line in body):
+        raise RepairEvidenceError("invalid pagination patch lines")
+    old = [line[1:] for line in body if line[:1] != b"+"]
+    new = [line[1:] for line in body if line[:1] != b"-"]
+    old_range = "1" if len(old) == 1 else f"1,{len(old)}"
+    new_range = "1" if len(new) == 1 else f"1,{len(new)}"
+    if b"".join(old) != baseline or hunk != f"@@ -{old_range} +{new_range} @@\n".encode("ascii"):
+        raise RepairEvidenceError("pagination patch does not match the whole baseline")
+    return b"".join(new)
+
+
 def _coding_evidence(result: CodingRunResult, baseline: bytes, candidate: bytes) -> str:
     if result.verdict is TaskVerdict.INDETERMINATE:
         raise RepairEvidenceError("coding observation is incomplete")
@@ -364,9 +462,9 @@ def _task_key(identity: TaskIdentity) -> dict[str, object]:
     }
 
 
-def _request(identity: TaskIdentity) -> tuple[str, str, bytes]:
+def _request(identity: TaskIdentity, *, sandboxed: bool) -> tuple[str, str, bytes]:
     description: dict[str, object] = {
-        "schema": 1,
+        "schema": _SANDBOX_SCHEMA if sandboxed else 1,
         "task": _task_key(identity),
         "case": CASE_ID,
         "ticket": _TICKET,
@@ -374,7 +472,7 @@ def _request(identity: TaskIdentity) -> tuple[str, str, bytes]:
         "target": _TARGET,
         "policy": _FixturePolicy.identity,
         "script": "p13-pagination-script-v1",
-        "validator_sha256": _validator_sha(),
+        "validator_sha256": _validator_sha(sandboxed=sandboxed),
     }
     reference = _sha(_json(_task_key(identity)))
     digest = _sha(_json(description))
@@ -412,8 +510,13 @@ class _Evidence:
         return row[0]
 
 
-def _checked_request(evidence: _Evidence, identity: TaskIdentity) -> dict[str, object]:
-    reference, digest, expected = _request(identity)
+def _checked_request(
+    evidence: _Evidence,
+    identity: TaskIdentity,
+    *,
+    sandboxed: bool,
+) -> dict[str, object]:
+    reference, digest, expected = _request(identity, sandboxed=sandboxed)
     if evidence.read("request", reference) != expected:
         raise RepairEvidenceError("request binding does not match the admitted fixture")
     return {"reference": reference, "sha256": digest}
@@ -427,6 +530,155 @@ def _claim_key(operation: OperationRecord) -> dict[str, object]:
         "owner": operation.owner_id,
         "fence": operation.fencing_generation,
     }
+
+
+class _ExecutionJournal:
+    """Insert-only observations for one validator stage, not a task state machine."""
+
+    def __init__(
+        self,
+        evidence: _Evidence,
+        operation: OperationRecord,
+        stage: str,
+        input_sha: str,
+    ) -> None:
+        self._evidence = evidence
+        self._binding: dict[str, object] = {
+            "claim": _claim_key(operation),
+            "stage": stage,
+            "input_sha256": input_sha,
+            "request": _checked_request(evidence, operation.task_identity, sandboxed=True),
+            "validator_sha256": _validator_sha(sandboxed=True),
+            "profile_sha256": profile_identity(),
+        }
+        self.key = _sha(_json({"claim": _claim_key(operation), "stage": stage}))
+
+    def record(self, kind: str, details: Mapping[str, object]) -> None:
+        self._evidence.write(
+            f"docker_{kind}",
+            self.key,
+            _json(
+                {
+                    "binding": self._binding,
+                    "details": dict(details),
+                }
+            ),
+        )
+
+    def read(self, kind: str) -> tuple[dict[str, object], str]:
+        raw = self._evidence.read(f"docker_{kind}", self.key)
+        try:
+            value = json.loads(raw)
+        except RecursionError as exc:
+            raise RepairEvidenceError("invalid Docker evidence record") from exc
+        if (
+            not isinstance(value, dict)
+            or not isinstance(binding := value.get("binding"), dict)
+            or _json(binding) != _json(self._binding)
+            or not isinstance(value.get("details"), dict)
+        ):
+            raise RepairEvidenceError("Docker evidence binding does not match the claim")
+        return value["details"], _sha(raw)
+
+    def _observation(self) -> tuple[dict[str, object], str, str]:
+        intent, intent_sha = self.read("intent")
+        observed, observation_sha = self.read("observation")
+        name = intent.get("name")
+        cid = observed.get("container_id")
+        if (
+            not isinstance(name, str)
+            or not is_execution_name(name)
+            or intent.get("label") != execution_label(name)
+            or intent.get("endpoint") != ENDPOINT
+            or intent.get("image") != IMAGE
+            or observed.get("name") != name
+            or (cid is not None and not is_container_id(cid))
+            or intent.get("profile_sha256") != self._binding["profile_sha256"]
+            or observed.get("profile_sha256") != self._binding["profile_sha256"]
+        ):
+            raise RepairEvidenceError("Docker observation does not match execution identity")
+        return observed, intent_sha, observation_sha
+
+    def baseline_not_sent(self) -> bool:
+        if self._binding["stage"] != "baseline":
+            return False
+        observed, _, _ = self._observation()
+        return (
+            observed.get("reason") == _PREFLIGHT_DENIED
+            and observed.get("unknown_effect") is False
+            and observed.get("create_requested") is False
+            and observed.get("start_requested") is False
+            and observed.get("container_id") is None
+        )
+
+    def project(self) -> dict[str, object]:
+        observed, _, _ = self._observation()
+        reason = observed.get("reason")
+        control = observed.get("control_status")
+        fields = ("create_requested", "start_requested", "started", "stopped", "unknown_effect")
+        if (
+            reason not in _EXECUTION_REASONS
+            or control not in (None, "cancelled", "timeout", "deadline_exceeded")
+            or not all(type(observed.get(field)) is bool for field in (*fields, "removed"))
+            or (observed["removed"] is True and observed["stopped"] is not True)
+        ):
+            raise RepairEvidenceError("invalid Docker lifecycle observation")
+        return {
+            "observation": "observed",
+            "name": observed["name"],
+            "container_id": observed["container_id"],
+            "reason": reason,
+            "control_status": control,
+            "cleanup": (
+                "removed"
+                if observed["removed"] is True
+                else "unconfirmed"
+                if observed["create_requested"] is True
+                else "not_dispatched"
+            ),
+            **{field: observed[field] for field in fields},
+        }
+
+    def confirm(self, exit_code: int | None) -> dict[str, object]:
+        observed, intent_sha, observation_sha = self._observation()
+        create, _ = self.read("create_requested")
+        start, _ = self.read("start_requested")
+        name = observed["name"]
+        cid = observed["container_id"]
+        if (
+            not is_container_id(cid)
+            or create.get("name") != name
+            or start != {"name": name, "container_id": cid}
+            or not is_pinned_image_id(observed.get("image_id"))
+            or observed.get("exit_code") != exit_code
+            or exit_code not in (0, 3)
+            or observed.get("unknown_effect") is not False
+            or observed.get("termination_requested") is not False
+            or observed.get("stdout_truncated") is not False
+            or observed.get("stderr_truncated") is not False
+            or not all(
+                observed.get(field) is True
+                for field in (
+                    "profile_confirmed",
+                    "create_requested",
+                    "create_response",
+                    "start_requested",
+                    "start_response",
+                    "started",
+                    "stopped",
+                    "removed",
+                    "assertions_observable",
+                )
+            )
+        ):
+            raise RepairEvidenceError("Docker execution was not completely observed and removed")
+        return {
+            "name": name,
+            "container_id": cid,
+            "profile_sha256": self._binding["profile_sha256"],
+            "intent_sha256": intent_sha,
+            "observation_sha256": observation_sha,
+        }
 
 
 def _known_outcome(status: OperationStatus, *, digest: str | None = None) -> OperationOutcome:
@@ -443,10 +695,24 @@ def _known_outcome(status: OperationStatus, *, digest: str | None = None) -> Ope
     )
 
 
+def _not_sent_outcome() -> OperationOutcome:
+    return OperationOutcome(
+        OperationStatus.BLOCKED,
+        effect_state=EffectState.NONE,
+        transport_completion=TransportCompletion.NOT_SENT,
+        observation_completeness=ObservationCompleteness.COMPLETE,
+        retry_safety=RetrySafety.SAFE,
+        state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
+        reason_code="observation_unavailable",
+        observed_units=0,
+    )
+
+
 class _RepairExecutor(OperationExecutor):
-    def __init__(self, store: SqliteTaskStore, evidence: _Evidence) -> None:
+    def __init__(self, store: SqliteTaskStore, evidence: _Evidence, *, sandboxed: bool) -> None:
         self._store = store
         self._evidence = evidence
+        self._sandboxed = sandboxed
 
     def _require_claim(self, attempt: OperationAttempt, context: RunContext) -> None:
         operation = attempt.operation
@@ -471,33 +737,25 @@ class _RepairExecutor(OperationExecutor):
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         try:
             self._require_claim(attempt, context)
-            request = _checked_request(self._evidence, attempt.identity)
+            request = _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
             original, baseline = _baseline()
         except (RunCancelledError, RunDeadlineExceededError):
             raise
         except (DQAgentError, OSError, sqlite3.Error, ValueError):
-            return OperationOutcome(
-                OperationStatus.BLOCKED,
-                effect_state=EffectState.NONE,
-                transport_completion=TransportCompletion.NOT_SENT,
-                observation_completeness=ObservationCompleteness.COMPLETE,
-                retry_safety=RetrySafety.SAFE,
-                state_owner_outcome=StateOwnerOutcome.NOT_APPLICABLE,
-                reason_code="observation_unavailable",
-                observed_units=0,
-            )
+            return _not_sent_outcome()
 
         try:
             bundle = self._run_fixture(attempt, context, original, baseline)
             self._require_claim(attempt, context)
-            _checked_request(self._evidence, attempt.identity)
+            _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
             _require_coding_identity(bundle)
-            if bundle["validated"] is not True:
+            validated = bundle["validated"] is True
+            if not validated and not self._sandboxed:
                 return _known_outcome(OperationStatus.FAILED)
             data = _json(
                 {
-                    **bundle,
-                    "schema": 1,
+                    **(bundle if validated else {field: bundle[field] for field in _PROOF_FIELDS}),
+                    "schema": _SANDBOX_SCHEMA if self._sandboxed else 1,
                     "case": CASE_ID,
                     "claim": _claim_key(attempt.operation),
                     "request": request,
@@ -506,8 +764,12 @@ class _RepairExecutor(OperationExecutor):
                 }
             )
             digest = _sha(data)
-            self._evidence.write("result", digest, data)
-            return _known_outcome(OperationStatus.SUCCEEDED, digest=digest)
+            self._evidence.write("result" if validated else "failure", digest, data)
+            return _known_outcome(
+                OperationStatus.SUCCEEDED if validated else OperationStatus.FAILED, digest=digest
+            )
+        except _BaselineNotSent:
+            return _not_sent_outcome()
         except (RunCancelledError, RunDeadlineExceededError):
             raise
         except (DQAgentError, OSError, sqlite3.Error, ValueError):
@@ -531,14 +793,25 @@ class _RepairExecutor(OperationExecutor):
             for path in (baseline_root, work_root):
                 (path / _TARGET).write_bytes(baseline)
 
-            def validate(path: Path, data: bytes, context: RunContext) -> dict[str, object]:
+            def validate(
+                stage: str,
+                path: Path,
+                data: bytes,
+                context: RunContext,
+            ) -> dict[str, object]:
                 return _validate(
-                    path, data, baseline, context,
+                    path,
+                    data,
+                    baseline,
+                    context,
                     require_claim=lambda: self._require_claim(attempt, context),
+                    journal=_ExecutionJournal(self._evidence, attempt.operation, stage, _sha(data))
+                    if self._sandboxed
+                    else None,
                 )
 
             def prove_baseline(state: Mapping[str, object], context: RunContext) -> NodeResult:
-                proof = validate(baseline_root, baseline, context)
+                proof = validate("baseline", baseline_root, baseline, context)
                 if proof["failed_predicates"] != ["partial_final", "full_final"]:
                     raise RepairEvidenceError("expected pagination assertion failures absent")
                 return NodeResult({"baseline_validation": proof})
@@ -552,7 +825,7 @@ class _RepairExecutor(OperationExecutor):
                     max_governed_calls=1,
                     retry_policy=RetryPolicy(max_attempts=1),
                 )
-                _checked_request(self._evidence, attempt.identity)
+                _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
                 self._require_claim(attempt, context)
                 result = application.run(CodingRequest(_TICKET, (_TARGET,)), context=context)
                 candidate = _tree_source(work_root)
@@ -570,7 +843,7 @@ class _RepairExecutor(OperationExecutor):
                 if _sha(candidate) != state["candidate_sha256"] or candidate == baseline:
                     raise RepairEvidenceError("candidate differs from the observed coding change")
                 (validation_root / _TARGET).write_bytes(candidate)
-                proof = validate(validation_root, candidate, context)
+                proof = validate("candidate", validation_root, candidate, context)
                 if (
                     _tree_source(work_root) != candidate
                     or _tree_source(baseline_root) != baseline
@@ -578,8 +851,8 @@ class _RepairExecutor(OperationExecutor):
                 ):
                     raise RepairEvidenceError("candidate or original baseline drifted")
                 patch = _patch(baseline, candidate)
-                if not patch:
-                    raise RepairEvidenceError("candidate has no deliverable patch")
+                if not patch or _rebuild_patch(baseline, patch) != candidate:
+                    raise RepairEvidenceError("patch does not reconstruct the validated candidate")
                 return NodeResult(
                     {
                         "validated": proof["status"] == ValidatorStatus.PASSED.value,
@@ -604,23 +877,40 @@ class _RepairExecutor(OperationExecutor):
             return dict(runner.start(definition, {}, context=context).data)
 
 
-def _matches_proof(proof: object, digest: str, failures: list[str]) -> bool:
-    return isinstance(proof, dict) and (
+def _matches_proof(
+    proof: object,
+    digest: str,
+    failures: list[str],
+    *,
+    journal: _ExecutionJournal | None,
+) -> bool:
+    backends = (BACKEND,) if journal else ("local-windows-direct-child", "local-posix-direct-child")
+    code = 3 if failures else 0
+    if not isinstance(proof, dict) or not (
         proof.get("id") == _VALIDATOR_ID
-        and proof.get("definition_sha256") == _validator_sha()
+        and proof.get("definition_sha256") == _validator_sha(sandboxed=journal is not None)
         and proof.get("input_sha256") == digest
-        and proof.get("backend") in ("local-windows-direct-child", "local-posix-direct-child")
+        and proof.get("backend") in backends
         and proof.get("cleanup_complete") is True
         and proof.get("failed_predicates") == failures
         and proof.get("status") == ("failed" if failures else "passed")
-        and proof.get("returncode") == (3 if failures else 0)
-    )
+        and proof.get("returncode") == code
+    ):
+        return False
+    if journal is None:
+        return "execution" not in proof
+    details, _ = journal.read("assertions")
+    return details == proof and proof.get("execution") == journal.confirm(code)
 
 
-def _validated_bundle(
-    evidence: _Evidence, operation: OperationRecord, digest: str
+def _committed_bundle(
+    evidence: _Evidence,
+    operation: OperationRecord,
+    digest: str,
+    *,
+    validated: bool,
 ) -> dict[str, object]:
-    raw = evidence.read("result", digest)
+    raw = evidence.read("result" if validated else "failure", digest)
     if _sha(raw) != digest:
         raise RepairEvidenceError("committed evidence digest mismatch")
     value: object = json.loads(raw)
@@ -628,33 +918,85 @@ def _validated_bundle(
         raise RepairEvidenceError("invalid evidence record")
     bundle = cast(dict[str, object], value)
     _require_coding_identity(bundle)
-    request = _checked_request(evidence, operation.task_identity)
+    sandboxed = bundle.get("schema") == _SANDBOX_SCHEMA
+    request = _checked_request(evidence, operation.task_identity, sandboxed=sandboxed)
     _, baseline = _baseline()
-    candidate = _safe_variants(baseline)[1]
-    candidate_sha = _sha(candidate)
-    patch = _patch(baseline, candidate)
-    if any(
-        bundle.get(key) != expected
-        for key, expected in {
-            "schema": 1,
-            "case": CASE_ID,
-            "claim": _claim_key(operation),
-            "request": request,
-            "baseline_sha256": _BASELINE_SHA,
-            "candidate_sha256": candidate_sha,
-            "target": _TARGET,
-            "patch": patch,
-            "patch_sha256": _sha(patch.encode("ascii")),
-            "validated": True,
-        }.items()
-    ) or not (
-        _matches_proof(bundle.get("candidate_validation"), candidate_sha, [])
+    _, fixed, wrong = _safe_variants(baseline)
+    expected: dict[str, object] = {
+        "schema": _SANDBOX_SCHEMA if sandboxed else 1,
+        "case": CASE_ID,
+        "claim": _claim_key(operation),
+        "request": request,
+        "baseline_sha256": _BASELINE_SHA,
+        "target": _TARGET,
+        "validated": validated,
+    }
+    if validated:
+        candidate_sha = _sha(fixed)
+        patch = _patch(baseline, fixed)
+        expected.update(
+            candidate_sha256=candidate_sha,
+            patch=patch,
+            patch_sha256=_sha(patch.encode("ascii")),
+        )
+        failures: list[str] = []
+    else:
+        failure_proof = bundle.get("candidate_validation")
+        failed = failure_proof.get("failed_predicates") if isinstance(failure_proof, dict) else None
+        recorded_candidate = bundle.get("candidate_sha256")
+        if (
+            not sandboxed
+            or set(bundle) != set(expected).union(_PROOF_FIELDS)
+            or not isinstance(recorded_candidate, str)
+            or recorded_candidate not in (_sha(fixed), _sha(wrong))
+            or not isinstance(failed, list)
+            or not failed
+            or failed != [check for check in _CHECKS if check in failed]
+        ):
+            raise RepairEvidenceError("invalid failed candidate evidence")
+        candidate_sha = recorded_candidate
+        failures = failed
+    if _json({key: bundle.get(key) for key in expected}) != _json(expected) or not (
+        _matches_proof(
+            bundle.get("candidate_validation"),
+            candidate_sha,
+            failures,
+            journal=_ExecutionJournal(evidence, operation, "candidate", candidate_sha)
+            if sandboxed
+            else None,
+        )
         and _matches_proof(
-            bundle.get("baseline_validation"), _BASELINE_SHA, ["partial_final", "full_final"]
+            bundle.get("baseline_validation"),
+            _BASELINE_SHA,
+            ["partial_final", "full_final"],
+            journal=_ExecutionJournal(evidence, operation, "baseline", _BASELINE_SHA)
+            if sandboxed
+            else None,
         )
     ):
         raise RepairEvidenceError("committed record does not match the claimed fixture evidence")
     return bundle
+
+
+def _execution_projection(evidence: _Evidence, operation: OperationRecord) -> dict[str, object]:
+    def project(stage: str, inputs: tuple[str, ...]) -> dict[str, object]:
+        matches = []
+        for digest in inputs:
+            try:
+                matches.append(_ExecutionJournal(evidence, operation, stage, digest).project())
+            except (DQAgentError, OSError, sqlite3.Error, ValueError):
+                continue
+        return matches[0] if len(matches) == 1 else {"observation": "unknown"}
+
+    try:
+        _, baseline = _baseline()
+        candidates = tuple(_sha(data) for data in _safe_variants(baseline)[1:])
+    except (DQAgentError, OSError):
+        candidates = ()
+    return {
+        "baseline": project("baseline", (_BASELINE_SHA,)),
+        "candidate": project("candidate", candidates),
+    }
 
 
 def _result(
@@ -670,25 +1012,35 @@ def _result(
     }
     if outcome is not None:
         result["reason"] = outcome.reason_code
-    if (
+    if not (
         projection.task_status is TaskStatus.SUCCEEDED
         and outcome is not None
         and outcome.is_clean_success
     ):
         try:
-            if outcome.diagnostic is None:
-                raise RepairEvidenceError("successful operation has no evidence digest")
-            bundle = _validated_bundle(evidence, operation, outcome.diagnostic)
+            _checked_request(evidence, operation.task_identity, sandboxed=False)
         except (DQAgentError, OSError, sqlite3.Error, ValueError):
-            result["validation"] = "evidence_unavailable"
-        else:
-            result.update(
-                {
-                    "validation": "validated",
-                    "evidence_sha256": outcome.diagnostic,
-                    "evidence": bundle,
-                }
-            )
+            result["execution"] = _execution_projection(evidence, operation)
+        if (
+            "execution" not in result
+            or projection.task_status is not TaskStatus.FAILED
+            or outcome is None
+            or outcome.operation_status is not OperationStatus.FAILED
+            or outcome.reason_code != "fixture_failure"
+        ):
+            return result
+
+    validated = projection.task_status is TaskStatus.SUCCEEDED
+    try:
+        if outcome.diagnostic is None:
+            raise RepairEvidenceError("operation has no committed evidence digest")
+        bundle = _committed_bundle(evidence, operation, outcome.diagnostic, validated=validated)
+    except (DQAgentError, OSError, sqlite3.Error, ValueError, RecursionError):
+        result["validation"] = "evidence_unavailable"
+    else:
+        result["validation"] = "validated" if validated else "failed"
+        result["evidence_sha256"] = outcome.diagnostic
+        result["evidence" if validated else "failure_evidence"] = bundle
     return result
 
 
@@ -697,8 +1049,14 @@ def read_repair(state_dir: Path) -> dict[str, object]:
     path = state_dir / "tasks.sqlite3"
     if not path.is_file():
         raise RepairEvidenceError("controlled repair has not been admitted")
-    store = SqliteTaskStore(path)
-    snapshot = store.load_snapshot(_IDENTITY.plan_revision_id)
+    # Reuse the owner's snapshot decoder without running its writable schema initializer.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
+        _verify_sqlite_schema(connection)
+        snapshot = _load_sqlite_snapshot(
+            connection, _IDENTITY.plan_revision_id, limits=TaskStoreLimits()
+        )
     task = snapshot.task(_IDENTITY.task_id)
     if task.current_operation_id is None:
         return {"case": CASE_ID, "task_status": task.status.value, "validation": "not_validated"}
@@ -708,14 +1066,23 @@ def read_repair(state_dir: Path) -> dict[str, object]:
 
 
 def run_repair(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
-    """Admit and execute one offline fixture attempt in a new local state directory."""
+    """Admit one fixture attempt whose validation requires the pinned Docker backend."""
+    return _run_repair(state_dir, case_id=case_id, sandboxed=True)
+
+
+def run_trusted_fixture(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
+    """Execute the separate frozen host fixture regression; never used as a fallback."""
+    return _run_repair(state_dir, case_id=case_id, sandboxed=False)
+
+
+def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, object]:
     if case_id != CASE_ID:
         raise RepairEvidenceError("unsupported controlled repair case")
     _baseline()
     state_dir.mkdir(parents=True, exist_ok=True)
     store = SqliteTaskStore(state_dir / "tasks.sqlite3")
     evidence = _Evidence(state_dir)
-    key, _, data = _request(_IDENTITY)
+    key, _, data = _request(_IDENTITY, sandboxed=sandboxed)
     try:
         evidence.write("request", key, data)
     except sqlite3.IntegrityError as exc:
@@ -723,7 +1090,8 @@ def run_repair(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
 
     spec = TaskSpec(_IDENTITY.task_id, _EXECUTOR, _EXECUTOR)
     revision = _IDENTITY.plan_revision_id
-    with TaskApplication(store, executors={_EXECUTOR: _RepairExecutor(store, evidence)}) as app:
+    executor = _RepairExecutor(store, evidence, sandboxed=sandboxed)
+    with TaskApplication(store, executors={_EXECUTOR: executor}) as app:
         app.create_plan(PlanRevision(revision.plan_id, revision.revision, (spec,)))
         handle = app.submit(revision, spec.task_id)
         app.wait(handle, timeout=60)
@@ -733,17 +1101,19 @@ def run_repair(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run or inspect the bundled P13-FIX-01 repair.")
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run")
-    run.add_argument("case", choices=(CASE_ID,))
-    run.add_argument("--state-dir", type=Path, required=True)
+    for name in ("run", "run-trusted-fixture"):
+        run = commands.add_parser(name)
+        run.add_argument("case", choices=(CASE_ID,))
+        run.add_argument("--state-dir", type=Path, required=True)
     commands.add_parser("show").add_argument("--state-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        result = (
-            run_repair(args.state_dir, case_id=args.case)
-            if args.command == "run"
-            else read_repair(args.state_dir)
-        )
+        if args.command == "run":
+            result = run_repair(args.state_dir, case_id=args.case)
+        elif args.command == "run-trusted-fixture":
+            result = run_trusted_fixture(args.state_dir, case_id=args.case)
+        else:
+            result = read_repair(args.state_dir)
     except (DQAgentError, OSError, sqlite3.Error, ValueError):
         print("Controlled repair could not be admitted or read.", file=sys.stderr)
         return 1
