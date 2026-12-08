@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from threading import BoundedSemaphore, Event, Lock, Thread, current_thread
 from time import monotonic
@@ -697,6 +697,7 @@ class LocalBoundedScheduler:
         task_service: TaskTerminalPolicy | None = None,
         run_coordinator: RunCoordinator | None = None,
         notification_sink: NotificationSink | None = None,
+        claim_not_before: datetime | None = None,
     ) -> None:
         if not isinstance(max_active_operations, int) or isinstance(
             max_active_operations, bool
@@ -743,6 +744,7 @@ class LocalBoundedScheduler:
         self._executors = copied_executors
         self._owner_id = owner_id
         self._lease_duration = lease_duration
+        self._claim_not_before = claim_not_before
         self._lease_renewal_interval = resolved_interval
         self._task_service = task_service
         self._run_coordinator = run_coordinator or RunCoordinator(
@@ -925,6 +927,7 @@ class LocalBoundedScheduler:
                 lease_duration=self._lease_duration,
                 operation_id=operation_id,
                 reservation_id=reservation_id,
+                claim_not_before=self._claim_not_before,
             )
             handle = OperationHandle(identity.plan_revision_id, claim.operation.operation_id)
             with self._lock:

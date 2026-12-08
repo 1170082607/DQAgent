@@ -31,6 +31,9 @@ capstone, required shallow package migration, and sandbox acceptance gates. The
 [controlled repair](docs/phase-13-controlled-repair.md) exercises the bundled pagination fixture
 offline, with a fixed Docker Desktop Linux validation profile for `P13-FIX-01`. That profile does
 not cover arbitrary repositories, hostile multi-tenant execution, or Phase 13 completion.
+The [local operations runbook](docs/phase-13-controlled-repair.md#bounded-local-operations)
+adds foreground queue processing, cancellation, recovery inspection, and bounded progress delivery
+for the same fixture, with no service or live provider.
 
 ## Goals
 

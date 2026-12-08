@@ -11,10 +11,11 @@ import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import NoReturn, cast
 
 from dqagent.checkpoint import InMemoryCheckpointStore
 from dqagent.coding import CodingRequest, CodingRunResult, create_coding_agent_application
@@ -33,8 +34,10 @@ from dqagent.docker_subprocesses import (
     profile_identity,
 )
 from dqagent.errors import DQAgentError, RunCancelledError, RunDeadlineExceededError
+from dqagent.events import EventSink
 from dqagent.execution import RunContext
-from dqagent.models import Completion, ConversationItem, ToolCall, ToolDefinition
+from dqagent.llm import LLMClient
+from dqagent.models import Completion, ConversationItem, TokenUsage, ToolCall, ToolDefinition
 from dqagent.runtime import RetryPolicy
 from dqagent.task_application import TaskApplication
 from dqagent.task_operations import OperationAttempt, OperationExecutor
@@ -49,7 +52,9 @@ from dqagent.task_store import (
     SqliteTaskStore,
     StateOwnerOutcome,
     TaskStoreLimits,
+    TaskStoreSnapshot,
     TransportCompletion,
+    UsageMeasurement,
     _load_sqlite_snapshot,
     _verify_sqlite_schema,
 )
@@ -66,8 +71,11 @@ from dqagent.tool_governance import (
     ActionKind,
     EffectKind,
     EffectState,
+    HookOutcome,
+    HookResult,
     PolicyDecision,
     PolicyOutcome,
+    PreActionHookInput,
     PreparedAction,
 )
 from dqagent.validators import TaskVerdict, ValidatorDefinition, ValidatorRunner, ValidatorStatus
@@ -341,9 +349,22 @@ class _FixturePolicy:
         )
 
 
+class _RequireWorkspaceClaim:
+    identity = "p13-workspace-claim"
+
+    def __init__(self, require_claim: Callable[[], None]) -> None:
+        self._require_claim = require_claim
+
+    def __call__(self, input: PreActionHookInput) -> HookResult:
+        if input.request.effect_kind is EffectKind.WORKSPACE_MUTATION:
+            self._require_claim()
+        return HookResult(HookOutcome.COMPLETED, hook_identity=self.identity)
+
+
 class _ScriptedModel:
-    def __init__(self) -> None:
+    def __init__(self, *, report_fixture_usage: bool = False) -> None:
         self._requests = 0
+        self._usage = TokenUsage(1, 1, 2) if report_fixture_usage else None
 
     def complete(
         self,
@@ -372,10 +393,11 @@ class _ScriptedModel:
                             }
                         ),
                     ),
-                )
+                ),
+                usage=self._usage,
             )
         if self._requests == 2:
-            return Completion(content="Pagination patch proposed.")
+            return Completion(content="Pagination patch proposed.", usage=self._usage)
         raise RepairEvidenceError("unexpected script request")
 
 
@@ -709,15 +731,39 @@ def _not_sent_outcome() -> OperationOutcome:
 
 
 class _RepairExecutor(OperationExecutor):
-    def __init__(self, store: SqliteTaskStore, evidence: _Evidence, *, sandboxed: bool) -> None:
+    def __init__(
+        self,
+        store: SqliteTaskStore,
+        evidence: _Evidence,
+        *,
+        sandboxed: bool,
+        identity: TaskIdentity = _IDENTITY,
+        model_for: Callable[[OperationAttempt, RunContext], LLMClient] | None = None,
+        progress: EventSink | None = None,
+        require_budget: Callable[[], None] | None = None,
+    ) -> None:
         self._store = store
         self._evidence = evidence
         self._sandboxed = sandboxed
+        self._identity = identity
+        self._model_for = model_for
+        self._progress = progress
+        self._require_budget = require_budget
+
+    def _with_direct_usage(self, outcome: OperationOutcome) -> OperationOutcome:
+        if self._model_for is None:
+            return outcome
+        # The adapter makes no direct model requests. Linked reservations retain their own
+        # measurements, including unknown usage; this prevents charging them a second time.
+        return replace(
+            outcome,
+            observed_usage=UsageMeasurement(0, 0, 0, meter_identity="p13_linked_requests_only"),
+        )
 
     def _require_claim(self, attempt: OperationAttempt, context: RunContext) -> None:
         operation = attempt.operation
         if (
-            attempt.identity != _IDENTITY
+            attempt.identity != self._identity
             or operation.status is not OperationStatus.RUNNING
             or attempt.attempt != AttemptRecord.from_operation(operation)
         ):
@@ -733,6 +779,8 @@ class _RepairExecutor(OperationExecutor):
         spec = current.task.spec
         if spec.input or spec.executor_ref != _EXECUTOR or spec.operation_kind != _EXECUTOR:
             raise RepairEvidenceError("claimed task does not match the capstone executor")
+        if self._require_budget is not None:
+            self._require_budget()
 
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         try:
@@ -742,7 +790,7 @@ class _RepairExecutor(OperationExecutor):
         except (RunCancelledError, RunDeadlineExceededError):
             raise
         except (DQAgentError, OSError, sqlite3.Error, ValueError):
-            return _not_sent_outcome()
+            return self._with_direct_usage(_not_sent_outcome())
 
         try:
             bundle = self._run_fixture(attempt, context, original, baseline)
@@ -765,11 +813,14 @@ class _RepairExecutor(OperationExecutor):
             )
             digest = _sha(data)
             self._evidence.write("result" if validated else "failure", digest, data)
-            return _known_outcome(
-                OperationStatus.SUCCEEDED if validated else OperationStatus.FAILED, digest=digest
+            return self._with_direct_usage(
+                _known_outcome(
+                    OperationStatus.SUCCEEDED if validated else OperationStatus.FAILED,
+                    digest=digest,
+                )
             )
         except _BaselineNotSent:
-            return _not_sent_outcome()
+            return self._with_direct_usage(_not_sent_outcome())
         except (RunCancelledError, RunDeadlineExceededError):
             raise
         except (DQAgentError, OSError, sqlite3.Error, ValueError):
@@ -819,8 +870,13 @@ class _RepairExecutor(OperationExecutor):
             def repair(state: Mapping[str, object], context: RunContext) -> NodeResult:
                 application = create_coding_agent_application(
                     Workspace(WorkspaceScope("p13-work", work_root)),
-                    _ScriptedModel(),
+                    _ScriptedModel()
+                    if self._model_for is None
+                    else self._model_for(attempt, context),
                     policy=_FixturePolicy(),
+                    pre_hooks=()
+                    if self._require_budget is None
+                    else (_RequireWorkspaceClaim(lambda: self._require_claim(attempt, context)),),
                     max_iterations=2,
                     max_governed_calls=1,
                     retry_policy=RetryPolicy(max_attempts=1),
@@ -873,7 +929,11 @@ class _RepairExecutor(OperationExecutor):
                 ),
             )
             # Checkpoints order the stages of this one run; they never authorize resume.
-            runner = WorkflowRunner(InMemoryCheckpointStore(), max_parallelism=1)
+            runner = WorkflowRunner(
+                InMemoryCheckpointStore(),
+                max_parallelism=1,
+                event_sinks=() if self._progress is None else (self._progress,),
+            )
             return dict(runner.start(definition, {}, context=context).data)
 
 
@@ -1044,19 +1104,23 @@ def _result(
     return result
 
 
-def read_repair(state_dir: Path) -> dict[str, object]:
-    """Reopen the fixed task, releasing a patch only for its committed evidence digest."""
-    path = state_dir / "tasks.sqlite3"
-    if not path.is_file():
-        raise RepairEvidenceError("controlled repair has not been admitted")
+def _read_task_snapshot(path: Path, identity: TaskIdentity = _IDENTITY) -> TaskStoreSnapshot:
     # Reuse the owner's snapshot decoder without running its writable schema initializer.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN")
         _verify_sqlite_schema(connection)
-        snapshot = _load_sqlite_snapshot(
-            connection, _IDENTITY.plan_revision_id, limits=TaskStoreLimits()
+        return _load_sqlite_snapshot(
+            connection, identity.plan_revision_id, limits=TaskStoreLimits()
         )
+
+
+def read_repair(state_dir: Path) -> dict[str, object]:
+    """Reopen the fixed task, releasing a patch only for its committed evidence digest."""
+    path = state_dir / "tasks.sqlite3"
+    if not path.is_file():
+        raise RepairEvidenceError("controlled repair has not been admitted")
+    snapshot = _read_task_snapshot(path)
     task = snapshot.task(_IDENTITY.task_id)
     if task.current_operation_id is None:
         return {"case": CASE_ID, "task_status": task.status.value, "validation": "not_validated"}
@@ -1078,9 +1142,10 @@ def run_trusted_fixture(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str,
 def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, object]:
     if case_id != CASE_ID:
         raise RepairEvidenceError("unsupported controlled repair case")
+    if (state_dir / "operations.sqlite3").exists():
+        raise RepairEvidenceError("a repair already occupies this state directory")
     _baseline()
     state_dir.mkdir(parents=True, exist_ok=True)
-    store = SqliteTaskStore(state_dir / "tasks.sqlite3")
     evidence = _Evidence(state_dir)
     key, _, data = _request(_IDENTITY, sandboxed=sandboxed)
     try:
@@ -1088,6 +1153,7 @@ def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, 
     except sqlite3.IntegrityError as exc:
         raise RepairEvidenceError("a repair already occupies this state directory") from exc
 
+    store = SqliteTaskStore(state_dir / "tasks.sqlite3")
     spec = TaskSpec(_IDENTITY.task_id, _EXECUTOR, _EXECUTOR)
     revision = _IDENTITY.plan_revision_id
     executor = _RepairExecutor(store, evidence, sandboxed=sandboxed)
@@ -1098,22 +1164,38 @@ def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, 
     return read_repair(state_dir)
 
 
+class _RepairArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, "invalid_arguments: see --help\n")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run or inspect the bundled P13-FIX-01 repair.")
+    parser = _RepairArgumentParser(
+        prog="dqagent.capstone", description="Run or inspect the bundled P13-FIX-01 repair."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "run-trusted-fixture"):
         run = commands.add_parser(name)
         run.add_argument("case", choices=(CASE_ID,))
         run.add_argument("--state-dir", type=Path, required=True)
     commands.add_parser("show").add_argument("--state-dir", type=Path, required=True)
+    from dqagent.capstone_operations import OperationDenied, add_commands, operate
+
+    add_commands(commands)
     args = parser.parse_args(argv)
     try:
         if args.command == "run":
             result = run_repair(args.state_dir, case_id=args.case)
         elif args.command == "run-trusted-fixture":
             result = run_trusted_fixture(args.state_dir, case_id=args.case)
-        else:
+        elif args.command == "show":
             result = read_repair(args.state_dir)
+        else:
+            return operate(args)
+    except OperationDenied as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (DQAgentError, OSError, sqlite3.Error, ValueError):
         print("Controlled repair could not be admitted or read.", file=sys.stderr)
         return 1

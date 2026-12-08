@@ -34,6 +34,7 @@ from dqagent.task_operations import (
 )
 from dqagent.task_store import (
     AttemptRecord,
+    BudgetLimits,
     BudgetReservation,
     BudgetReservationState,
     BudgetSnapshot,
@@ -1866,6 +1867,66 @@ def test_p11_t3_two_owners_cannot_claim_the_same_ready_task(
     assert current.owner_id == "owner-a"
     assert current.fencing_generation == 1
     assert current.current_operation_id == first.operation.operation_id
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_claim_denies_clock_before_budget_start_without_mutation(
+    kind: StoreKind, tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan, budget=BudgetSnapshot(limits=BudgetLimits(max_wall_clock_seconds=30)))
+    mark_ready(store, plan, "task-1")
+    baseline = store.load_snapshot(plan.revision_id)
+    assert baseline.budget.started_at == NOW
+    task = identity(plan, "task-1")
+
+    clock.current = NOW - timedelta(microseconds=1)
+    with pytest.raises(TaskBudgetError, match="claim clock precedes plan budget start"):
+        store.claim_ready_task(
+            task, expected_revision=1, owner_id="owner-a", lease_duration=timedelta(seconds=10)
+        )
+    assert store.load_snapshot(plan.revision_id) == baseline
+
+    clock.current = NOW
+    claim = store.claim_ready_task(
+        task, expected_revision=1, owner_id="owner-a", lease_duration=timedelta(seconds=10)
+    )
+    assert claim.operation.accepted_at == NOW
+    assert claim.operation.lease_expires_at == NOW + timedelta(seconds=10)
+    assert claim.operation.attempt_number == claim.operation.fencing_generation == 1
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_claim_denies_clock_before_observed_bound_without_mutation(
+    kind: StoreKind, tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    store = make_store(kind, tmp_path, clock)
+    plan = make_plan("task-1")
+    store.create_plan(plan, budget=BudgetSnapshot(limits=BudgetLimits(max_wall_clock_seconds=30)))
+    mark_ready(store, plan, "task-1")
+    baseline = store.load_snapshot(plan.revision_id)
+    bound = NOW + timedelta(seconds=5)
+
+    task = identity(plan, "task-1")
+    lease = timedelta(seconds=10)
+    clock.current = bound - timedelta(microseconds=1)
+    with pytest.raises(TaskBudgetError, match="claim clock precedes observed lower bound"):
+        store.claim_ready_task(
+            task, expected_revision=1, owner_id="owner-a", lease_duration=lease,
+            claim_not_before=bound,
+        )
+    assert store.load_snapshot(plan.revision_id) == baseline
+
+    clock.current = bound
+    claim = store.claim_ready_task(
+        task, expected_revision=1, owner_id="owner-a", lease_duration=lease, claim_not_before=bound,
+    )
+    assert claim.operation.accepted_at == bound
+    assert claim.operation.lease_expires_at == bound + lease
+    assert claim.operation.attempt_number == claim.operation.fencing_generation == 1
 
 
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])

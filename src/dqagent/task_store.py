@@ -28,6 +28,7 @@ from dqagent.errors import (
     OperationHistoryExpiredError,
     OperationNotFoundError,
     TaskBudgetError,
+    TaskClaimClockRegressedError,
     TaskFenceConflictError,
     TaskLeaseError,
     TaskLeaseExpiredError,
@@ -4846,7 +4847,10 @@ class TaskStore(Protocol):
         lease_duration: timedelta,
         operation_id: OperationId | None = None,
         reservation_id: ReservationId | None = None,
-    ) -> TaskClaim: ...
+        claim_not_before: datetime | None = None,
+    ) -> TaskClaim:
+        """Claim using the store clock, optionally requiring a caller-observed lower bound."""
+        ...
 
     def start_operation(
         self,
@@ -6330,6 +6334,7 @@ def _claim_ready_task(
     lease_duration: timedelta,
     operation_id: OperationId | None,
     reservation_id: ReservationId | None,
+    claim_not_before: datetime | None,
     clock: Clock,
     limits: TaskStoreLimits,
 ) -> tuple[TaskStoreSnapshot, TaskClaim]:
@@ -6362,6 +6367,17 @@ def _claim_ready_task(
         reservation_id=reservation_id,
     )
     now = _clock_now(clock)
+    started_at = current.budget.started_at
+    if (
+        current.budget.limits.max_wall_clock_seconds is not None
+        and started_at is not None
+        and now < started_at
+    ):
+        raise TaskClaimClockRegressedError("claim clock precedes plan budget start")
+    if claim_not_before is not None and now < _coerce_datetime(
+        "claim lower bound", claim_not_before
+    ):
+        raise TaskClaimClockRegressedError("claim clock precedes observed lower bound")
     lease_expires_at = now + lease_duration
     new_task = task.task.transition(
         TaskStatus.RUNNING,
@@ -7579,6 +7595,7 @@ class _TaskStoreOperations:
         lease_duration: timedelta,
         operation_id: OperationId | None = None,
         reservation_id: ReservationId | None = None,
+        claim_not_before: datetime | None = None,
     ) -> TaskClaim:
         identity = _canonical_task_identity(identity)
         return self._mutate(
@@ -7591,6 +7608,7 @@ class _TaskStoreOperations:
                 lease_duration=lease_duration,
                 operation_id=operation_id,
                 reservation_id=reservation_id,
+                claim_not_before=claim_not_before,
                 clock=self._clock,
                 limits=self._limits,
             ),

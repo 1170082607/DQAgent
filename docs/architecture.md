@@ -66,6 +66,17 @@ cannot settle a task. A fenced commit binds either the deliverable result or a p
 failure proof. Reopening never runs Docker and can show claim-bound cleanup observations.
 This profile does not extend isolation to the general coding or MCP subprocess paths.
 
+The [local operations profile](phase-13-controlled-repair.md#bounded-local-operations) adds a
+foreground owner with a filesystem SQLite lock. A companion journal records immutable admission
+bindings, dispatch and cancellation intents, and bounded observations. One worker uses the
+existing scheduler and a separate TaskStore plan and database for each request. The queue selects
+one request and leaves at most two unclaimed. Each exact running claim binds model-request
+reservations and the original T3 evidence. TaskStore remains the only source of task status,
+fences, and settlement. On reopen, an owner checks for an existing claim before dispatch; a stale
+running operation cannot be replayed. Progress cursors and delivery ACKs are observation metadata,
+not task authority. Neither SQLite co-location nor an owner lock makes the cross-database steps
+atomic.
+
 ## System Context
 
 DQAgent is a local command-line agent. It can maintain in-memory conversation state or persist a

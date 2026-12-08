@@ -202,6 +202,10 @@ class TaskBudgetError(TaskStoreError):
     category = ErrorCategory.BUDGET
 
 
+class TaskClaimClockRegressedError(TaskBudgetError):
+    """Raised when the claim clock precedes the plan start or an observed lower bound."""
+
+
 class BudgetError(TaskError):
     """Raised when a trusted aggregate budget prevents or invalidates work."""
 

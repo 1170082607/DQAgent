@@ -57,7 +57,109 @@ complete failed business assertion is `FAILED` with a separate `failure_evidence
 patch; incomplete active-attempt evidence is `BLOCKED` for recovery. Sandbox proofs bind a digest
 of the launch flags and profile checks. `show` reports `evidence_unavailable` when committed
 proof is missing, corrupted, or from a different sandbox profile, without rewriting the task.
-The databases, Docker CLI and engine are
-trusted operator-local components. This profile does not cover arbitrary repositories, hostile
-multi-tenant execution, kernel compromise, automatic reconciliation after abrupt process death,
-or a general recovery service. See the [design](phase-13-detailed-design.md) for later checkpoints.
+The databases, Docker CLI and engine are trusted operator-local components. This profile does not
+cover arbitrary repositories, hostile multi-tenant execution, kernel compromise, or a general
+recovery service. See the [design](phase-13-detailed-design.md) for the checkpoint boundaries.
+
+## Bounded Local Operations
+
+Use a dedicated, short, local path distinct from the standalone `run`/`show` directory. Only the
+same trusted OS operator may write or read the directory: on Windows use an operator-private
+directory with inherited NTFS permissions excluding other users; restrict Docker access separately.
+The CLI does not create accounts, change ACLs, read credentials, or authenticate network clients.
+Do not use a network share, copy individual SQLite files to resume work, or replace the directory
+under a running process. Do not point standalone commands at request storage.
+
+```text
+python -m dqagent.capstone submit P13-FIX-01 --state-dir .local/p13-ops
+python -m dqagent.capstone work --state-dir .local/p13-ops
+python -m dqagent.capstone inspect REQUEST_ID --state-dir .local/p13-ops
+python -m dqagent.capstone cancel REQUEST_ID --state-dir .local/p13-ops
+python -m dqagent.capstone reconcile --state-dir .local/p13-ops
+```
+
+Only `submit` initializes a new operations directory. It returns a request ID without claiming
+or running a task. The resolved root may be at most 177 characters so its request subdirectory
+fits the execution path limit. `work` is the foreground execution
+owner; one process holds the directory's SQLite lock until the scheduler has stopped. Run at most
+one `work` command; competing `work`, `reconcile`, and standalone runs on the same directory
+are refused. Other invocations may submit, inspect, and leave sticky cancellation requests. The
+owner checks them between claims and while waiting for the active scheduler. `cancel_status`
+distinguishes `registered`, `already_registered` and `already_completed` (no request registered).
+Registration is not proof that cancellation won against completion. A pending cancellation is
+applied before claim when the request is selected. Allow cleanup to finish; exiting the CLI is
+not cancellation evidence.
+
+There is one active request and at most two pending; without an owner, at most two can queue.
+Full, wrong-case, and locally unsupported submissions are refused before scheduling. The frozen
+engine/image preflight still runs at the T3 boundary, before any mutating Docker command. Pending
+requests expire after five minutes, evaluated when selected. Each job has one claim attempt,
+a cooperative 30-second deadline from plan creation, at most two model calls and four synthetic
+fixture token units. New workspace writes, model requests, and validation dispatches remain
+subject to this deadline. Reopening a plan does not reset it. Each directory permits at most
+two actual model invocations per rolling second. The serial owner paces from prior call completions
+using monotonic elapsed time and conservatively waits out a window on a new owner if calls could
+have happened. This profile disables retries. TaskStore measures and settles linked reservations;
+unavailable measurements remain unresolved. Fixture units are not live-provider tokens, pricing,
+or a claim that external providers enforce a server-side token cap. Independent T3 cleanup
+can extend past the work deadline.
+
+### Inspection, Reconnect, And Delivery
+
+```text
+python -m dqagent.capstone progress --after 0 --state-dir .local/p13-ops
+python -m dqagent.capstone offer --state-dir .local/p13-ops
+python -m dqagent.capstone ack EVENT_ID --state-dir .local/p13-ops
+```
+
+Poll `progress` with the returned cursor to stream pages of up to 32 observations. Check the
+namespace on reconnect. A changed namespace, a reported `gap`, or an observer fault means to query
+`inspect`. Incomplete stages on a committed result are reported without fabricating the missed
+observations. The cursor and progress stages are not task state. Re-reading progress never starts
+work. The journal records bounded admission, denial, cancellation, stage and result observations
+using only generated IDs and fixed codes. It excludes paths, model text, command output, patches,
+and secrets. `inspect` is an operator-only view: it can return a bounded validated patch and
+claim-bound execution identities. Do not export the state directory or forward that output as
+telemetry.
+
+One local pull consumer calls `offer`, durably deduplicates each event by its full ID, then calls
+`ack`. If the ACK is lost, the same ID may be offered up to three times in total, with one- and
+two-second minimum delays before reoffers. Exhausted unacknowledged events remain visible in
+progress and the delivery count. Duplicate ACKs for retained offers are harmless. The consumer's
+acknowledgement and delivery faults do not change task state. Delivery is neither lossless nor
+exactly once.
+
+### Recovery And Retention
+
+1. Request cancellation and wait for the foreground owner. Use `inspect` to check the current
+   TaskStore result, open reservations and any claim-bound container name and label. With the
+   owner stopped, run `reconcile`. This does not run queued work. A live lease is not stolen;
+   expired claims are handled by TaskStore. A committed result is checked against the original
+   request and proof, not replayed. Explicit `work` can continue a request with a provable
+   pre-claim state. A provably unclaimed plan past its original deadline is cancelled with a
+   `plan_budget_expired` observation instead of holding the queue. A claimed but never started
+   operation can expire as cancelled only when no execution footprints contradict that state.
+   `plan_clock_regressed` means the clock precedes the stored plan start or, at the actual claim,
+   the time the current worker observed when binding the deadline. TaskStore checks both bounds
+   with the same clock sample it uses to claim. Refusal does not consume the attempt or create a
+   reservation. Restore a trustworthy clock and reconcile before continuing with the original
+   request and budget.
+2. When reconciliation is required, no more work is dispatched from that directory. Preserve the
+   whole directory. `operations_index_unavailable` includes missing or mismatched companions in
+   an initialized directory. The CLI will not replace the index or adopt an older unbound
+   development directory; preserve it for investigation rather than copying in an empty file.
+   Using the authorized engine, verify the persisted name **and** label, then
+   inspect and, if necessary, stop and remove only that matched unit. Confirm its absence with
+   a separate read-only query. Do not use broad container prune. If intent is missing or
+   identity cannot be verified, quarantine the directory for investigation. Never infer
+   historical effects or measured usage from container absence, process exit, or a checkpoint.
+3. The profile retains at most 24 admitted requests per directory, bounded per-request artifacts
+   and 384 observations. On admission it may prune observations older than one hour that were
+   ACKed for reconciled work. Unacknowledged or unresolved evidence is not silently displaced;
+   bounded capacity refusals protect it. No automatic deletion of task or patch evidence.
+   After stopping the owner and checking all known execution identities, archive the entire
+   directory under the same access controls, or remove it only when no effect, cleanup, or
+   settlement remains unresolved and no evidence needs to be retained. Use a new dedicated
+   directory for new work, never to replay an unknown request. Preserve unresolved directories
+   in quarantine; address them outside this bounded CLI. Ordinary shutdown removes disposable
+   workspaces, but abrupt process exit may leave them for operator cleanup.
