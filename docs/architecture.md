@@ -77,6 +77,25 @@ running operation cannot be replayed. Progress cursors and delivery ACKs are obs
 not task authority. Neither SQLite co-location nor an owner lock makes the cross-database steps
 atomic.
 
+### Phase 13 Context Profile
+
+The optional [context composition](../src/dqagent/capstone_integration.py) runs inside the
+claimed standalone repair. It admits one exact external-read MCP grant against a bundled stdio
+fixture and requires complete transport cleanup before admitting the ticket. A local index supplies
+one attributed maintenance rule, and Memory policy and selection project one confirmed fixture
+preference. The `ContextBuilder` keeps their sources distinct inside the single
+`CodingAgentApplication` invocation. Neither the message role nor a tool annotation can grant
+workspace or execution authority. The control plane still owns the target, write policy, image,
+validator, and TaskStore claim.
+
+The opt-in request and evidence bind a context input digest. The review session holds a reference
+derived from the claim, coding run, and patch digest; it is not a second commit log or a copy of
+the model transcript. The review command starts by reopening the fenced result and then checks the
+session identity. Missing session data can prevent review without undoing the TaskStore commit.
+The [benchmark](learning/phase-13-capstone-benchmark.md) separates product evidence from the trusted
+foreground control, and [ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md)
+defines the decision under test.
+
 ## System Context
 
 DQAgent is a local command-line agent. It can maintain in-memory conversation state or persist a

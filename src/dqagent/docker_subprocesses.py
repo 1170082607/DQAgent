@@ -160,6 +160,13 @@ def is_pinned_image_id(value: object) -> bool:
     return value in (MANIFEST, _CONFIG_ID)
 
 
+def _is_repo_digest(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    repository, _, digest = value.rpartition("@sha256:")
+    return bool(repository) and is_container_id(digest)
+
+
 def execution_label(name: str) -> str:
     return f"{_LABEL}={name}"
 
@@ -326,6 +333,12 @@ class _DockerUnit:
         )
         server = _object(_reply(version))
         if any(server.get(k) != v for k, v in _PREFLIGHT_SERVER.items()):
+            # Record the mismatch only when the completed reply identifies the platform.
+            if all(
+                isinstance(value := server.get(key), str) and value
+                for key in _PREFLIGHT_SERVER
+            ):
+                self.observation["preflight_mismatch"] = "version"
             return version
         info = self._command(
             "info",
@@ -336,7 +349,14 @@ class _DockerUnit:
             '"Cgroup":{{json .CgroupVersion}}}',
             context=context,
         )
-        if _object(_reply(info)) != _PREFLIGHT_INFO:
+        limits = _object(_reply(info))
+        if limits != _PREFLIGHT_INFO:
+            if (
+                limits.keys() == _PREFLIGHT_INFO.keys()
+                and limits["Cgroup"]
+                and all(type(limits[key]) is type(value) for key, value in _PREFLIGHT_INFO.items())
+            ):
+                self.observation["preflight_mismatch"] = "info"
             return info
         image_reply = self._command(
             "image",
@@ -348,18 +368,33 @@ class _DockerUnit:
             context=context,
         )
         image = _object(_reply(image_reply))
+        image_id = image.get("Id")
         digests = image.get("RepoDigests")
         config = image.get("Config")
         env = config.get("Env") if isinstance(config, dict) else None
         if (
-            not is_pinned_image_id(image.get("Id"))
+            not is_pinned_image_id(image_id)
             or (image.get("Os"), image.get("Architecture")) != ("linux", "amd64")
             or not isinstance(digests, list)
             or IMAGE not in digests
             or not isinstance(env, list)
         ):
+            if (
+                isinstance(image_id, str)
+                and image_id.startswith("sha256:")
+                and is_container_id(image_id.removeprefix("sha256:"))
+                and all(
+                    isinstance(value := image.get(key), str) and value
+                    for key in ("Os", "Architecture")
+                )
+                and isinstance(digests, list)
+                and all(_is_repo_digest(value) for value in digests)
+                and isinstance(env, list)
+                and all(isinstance(value, str) for value in env)
+            ):
+                self.observation["preflight_mismatch"] = "image"
             return image_reply
-        self.observation["image_id"] = image["Id"]
+        self.observation["image_id"] = image_id
         self._image_environment = env
         return None
 

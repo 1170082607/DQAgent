@@ -61,6 +61,45 @@ The databases, Docker CLI and engine are trusted operator-local components. This
 cover arbitrary repositories, hostile multi-tenant execution, kernel compromise, or a general
 recovery service. See the [design](phase-13-detailed-design.md) for the checkpoint boundaries.
 
+## Optional Context Profile
+
+From a clean checkout, use a new Python 3.11+ environment and your approved dependency source.
+The commands below run from the repository root in PowerShell. Installation does not prepare
+Docker, pull an image, open a network service, or require model credentials.
+
+```powershell
+python -m venv .local\p13-quickstart-venv
+$py = '.\.local\p13-quickstart-venv\Scripts\python.exe'
+& $py -m pip install .
+& $py -m dqagent.capstone --help
+& $py -m dqagent.capstone run-trusted-fixture P13-FIX-01 --state-dir .local/p13-qs-control
+```
+
+After verifying the engine and digest above and obtaining local execution approval, use a new
+short, private state directory:
+
+```powershell
+& $py -m dqagent.capstone run P13-FIX-01 --context-profile --state-dir .local/p13-qs-context
+& $py -m dqagent.capstone review --state-dir .local/p13-qs-context
+```
+
+`--context-profile` is available on standalone `run`, not on `submit` or on
+`run-trusted-fixture`. It adds one governed stdio MCP read from the bundled trusted script,
+retrieval over one bundled maintenance rule (`[R1]`), and one confirmed **fixture** preference
+under a synthetic user scope. It does not read personal memory, a session from another task, or
+an operator-supplied MCP server. The patch target and validation rules stay fixed. Failure to bind
+the ticket, context, or the transport's complete cleanup prevents publication; the CLI does not
+try the default profile again on its own. The composition rechecks the live claim after governance,
+before handing the tool call to the transport. The claim check is not atomic with stdio I/O.
+
+`review` rereads the already committed patch and checks its bounded, first-revision session
+reference. A missing, malformed, or mismatched Note causes `review` to exit nonzero without
+presenting the patch. It does not
+start a model, perform a new tool call, append a conversation turn, or repair a missing reference.
+`show` still reads the underlying task proof independently. Keep the complete directory private;
+export only reviewed digests and sanitized summaries. For reports and failure-demo commands, see
+the [fixture evaluation](../evaluations/README.md#phase-13-capstone-evaluation).
+
 ## Bounded Local Operations
 
 Use a dedicated, short, local path distinct from the standalone `run`/`show` directory. Only the

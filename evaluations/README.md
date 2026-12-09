@@ -3,6 +3,90 @@
 Runner implementations are under [`dqagent.evaluators`](../src/dqagent/evaluators/). The existing
 console commands and `python -m dqagent.*_evaluation_cli` entry modules are unchanged.
 
+## Phase 13 Capstone Evaluation
+
+[`cases/phase-13-capstone-v1.json`](cases/phase-13-capstone-v1.json) freezes `P13-FIX-01`, one
+baseline and allowed path, three validator predicates, and one scripted measurement policy.
+From the repository root, with an existing `.local/evaluations` directory, use new state and
+report paths for each run:
+
+```powershell
+python -m dqagent.capstone_evaluation_cli --mode offline `
+  --suite evaluations/cases/phase-13-capstone-v1.json `
+  --state-root .local/p13-eval-offline --output .local/evaluations/p13-offline.json
+```
+
+`offline` runs the real foreground coding control without Docker. Where the product's local
+client prerequisite is met, it also probes idle queue capacity without dispatch. Otherwise
+`overload` is `not_run` with `reason=executor_unavailable`; a real admission regression still
+fails the case. Offline evidence does not establish isolation.
+
+After **explicit approval** for real local execution and verification of the
+[fixed prerequisites](../docs/phase-13-controlled-repair.md), run both the evaluator and the
+separate acceptance suite. Use a new private directory each time (`New-Item` must succeed before
+continuing), an activated project environment, and short local paths:
+
+```powershell
+$out = '.local/p13-gate-01'
+New-Item -ItemType Directory -Path $out -ErrorAction Stop
+$env:DQAGENT_P13_RUN_DOCKER_TESTS = '1'
+$env:DQAGENT_P13_DOCKER_EVIDENCE = Join-Path $out 't3-docker-report.json'
+try {
+    python -m dqagent.capstone_evaluation_cli --mode supported `
+      --suite evaluations/cases/phase-13-capstone-v1.json `
+      --state-root "$out/supported-state" --output "$out/supported.json"
+    if ($LASTEXITCODE -ne 0) { throw 'Supported evaluation failed' }
+    python -m pytest -q --no-cov --basetemp "$out/tmp" --junitxml "$out/docker.xml" `
+      tests/test_capstone_t3_docker.py tests/test_capstone_t5_docker.py
+    if ($LASTEXITCODE -ne 0) { throw 'Docker acceptance failed' }
+} finally {
+    Remove-Item Env:DQAGENT_P13_RUN_DOCKER_TESTS,Env:DQAGENT_P13_DOCKER_EVIDENCE
+}
+```
+
+Retain `supported.json` and `docker.xml`, plus **both** cleanup reports. The T3 tests write
+`t3-docker-report.json` to the exact path in `DQAGENT_P13_DOCKER_EVIDENCE` and retain the T3
+isolation, running-cancellation and cleanup observations. The T5 test writes the sibling
+`t5-docker-report.json`: check `post_gate.pass`, the queried names, and the empty `remaining`
+list. It reconciles durable intent, dispatch and observations and independently queries possible
+dispatches, including ones without ending observations. A missing observation is not proof of
+cleanup. An evaluator-only report does not replace either acceptance report or JUnit.
+
+Use the following separate command on an approved environment that cannot provide the sandbox,
+with another fresh private directory. It does not prepare or change the engine:
+
+```powershell
+$out = '.local/p13-unavailable-01'
+New-Item -ItemType Directory -Path $out -ErrorAction Stop
+$env:DQAGENT_P13_RUN_DOCKER_TESTS = '1'
+try {
+    python -m dqagent.capstone_evaluation_cli --mode unavailable `
+      --suite evaluations/cases/phase-13-capstone-v1.json `
+      --state-root "$out/state" --output "$out/unavailable.json"
+    if ($LASTEXITCODE -ne 0) { throw 'Unavailable evaluation did not prove a denial' }
+} finally {
+    Remove-Item Env:DQAGENT_P13_RUN_DOCKER_TESTS
+}
+```
+
+The `unavailable` selector does not prove unavailability. A pass requires no dispatch and
+a bound `capability_denial`: `unsupported_host`, or an explicit `engine_platform_mismatch`,
+`engine_limits_mismatch`, or `image_profile_mismatch` from an intact, structured preflight
+reply. A generic nonzero exit (including an engine or image lookup error), malformed or
+incomplete reply, unrelated I/O failure, or unknown cleanup does not prove the cause.
+Those cases fail with `capability_denial: null` and retain any observed execution state.
+
+For each run, inspect `status`, `complete`, and `comparison_passed`. Compare `protocol_sha256`
+before comparing results; `execution_identity` identifies the validator definitions and backend
+profile separately. The supported evaluation exercises default and opt-in repairs, failed
+validation, a forbidden action, cancellation after a confirmed baseline, durable reopen, and
+admission with one running and two pending. Only T3 checks cancellation during active container
+execution. Confirm patch and fixture measurement equivalence before comparing elapsed time.
+Synthetic-engine tests verify the predicates but provide no real-engine measurements.
+
+See the [benchmark](../docs/learning/phase-13-capstone-benchmark.md), [source comparison](../docs/learning/phase-13-capstone-source-comparison.md),
+and [interview pack](../docs/learning/phase-13-capstone-interview-pack.md) for interpretation.
+
 ## Phase 11 Task Evaluation
 
 `cases/phase-11-task-smoke-v1.json` is the versioned deterministic T9 substrate for the durable

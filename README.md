@@ -34,6 +34,11 @@ not cover arbitrary repositories, hostile multi-tenant execution, or Phase 13 co
 The [local operations runbook](docs/phase-13-controlled-repair.md#bounded-local-operations)
 adds foreground queue processing, cancellation, recovery inspection, and bounded progress delivery
 for the same fixture, with no service or live provider.
+The [optional context profile](docs/phase-13-controlled-repair.md#optional-context-profile)
+adds a bundled read-only MCP ticket, a cited rule, a fixture-confirmed preference, and a
+read-only review session without adding a model loop. The
+[Phase 13 fixture evaluator](evaluations/README.md#phase-13-capstone-evaluation) reports
+executed and unrun cases separately.
 
 ## Goals
 

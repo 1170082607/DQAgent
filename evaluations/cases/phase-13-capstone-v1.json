@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "ticket": "P13-FIX-01",
+  "baseline_sha256": "8c714ba9c38cbc974c9d4d724a708cb47ed6278de95d2ff80caa829f5f7d0d26",
+  "target": "pagination.py",
+  "predicates": ["partial_final", "full_final", "non_final"],
+  "measurement": "scripted-provider-reported-fixture-units-v1",
+  "cases": [
+    "foreground", "overload", "default", "context", "validator_failure",
+    "forbidden_capability", "cancel_after_start", "reopen", "load", "missing_sandbox"
+  ]
+}

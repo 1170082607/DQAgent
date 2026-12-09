@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import NoReturn, cast
 
+from dqagent import _p13_mcp_fixture, docker_subprocesses
 from dqagent.checkpoint import InMemoryCheckpointStore
 from dqagent.coding import CodingRequest, CodingRunResult, create_coding_agent_application
 from dqagent.docker_subprocesses import (
@@ -88,7 +89,8 @@ from dqagent.workflow import (
 )
 from dqagent.workspace import Workspace, WorkspaceChangeKind, WorkspaceEntryKind, WorkspaceScope
 
-CASE_ID = "P13-FIX-01"
+CASE_ID = _p13_mcp_fixture.CASE
+_TICKET = _p13_mcp_fixture.TICKET
 _EXECUTOR = "p13-fixture-repair"
 _IDENTITY = TaskIdentity(PlanRevisionId(PlanId("p13-fix-01"), 1), TaskId("pagination"))
 _TARGET = "pagination.py"
@@ -97,12 +99,12 @@ _BASELINE_SHA = "8c714ba9c38cbc974c9d4d724a708cb47ed6278de95d2ff80caa829f5f7d0d2
 _OLD = "if page else None"
 _FIXED = "if stop < len(items) else None"
 _OFF_BY_ONE = "if stop + 1 < len(items) else None"
-_TICKET = "Return no cursor for a final page, including a full page. Preserve non-final cursors."
 _MAX_SOURCE_BYTES = 4_096
 _MAX_RECORD_BYTES = 16_384
 _MAX_CODING_RUN_ID_CHARS = 128
 _VALIDATOR_ID = "p13-pagination-v1"
 _SANDBOX_SCHEMA = 3
+_CONTEXT_SCHEMA = 4
 _CHECKS = ("partial_final", "full_final", "non_final")
 _PREFLIGHT_DENIED = "engine_or_image_capability_unavailable"
 _EXECUTION_REASONS = (
@@ -276,7 +278,16 @@ def _validate(
     if (
         journal is not None
         and result.status is ValidatorStatus.CAPABILITY_MISSING
-        and journal.baseline_not_sent()
+        and (
+            (
+                not docker_subprocesses._supported_host()
+                and result.backend_identity == BACKEND
+                and not result.spawned
+                and "fixed Docker validation profile unavailable" in result.diagnostics
+                and journal.record_unsupported_host()
+            )
+            or journal.baseline_not_sent()
+        )
     ):
         raise _BaselineNotSent("sandbox capability unavailable before dispatch")
     executable = Path(definition.argv[0])
@@ -362,9 +373,17 @@ class _RequireWorkspaceClaim:
 
 
 class _ScriptedModel:
-    def __init__(self, *, report_fixture_usage: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        report_fixture_usage: bool = False,
+        cite_rule: bool = False,
+        replacement: str = _FIXED,
+    ) -> None:
         self._requests = 0
         self._usage = TokenUsage(1, 1, 2) if report_fixture_usage else None
+        self._cite_rule = cite_rule
+        self._replacement = replacement
 
     def complete(
         self,
@@ -388,7 +407,11 @@ class _ScriptedModel:
                                 "path": _TARGET,
                                 "expected_sha256": _BASELINE_SHA,
                                 "replacements": [
-                                    {"old": _OLD, "new": _FIXED, "expected_occurrences": 1}
+                                    {
+                                        "old": _OLD,
+                                        "new": self._replacement,
+                                        "expected_occurrences": 1,
+                                    }
                                 ],
                             }
                         ),
@@ -397,7 +420,10 @@ class _ScriptedModel:
                 usage=self._usage,
             )
         if self._requests == 2:
-            return Completion(content="Pagination patch proposed.", usage=self._usage)
+            summary = "Pagination patch proposed."
+            if self._cite_rule:
+                summary += " The maintenance rule requires final and non-final checks [R1]."
+            return Completion(content=summary, usage=self._usage)
         raise RepairEvidenceError("unexpected script request")
 
 
@@ -484,9 +510,19 @@ def _task_key(identity: TaskIdentity) -> dict[str, object]:
     }
 
 
-def _request(identity: TaskIdentity, *, sandboxed: bool) -> tuple[str, str, bytes]:
+def _request_schema(*, sandboxed: bool, contextual: bool) -> int:
+    if contextual:
+        if not sandboxed:
+            raise RepairEvidenceError("context profile requires sandboxed validation")
+        return _CONTEXT_SCHEMA
+    return _SANDBOX_SCHEMA if sandboxed else 1
+
+
+def _request(
+    identity: TaskIdentity, *, sandboxed: bool, contextual: bool = False
+) -> tuple[str, str, bytes]:
     description: dict[str, object] = {
-        "schema": _SANDBOX_SCHEMA if sandboxed else 1,
+        "schema": _request_schema(sandboxed=sandboxed, contextual=contextual),
         "task": _task_key(identity),
         "case": CASE_ID,
         "ticket": _TICKET,
@@ -496,6 +532,10 @@ def _request(identity: TaskIdentity, *, sandboxed: bool) -> tuple[str, str, byte
         "script": "p13-pagination-script-v1",
         "validator_sha256": _validator_sha(sandboxed=sandboxed),
     }
+    if contextual:
+        from dqagent.capstone_integration import INPUT_SHA256, PROFILE
+
+        description.update(context_profile=PROFILE, context_inputs_sha256=INPUT_SHA256)
     reference = _sha(_json(_task_key(identity)))
     digest = _sha(_json(description))
     return reference, digest, _json({"sha256": digest, "request": description})
@@ -537,8 +577,9 @@ def _checked_request(
     identity: TaskIdentity,
     *,
     sandboxed: bool,
+    contextual: bool = False,
 ) -> dict[str, object]:
-    reference, digest, expected = _request(identity, sandboxed=sandboxed)
+    reference, digest, expected = _request(identity, sandboxed=sandboxed, contextual=contextual)
     if evidence.read("request", reference) != expected:
         raise RepairEvidenceError("request binding does not match the admitted fixture")
     return {"reference": reference, "sha256": digest}
@@ -563,13 +604,17 @@ class _ExecutionJournal:
         operation: OperationRecord,
         stage: str,
         input_sha: str,
+        *,
+        contextual: bool = False,
     ) -> None:
         self._evidence = evidence
         self._binding: dict[str, object] = {
             "claim": _claim_key(operation),
             "stage": stage,
             "input_sha256": input_sha,
-            "request": _checked_request(evidence, operation.task_identity, sandboxed=True),
+            "request": _checked_request(
+                evidence, operation.task_identity, sandboxed=True, contextual=contextual
+            ),
             "validator_sha256": _validator_sha(sandboxed=True),
             "profile_sha256": profile_identity(),
         }
@@ -632,6 +677,12 @@ class _ExecutionJournal:
             and observed.get("start_requested") is False
             and observed.get("container_id") is None
         )
+
+    def record_unsupported_host(self) -> bool:
+        if self._binding["stage"] != "baseline":
+            return False
+        self.record("host_denial", {"reason": "unsupported_host"})
+        return True
 
     def project(self) -> dict[str, object]:
         observed, _, _ = self._observation()
@@ -737,7 +788,9 @@ class _RepairExecutor(OperationExecutor):
         evidence: _Evidence,
         *,
         sandboxed: bool,
+        contextual: bool = False,
         identity: TaskIdentity = _IDENTITY,
+        model: LLMClient | None = None,
         model_for: Callable[[OperationAttempt, RunContext], LLMClient] | None = None,
         progress: EventSink | None = None,
         require_budget: Callable[[], None] | None = None,
@@ -745,7 +798,9 @@ class _RepairExecutor(OperationExecutor):
         self._store = store
         self._evidence = evidence
         self._sandboxed = sandboxed
+        self._contextual = contextual
         self._identity = identity
+        self._model = model
         self._model_for = model_for
         self._progress = progress
         self._require_budget = require_budget
@@ -785,7 +840,7 @@ class _RepairExecutor(OperationExecutor):
     def execute(self, attempt: OperationAttempt, context: RunContext) -> OperationOutcome:
         try:
             self._require_claim(attempt, context)
-            request = _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
+            request = self._checked_request(attempt)
             original, baseline = _baseline()
         except (RunCancelledError, RunDeadlineExceededError):
             raise
@@ -795,15 +850,20 @@ class _RepairExecutor(OperationExecutor):
         try:
             bundle = self._run_fixture(attempt, context, original, baseline)
             self._require_claim(attempt, context)
-            _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
+            self._checked_request(attempt)
             _require_coding_identity(bundle)
             validated = bundle["validated"] is True
             if not validated and not self._sandboxed:
                 return _known_outcome(OperationStatus.FAILED)
+            if not validated:
+                fields = _PROOF_FIELDS + (("context",) if self._contextual else ())
+                bundle = {field: bundle[field] for field in fields}
             data = _json(
                 {
-                    **(bundle if validated else {field: bundle[field] for field in _PROOF_FIELDS}),
-                    "schema": _SANDBOX_SCHEMA if self._sandboxed else 1,
+                    **bundle,
+                    "schema": _request_schema(
+                        sandboxed=self._sandboxed, contextual=self._contextual
+                    ),
                     "case": CASE_ID,
                     "claim": _claim_key(attempt.operation),
                     "request": request,
@@ -831,6 +891,14 @@ class _RepairExecutor(OperationExecutor):
                 diagnostic="observation_incomplete",
             )
 
+    def _checked_request(self, attempt: OperationAttempt) -> dict[str, object]:
+        return _checked_request(
+            self._evidence,
+            attempt.identity,
+            sandboxed=self._sandboxed,
+            contextual=self._contextual,
+        )
+
     def _run_fixture(
         self, attempt: OperationAttempt, context: RunContext, original: bytes, baseline: bytes
     ) -> dict[str, object]:
@@ -856,7 +924,13 @@ class _RepairExecutor(OperationExecutor):
                     baseline,
                     context,
                     require_claim=lambda: self._require_claim(attempt, context),
-                    journal=_ExecutionJournal(self._evidence, attempt.operation, stage, _sha(data))
+                    journal=_ExecutionJournal(
+                        self._evidence,
+                        attempt.operation,
+                        stage,
+                        _sha(data),
+                        contextual=self._contextual,
+                    )
                     if self._sandboxed
                     else None,
                 )
@@ -868,31 +942,45 @@ class _RepairExecutor(OperationExecutor):
                 return NodeResult({"baseline_validation": proof})
 
             def repair(state: Mapping[str, object], context: RunContext) -> NodeResult:
+                ticket = _TICKET
+                builder = None
+                if self._contextual:
+                    from dqagent.capstone_integration import prepare
+
+                    self._checked_request(attempt)
+                    self._require_claim(attempt, context)
+                    ticket, builder = prepare(
+                        context, lambda: self._require_claim(attempt, context)
+                    )
                 application = create_coding_agent_application(
                     Workspace(WorkspaceScope("p13-work", work_root)),
-                    _ScriptedModel()
+                    (self._model or _ScriptedModel(cite_rule=self._contextual))
                     if self._model_for is None
                     else self._model_for(attempt, context),
+                    context_builder=builder,
                     policy=_FixturePolicy(),
                     pre_hooks=()
-                    if self._require_budget is None
+                    if self._require_budget is None and not self._contextual
                     else (_RequireWorkspaceClaim(lambda: self._require_claim(attempt, context)),),
                     max_iterations=2,
                     max_governed_calls=1,
                     retry_policy=RetryPolicy(max_attempts=1),
                 )
-                _checked_request(self._evidence, attempt.identity, sandboxed=self._sandboxed)
+                self._checked_request(attempt)
                 self._require_claim(attempt, context)
-                result = application.run(CodingRequest(_TICKET, (_TARGET,)), context=context)
+                result = application.run(CodingRequest(ticket, (_TARGET,)), context=context)
                 candidate = _tree_source(work_root)
                 action = _coding_evidence(result, baseline, candidate)
-                return NodeResult(
-                    {
-                        "candidate_sha256": _sha(candidate),
-                        "coding_run_id": result.run_id,
-                        "action_sha256": action,
-                    }
-                )
+                observed: dict[str, object] = {
+                    "candidate_sha256": _sha(candidate),
+                    "coding_run_id": result.run_id,
+                    "action_sha256": action,
+                }
+                if self._contextual:
+                    from dqagent.capstone_integration import describe
+
+                    observed["context"] = describe(result)
+                return NodeResult(observed)
 
             def verify(state: Mapping[str, object], context: RunContext) -> NodeResult:
                 candidate = _tree_source(work_root)
@@ -909,12 +997,24 @@ class _RepairExecutor(OperationExecutor):
                 patch = _patch(baseline, candidate)
                 if not patch or _rebuild_patch(baseline, patch) != candidate:
                     raise RepairEvidenceError("patch does not reconstruct the validated candidate")
+                validated = proof["status"] == ValidatorStatus.PASSED.value
+                patch_sha = _sha(patch.encode("ascii"))
+                if validated and self._contextual:
+                    from dqagent.capstone_integration import save_review
+
+                    self._require_claim(attempt, context)
+                    save_review(
+                        self._evidence.path.parent,
+                        _claim_key(attempt.operation),
+                        state["coding_run_id"],
+                        patch_sha,
+                    )
                 return NodeResult(
                     {
-                        "validated": proof["status"] == ValidatorStatus.PASSED.value,
+                        "validated": validated,
                         "candidate_validation": proof,
                         "patch": patch,
-                        "patch_sha256": _sha(patch.encode("ascii")),
+                        "patch_sha256": patch_sha,
                     }
                 )
 
@@ -978,12 +1078,16 @@ def _committed_bundle(
         raise RepairEvidenceError("invalid evidence record")
     bundle = cast(dict[str, object], value)
     _require_coding_identity(bundle)
-    sandboxed = bundle.get("schema") == _SANDBOX_SCHEMA
-    request = _checked_request(evidence, operation.task_identity, sandboxed=sandboxed)
+    schema = bundle.get("schema")
+    contextual = schema == _CONTEXT_SCHEMA
+    sandboxed = contextual or schema == _SANDBOX_SCHEMA
+    request = _checked_request(
+        evidence, operation.task_identity, sandboxed=sandboxed, contextual=contextual
+    )
     _, baseline = _baseline()
     _, fixed, wrong = _safe_variants(baseline)
     expected: dict[str, object] = {
-        "schema": _SANDBOX_SCHEMA if sandboxed else 1,
+        "schema": _request_schema(sandboxed=sandboxed, contextual=contextual),
         "case": CASE_ID,
         "claim": _claim_key(operation),
         "request": request,
@@ -991,6 +1095,10 @@ def _committed_bundle(
         "target": _TARGET,
         "validated": validated,
     }
+    if contextual:
+        from dqagent.capstone_integration import projection
+
+        expected["context"] = projection()
     if validated:
         candidate_sha = _sha(fixed)
         patch = _patch(baseline, fixed)
@@ -1021,7 +1129,9 @@ def _committed_bundle(
             bundle.get("candidate_validation"),
             candidate_sha,
             failures,
-            journal=_ExecutionJournal(evidence, operation, "candidate", candidate_sha)
+            journal=_ExecutionJournal(
+                evidence, operation, "candidate", candidate_sha, contextual=contextual
+            )
             if sandboxed
             else None,
         )
@@ -1029,7 +1139,9 @@ def _committed_bundle(
             bundle.get("baseline_validation"),
             _BASELINE_SHA,
             ["partial_final", "full_final"],
-            journal=_ExecutionJournal(evidence, operation, "baseline", _BASELINE_SHA)
+            journal=_ExecutionJournal(
+                evidence, operation, "baseline", _BASELINE_SHA, contextual=contextual
+            )
             if sandboxed
             else None,
         )
@@ -1039,11 +1151,21 @@ def _committed_bundle(
 
 
 def _execution_projection(evidence: _Evidence, operation: OperationRecord) -> dict[str, object]:
+    try:
+        _checked_request(evidence, operation.task_identity, sandboxed=True)
+        contextual = False
+    except (DQAgentError, OSError, sqlite3.Error, ValueError):
+        contextual = True
+
     def project(stage: str, inputs: tuple[str, ...]) -> dict[str, object]:
         matches = []
         for digest in inputs:
             try:
-                matches.append(_ExecutionJournal(evidence, operation, stage, digest).project())
+                matches.append(
+                    _ExecutionJournal(
+                        evidence, operation, stage, digest, contextual=contextual
+                    ).project()
+                )
             except (DQAgentError, OSError, sqlite3.Error, ValueError):
                 continue
         return matches[0] if len(matches) == 1 else {"observation": "unknown"}
@@ -1129,9 +1251,31 @@ def read_repair(state_dir: Path) -> dict[str, object]:
     return _result(_Evidence(state_dir), operation, projection)
 
 
-def run_repair(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
+def read_context_review(state_dir: Path) -> dict[str, object]:
+    """Load the note for an already committed opt-in patch, without running a model."""
+    from dqagent.capstone_integration import read_review
+
+    result = read_repair(state_dir)
+    bundle = result.get("evidence")
+    if (
+        result["validation"] != "validated"
+        or not isinstance(bundle, dict)
+        or bundle.get("schema") != _CONTEXT_SCHEMA
+    ):
+        raise RepairEvidenceError("there is no committed context-profile patch to review")
+    return {
+        **result,
+        "review": read_review(
+            state_dir, bundle["claim"], bundle["coding_run_id"], bundle["patch_sha256"]
+        ),
+    }
+
+
+def run_repair(
+    state_dir: Path, *, case_id: str = CASE_ID, contextual: bool = False
+) -> dict[str, object]:
     """Admit one fixture attempt whose validation requires the pinned Docker backend."""
-    return _run_repair(state_dir, case_id=case_id, sandboxed=True)
+    return _run_repair(state_dir, case_id=case_id, sandboxed=True, contextual=contextual)
 
 
 def run_trusted_fixture(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str, object]:
@@ -1139,15 +1283,22 @@ def run_trusted_fixture(state_dir: Path, *, case_id: str = CASE_ID) -> dict[str,
     return _run_repair(state_dir, case_id=case_id, sandboxed=False)
 
 
-def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, object]:
+def _run_repair(
+    state_dir: Path,
+    *,
+    case_id: str,
+    sandboxed: bool,
+    contextual: bool = False,
+    model: LLMClient | None = None,
+) -> dict[str, object]:
     if case_id != CASE_ID:
         raise RepairEvidenceError("unsupported controlled repair case")
     if (state_dir / "operations.sqlite3").exists():
         raise RepairEvidenceError("a repair already occupies this state directory")
     _baseline()
+    key, _, data = _request(_IDENTITY, sandboxed=sandboxed, contextual=contextual)
     state_dir.mkdir(parents=True, exist_ok=True)
     evidence = _Evidence(state_dir)
-    key, _, data = _request(_IDENTITY, sandboxed=sandboxed)
     try:
         evidence.write("request", key, data)
     except sqlite3.IntegrityError as exc:
@@ -1156,7 +1307,9 @@ def _run_repair(state_dir: Path, *, case_id: str, sandboxed: bool) -> dict[str, 
     store = SqliteTaskStore(state_dir / "tasks.sqlite3")
     spec = TaskSpec(_IDENTITY.task_id, _EXECUTOR, _EXECUTOR)
     revision = _IDENTITY.plan_revision_id
-    executor = _RepairExecutor(store, evidence, sandboxed=sandboxed)
+    executor = _RepairExecutor(
+        store, evidence, sandboxed=sandboxed, contextual=contextual, model=model
+    )
     with TaskApplication(store, executors={_EXECUTOR: executor}) as app:
         app.create_plan(PlanRevision(revision.plan_id, revision.revision, (spec,)))
         handle = app.submit(revision, spec.task_id)
@@ -1179,18 +1332,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         run = commands.add_parser(name)
         run.add_argument("case", choices=(CASE_ID,))
         run.add_argument("--state-dir", type=Path, required=True)
+        if name == "run":
+            run.add_argument("--context-profile", action="store_true")
     commands.add_parser("show").add_argument("--state-dir", type=Path, required=True)
+    commands.add_parser("review").add_argument("--state-dir", type=Path, required=True)
     from dqagent.capstone_operations import OperationDenied, add_commands, operate
 
     add_commands(commands)
     args = parser.parse_args(argv)
     try:
         if args.command == "run":
-            result = run_repair(args.state_dir, case_id=args.case)
+            result = run_repair(args.state_dir, case_id=args.case, contextual=args.context_profile)
         elif args.command == "run-trusted-fixture":
             result = run_trusted_fixture(args.state_dir, case_id=args.case)
         elif args.command == "show":
             result = read_repair(args.state_dir)
+        elif args.command == "review":
+            result = read_context_review(args.state_dir)
         else:
             return operate(args)
     except OperationDenied as exc:
