@@ -514,9 +514,8 @@ def _delegated(
     worker = _Worker(gate)
     late_observer = _LateReturnObserver(worker) if case.deadline else None
     events = _Events()
-    spec = DelegationSpec(
-        OBJECTIVE, projection, min(_DEADLINE, remaining) if case.deadline else remaining
-    )
+    deadline = _DEADLINE if case.deadline else WATCHDOG
+    spec = DelegationSpec(OBJECTIVE, projection, min(deadline, remaining))
     plan = parent_plan()
     until = perf_counter() + remaining
     with (
@@ -652,7 +651,11 @@ def _delegated_usage_identity(configuration: Mapping[str, object]) -> tuple[obje
 
 
 def _compare_path(
-    case: _Case, path: str, delegated_identity: tuple[object, object] | None = None
+    case: _Case,
+    path: str,
+    delegated_identity: tuple[object, object] | None = None,
+    *,
+    watchdog_seconds: float = WATCHDOG,
 ) -> _PathResult:
     start = perf_counter()
     analysis: _Analysis | None = None
@@ -661,7 +664,7 @@ def _compare_path(
     checkpoint_error_type = None
 
     def remaining() -> float:
-        value = WATCHDOG - (perf_counter() - start)
+        value = watchdog_seconds - (perf_counter() - start)
         if value <= 0:
             raise TimeoutError("comparison watchdog expired")
         return value
@@ -783,7 +786,7 @@ def _compare_path(
                 schema_ok and checks["expected_completion"] and route_ok
             )
         elapsed = perf_counter() - start
-        checks["watchdog"] = elapsed <= WATCHDOG
+        checks["watchdog"] = elapsed <= watchdog_seconds
         usage = analysis.usage
         behavior_passed = all(checks.values()) and quality == 1
         checkpoints_observed = draft_checkpoint_observed and reloaded is not None

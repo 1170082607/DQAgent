@@ -58,7 +58,11 @@ indeterminate comparison due to unresolved deadline usage. T3 is deferred. The
 T5 closed the audit for the measured local v1 scope. See the
 [Phase 12 Closure Record](learning/phase-12-closure.md) for the evaluation limits and deferred work.
 The roadmap remains the source of truth for deferred capabilities.
-The [Phase 13 Detailed Design](phase-13-detailed-design.md) defines checkpoints, not completion.
+Phase 13 completes the bounded local maintenance capstone. The
+[Phase 13 Detailed Design](phase-13-detailed-design.md) defines its checkpoints and contracts; the
+[Phase 13 Closure Record](learning/phase-13-closure.md) records what was verified.
+The shallow organization moves coordination and evaluator implementations to their respective
+packages while preserving public imports and command entry points.
 The [controlled repair composition](phase-13-controlled-repair.md) uses the `SubprocessRunner`
 port for one fixed Docker Desktop Linux validator profile. Its companion evidence store binds
 the profile, named execution unit, and engine observations to the exact TaskStore claim. It
@@ -94,7 +98,7 @@ the model transcript. The review command starts by reopening the fenced result a
 session identity. Missing session data can prevent review without undoing the TaskStore commit.
 The [benchmark](learning/phase-13-capstone-benchmark.md) separates product evidence from the trusted
 foreground control, and [ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md)
-defines the decision under test.
+defines the accepted product boundary.
 
 ## System Context
 
@@ -706,7 +710,8 @@ live-model quality evaluation or a hostile-repository/process-isolation claim. C
 sequentially in the same evaluator host process. Each case receives a fresh repository, workspace,
 application, model fixture, approval fixture, and failure fixture; child processes use an explicit
 empty allowlist. The evaluator does not provide global-cache, process-tree, host-filesystem,
-network, credential, syscall, or workspace-only isolation; those guarantees remain Phase 13 scope.
+network, credential, syscall, or workspace-only isolation. The Phase 13 sandbox applies only to
+the fixed capstone validator profile.
 The case vocabulary remains domain-specific rather than a general policy or validator DSL.
 
 ### Phase 11 task evaluation
@@ -1126,10 +1131,11 @@ nondeterminism make it an unsuitable correctness gate.
 - `AgentApplication` conversation state is not safe for concurrent callers.
 - Agent-requested tool calls are sequential and tool retries are intentionally unsupported.
 - The coding application serializes one workspace in-process only. Its local subprocess backend does
-  not isolate host filesystem, network, credentials, system calls, or descendant processes; Phase 9
-  T14 representative coding cases are covered by the credential-free baseline and T15 closure
-  evidence; Phase 13 remains the owner of stronger isolation.
-- Event sinks are best-effort and no concrete durable telemetry adapter is included.
+  not isolate host filesystem, network, credentials, system calls, or descendant processes.
+  Phase 9 T14 representative coding cases are covered by the credential-free baseline and T15
+  closure evidence. The Phase 13 capstone uses its own fixed validator backend.
+- General runtime event sinks are best-effort. The Phase 13 local operations profile provides
+  bounded durable telemetry delivery for the capstone.
 - The legacy `AgentApplication` remains process-local and unbounded; durable behavior requires an
   explicit `SessionAgentApplication` or CLI `--session-id`.
 - Session JSON stores retain only the latest revision and coordinate one process. They have no

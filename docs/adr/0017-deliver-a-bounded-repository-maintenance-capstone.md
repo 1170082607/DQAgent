@@ -1,7 +1,8 @@
 # ADR-0017: Deliver a Bounded Repository-Maintenance Capstone
 
-- Status: Proposed; product scope selected for T0, no implementation authorized
+- Status: Accepted for the bounded local capstone
 - Date: 2026-12-01
+- Accepted: 2026-12-09, after [Phase 13 Fresh Closure](../learning/phase-13-closure.md)
 - Builds on [ADR-0008](0008-coordinate-end-to-end-run-above-agent-runtime.md),
   [ADR-0012](0012-separate-workspace-containment-from-process-isolation.md),
   [ADR-0015](0015-coordinate-long-running-work-through-a-durable-task-graph.md), and
@@ -9,12 +10,12 @@
 
 ## Context
 
-DQAgent has evaluated coding, task control, retrieval, memory, and integration paths, but they do
-not yet form one repository-maintenance product. The coding path observes diffs and validator
-results, but its local subprocess backend does not isolate repository-supplied code. Phase 12
-verified coordination for restricted triage, not a benefit from default delegation or an isolated
-coding worker. The capstone needs a reproducible outcome, clear operating limits, and evidence
-that a reviewer can inspect without knowing the project's phase history.
+Before Phase 13, DQAgent had evaluated coding, task control, retrieval, memory, and integration
+paths separately. The coding path observed diffs and validator results, but its local subprocess
+backend did not isolate repository-supplied code. Phase 12 verified coordination for restricted
+triage, not a benefit from default delegation or an isolated coding worker. The capstone needed
+a reproducible outcome, clear operating limits, and evidence a reviewer could inspect without
+knowing the project's phase history.
 
 ## Decision
 
@@ -45,8 +46,9 @@ implementation checkpoints are specified in the
   inputs cross into disposable validation execution, and output remains untrusted evidence.
 - Release claims apply only to the verified environment and workload. A sandbox test does not
   establish hostile multi-tenant isolation; a deterministic test does not establish live quality.
-- T0 records readiness only. An ADR proposal, a green baseline, or a checkout on the Phase 13
-  branch does not grant implementation, version, tag, or release authority.
+- Acceptance covers `P13-FIX-01` and the verified fixed sandbox profile only. It does not extend
+  the sandbox to the general coding or MCP subprocess backends, and it does not authorize a tag
+  or publication.
 
 ## Alternatives Considered
 

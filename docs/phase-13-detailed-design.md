@@ -1,9 +1,10 @@
 # Phase 13 Detailed Design: Repository-Maintenance Capstone
 
 - Prepared: 2026-12-01
-- Status: T0 design baseline; no implementation checkpoint authorized
+- Status: Implemented and closed for the bounded local capstone on 2026-12-09
 - Direction: [Roadmap](roadmap.md#phase-13-production-readiness-and-capstone)
 - Architecture decision: [ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md)
+- Verification: [Phase 13 Closure Record](learning/phase-13-closure.md)
 - Inherited limits: [Phase 12 Closure Record](learning/phase-12-closure.md)
 
 ## 1. Product contract
@@ -187,7 +188,7 @@ successful gate alone.
 | T5: Integrated evaluation and portfolio | The opt-in composition, compatibility evidence, benchmark, supported-environment demo, source comparison, user/operator docs, and interview pack. | Evaluation Validity, Context Authority/MCP, Documentation/Claims |
 | T6: Final Audit and Closure | Consume current T1-T5 handoffs and closures, run current static/full/evaluation/installation/security and evidence checks, resolve findings through separately authorized fixes and fresh Closure Review. No feature development. | Final Audit and applicable specialist lenses |
 
-Acceptance requires the actual folder migrations and tested sandbox, not merely docs or stubs;
-the product path and recovery behavior must be runnable and evidence-derived. Roadmap and ADR
-closeout follow formal closure. Version alignment, Git tags, publishing, and production claims
-beyond the measured scope are separate decisions. T0 readiness does not authorize T1.
+Acceptance required the actual folder migrations, the tested sandbox, and runnable product
+and recovery paths. T6 verified these within the fixed product boundary; see the closure record
+for the evidence and limitations. Version alignment, Git tags, publication, and production
+claims beyond the measured scope remain separate decisions.

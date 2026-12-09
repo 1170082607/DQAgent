@@ -4,16 +4,20 @@ DQAgent is an engineering-first learning project for building AI Agent capabilit
 from foundational components. Its purpose is to understand the design of production-oriented agent
 systems instead of treating frameworks as black boxes.
 
-**Status:** Pre-alpha. Phase 8 is complete within its documented v1 scope, Phase 9 is complete
-within its bounded v1 coding-harness scope, Phase 10 is complete within its bounded v1 MCP
-scope, and Phase 11 is complete within its bounded local v1 task-control scope. Phase 10
-provides one modern-only MCP stdio run path, foreground CLI, production-path deterministic
-evaluation, a 10-case representative baseline, and T11 closure evidence. Phase 11 provides
-durable task graphs, local operation scheduling, state-owner resume, aggregate reservations,
-bounded planning/replanning/reflection, cancellation/notification observability, and a
-production-path deterministic task evaluator with a 15-case representative baseline. Release
-version `0.10.0` does not claim production, live-model, arbitrary-server, external-state,
-distributed, rollback, exactly-once, durable-notification, or host/process isolation readiness.
+**Status:** Pre-alpha. Package version `0.13.0`. Phase 13 is complete for the bounded local
+repository-maintenance capstone. One operator runs one coding agent against the bundled pagination
+ticket `P13-FIX-01` and receives a reviewable patch and validation evidence without applying it.
+The [Phase 13 Closure Record](docs/learning/phase-13-closure.md) summarizes the evidence and limits.
+Completion and the package version do not imply a published release, general host/process
+isolation, hostile multi-tenant support, production readiness, or live-model quality.
+
+Phases 8-11 are complete within their documented v1 scopes. Phase 10 provides one modern-only
+MCP stdio run path, a foreground CLI, deterministic evaluation through the application, a
+10-case representative baseline, and T11 closure evidence. Phase 11 provides durable task
+graphs, local operation scheduling, state-owner resume, aggregate reservations, bounded
+planning/replanning/reflection, cancellation/notification observability, and a deterministic
+task evaluator with a 15-case representative baseline. See the [roadmap](docs/roadmap.md)
+for the scope of each phase.
 Phase 12 is complete within its bounded local v1 scope for opt-in restricted ticket triage. It
 coordinates one in-process child via a separate task plan, a bounded SQLite mailbox, and fenced
 parent and child settlement. Its [deterministic comparison](evaluations/README.md#phase-12-delegation-evaluation)
@@ -26,11 +30,11 @@ exact-scope read-only memory recall, explicit source-to-transient-candidate extr
 `CodingAgentApplication`/`dqagent-code` foreground CLI with provider-neutral boundaries, governed
 workspace actions, bounded diffs, trusted validators, and deterministic regression tests.
 
-The [Phase 13 Detailed Design](docs/phase-13-detailed-design.md) describes the repository-maintenance
-capstone, required shallow package migration, and sandbox acceptance gates. The
-[controlled repair](docs/phase-13-controlled-repair.md) exercises the bundled pagination fixture
-offline, with a fixed Docker Desktop Linux validation profile for `P13-FIX-01`. That profile does
-not cover arbitrary repositories, hostile multi-tenant execution, or Phase 13 completion.
+The [Phase 13 Detailed Design](docs/phase-13-detailed-design.md) specifies the capstone,
+the shallow package migration, and the sandbox acceptance gates. The
+[controlled repair](docs/phase-13-controlled-repair.md) uses a scripted model and a fixed
+Docker Desktop Linux validator. The sandbox is specific to the bundled fixture and does not
+extend to arbitrary repositories or the general coding and MCP subprocess paths.
 The [local operations runbook](docs/phase-13-controlled-repair.md#bounded-local-operations)
 adds foreground queue processing, cancellation, recovery inspection, and bounded progress delivery
 for the same fixture, with no service or live provider.
@@ -310,10 +314,11 @@ explicit skill loading and omission, and incomplete observation. Cases execute s
 same evaluator host process. Each case receives a fresh repository, workspace, application, model
 fixture, approval fixture, and failure fixture; child processes use an explicit empty allowlist.
 The evaluator does not provide global-cache, process-tree, host-filesystem, network, credential,
-syscall, or workspace-only isolation; those guarantees remain Phase 13 scope. The committed
-baseline fixes schema, case digests, structural predicates, and deterministic fingerprint; timing is
-observational and is not a golden value. It cannot prove arbitrary hostile-repository safety or
-live-model coding quality. The local subprocess backend remains non-sandboxed.
+syscall, or workspace-only isolation. The Phase 13 capstone sandbox does not extend to this
+evaluator. The committed baseline fixes schema, case digests, structural predicates, and the
+deterministic fingerprint. Timing is observational and is not a golden value. It cannot prove
+arbitrary hostile-repository safety or live-model coding quality. The local subprocess backend
+remains non-sandboxed.
 
 The original T13 substrate smoke suite remains available explicitly:
 
@@ -556,6 +561,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for change guidelines.
 - [Phase 11 Planning and Task Comparison](docs/learning/phase-11-planning-task-comparison.md)
 - [Phase 12 Detailed Design](docs/phase-12-detailed-design.md)
 - [Phase 12 Closure Record](docs/learning/phase-12-closure.md)
+- [Phase 13 Closure Record](docs/learning/phase-13-closure.md)
 - [Behavioral Evaluations](evaluations/README.md)
 
 ## License

@@ -3,7 +3,8 @@
 Protocol v1: [case manifest](../../evaluations/cases/phase-13-capstone-v1.json),
 [evaluator](../../src/dqagent/evaluators/capstone_evaluation.py), and
 [reproduction commands](../../evaluations/README.md#phase-13-capstone-evaluation).
-This is T5 implementation evidence, not a Phase 13 closure or a throughput baseline.
+This benchmark describes the T5 comparison protocol and implementation evidence. The
+[Phase 13 Closure Record](phase-13-closure.md) summarizes the later T6 sandbox acceptance.
 
 ## Fixed Comparison
 

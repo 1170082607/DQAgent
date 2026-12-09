@@ -353,37 +353,29 @@ not authorize Phase 13 implementation or a release.
 
 ### Phase 13: Production Readiness and Capstone
 
-**Status:** In preparation (T0 ready; no implementation authorized)
+**Status:** Complete (bounded local capstone)
 
 **Outcome:** Demonstrate and operate one coherent agent product under production constraints.
 
-[ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md) selects a bounded
-repository-maintenance product for T0: a local single-operator CLI takes one reproducible repair
-ticket and delivers a reviewable patch and validation evidence. It does not merge, push, or make
-a public service. The [Phase 13 Detailed Design](phase-13-detailed-design.md) defines the
-T0-T6 checkpoint order, operating boundaries, and required evidence.
+[ADR-0017](adr/0017-deliver-a-bounded-repository-maintenance-capstone.md) is accepted for the fixed
+`P13-FIX-01` product contract. One local operator runs a single-agent repair and receives a
+reviewable patch with fenced validation evidence. The product does not apply, merge, or push the
+patch, and it is not a public service. The [Phase 13 Detailed Design](phase-13-detailed-design.md)
+records the operating boundaries and T0-T6 acceptance criteria.
 
-- Integrate the accumulated capabilities into one product flow. Keep one coding agent by
-  default, exercise selected retrieval, memory, session and read-only MCP capabilities in a
-  relevant opt-in profile, and retain the Phase 12 delegation comparison without forcing it.
-- Perform a required, shallow source-package migration after the controlled product slice.
-  Group existing code by responsibility, preserving public imports, CLI entry points, behavior,
+- The shallow coordination and evaluator migration retains public imports, CLI entry points,
   and deterministic baselines.
-- Implement and verify one execution sandbox for repository-controlled code without silent
-  fallback to the local subprocess backend.
-- Add streaming task progress and recovery without weakening terminal-state guarantees.
-- Add bounded durable telemetry delivery, budgets, rate limiting, backpressure, and overload
-  behavior. Define local operator authorization, tenancy limits, secret handling, retention and
-  audit.
-- Run fault-injection, load, recovery, security, and end-to-end evaluation suites.
-- Deliver a quickstart, architecture narrative, benchmark report, operations runbook, recorded
-  demo, and interview questions and reference answers grounded in implementation evidence.
+- The controlled repair uses the verified Docker Desktop Linux validation profile without
+  fallback. It leaves unconfirmed effects unresolved.
+- Local operations provide bounded admission, progress and telemetry delivery, budget settlement,
+  and reopen/recovery, with `TaskStore` retaining task authority.
+- The opt-in context profile exercises read-only MCP, RAG, Memory, and Session without adding a
+  model loop or making delegation the default. The portfolio materials distinguish trusted
+  fixture control, sandbox acceptance, and live-model evidence.
 
-T0 is scope and readiness only. Starting T1, accepting the proposed ADR as implemented,
-and releasing remain separate decisions.
-
-This phase closes production gaps; it does not postpone all production thinking. The cross-cutting
-tracks below apply from Phase 4 onward.
+T6 Final Audit and Fresh Closure are complete. The
+[Phase 13 Closure Record](learning/phase-13-closure.md) summarizes the verified scope and remaining
+limits. This does not establish general production readiness or publish package version `0.13.0`.
 
 ## Continuous Engineering Tracks
 

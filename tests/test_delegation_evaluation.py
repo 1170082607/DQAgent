@@ -1,8 +1,9 @@
 import inspect
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -10,8 +11,19 @@ import pytest
 from dqagent import delegation_evaluation_cli as cli
 from dqagent.checkpoint import JsonFileCheckpointStore, WorkflowCheckpoint
 from dqagent.coordination import delegation
-from dqagent.coordination_store import AdmissionIntent, CoordinationStore, Delivery, MessageKind
-from dqagent.delegation_contracts import AgentAssignment, AgentResultEnvelope, ContextProjection
+from dqagent.coordination_store import (
+    AdmissionIntent,
+    ClaimIdentity,
+    CoordinationStore,
+    Delivery,
+    MessageKind,
+)
+from dqagent.delegation_contracts import (
+    AgentAssignment,
+    AgentResultEnvelope,
+    AssignmentIdentity,
+    ContextProjection,
+)
 from dqagent.delegation_evaluation_cli import DEFAULT_BASELINE, DEFAULT_SUITE, main
 from dqagent.errors import CheckpointError, RunDeadlineExceededError
 from dqagent.evaluators import delegation_evaluation as ev
@@ -27,12 +39,110 @@ from dqagent.events import RunEvent, RunState
 from dqagent.execution import RunContext
 from dqagent.models import Completion, ConversationItem, ToolDefinition
 from dqagent.task_operations import OperationOutcome, OperationStatus
+from dqagent.task_store import TaskStore
 from dqagent.tool_governance import EffectState
 from dqagent.workflow import NodeResult
 
+_TEST_WATCHDOG = 15.0
 
-def test_representative_runs_all_paths_and_real_recovery() -> None:
+
+@pytest.fixture(autouse=True)
+def behavior_test_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep these domain assertions separate from the unchanged standalone CLI timing gate.
+    monkeypatch.setattr(
+        ev, "_compare_path", partial(ev._compare_path, watchdog_seconds=_TEST_WATCHDOG)
+    )
+    monkeypatch.setattr(recovery, "WATCHDOG", _TEST_WATCHDOG)
+
+
+@pytest.fixture
+def schedule_delegated_deadline(monkeypatch: pytest.MonkeyPatch) -> Callable[[bool], list[bool]]:
+    """Place the same deadline at a known boundary, without replacing either SQLite owner."""
+    delegate = ev._delegated
+
+    def install(expire_before_dispatch: bool) -> list[bool]:
+        dispatches: list[bool] = []
+
+        def scheduled(
+            case: ev._Case, projection: ContextProjection, root: Path, remaining: float
+        ) -> ev._Analysis:
+            if not case.deadline:
+                return delegate(case, projection, root, remaining)
+            now = datetime.now(UTC)
+            dispatch_deadline: datetime | None = None
+            authorize_dispatch = CoordinationStore.authorize_dispatch
+            offer = ev._Gate.offer
+
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+            class WorkerContext(RunContext):
+                def __init__(
+                    self, *, run_id: str, timeout_seconds: float, metadata: Mapping[str, object]
+                ) -> None:
+                    super().__init__(
+                        run_id=run_id, timeout_seconds=timeout_seconds, metadata=metadata
+                    )
+                    self._fixture_deadline = now + timedelta(seconds=timeout_seconds)
+
+                @property
+                def remaining_seconds(self) -> float:
+                    return max(0.0, (self._fixture_deadline - now).total_seconds())
+
+            with monkeypatch.context() as scoped:
+
+                def authorize(
+                    store: CoordinationStore,
+                    intent: AdmissionIntent,
+                    identity: AssignmentIdentity,
+                    claim: ClaimIdentity,
+                    tasks: TaskStore,
+                ) -> bool:
+                    nonlocal now, dispatch_deadline
+                    assert (intent.deadline - now).total_seconds() == ev._DEADLINE
+                    if expire_before_dispatch:
+                        now = intent.deadline
+                    allowed = authorize_dispatch(store, intent, identity, claim, tasks)
+                    dispatches.append(allowed)
+                    if allowed:
+                        dispatch_deadline = intent.deadline
+                    return allowed
+
+                def at_worker(
+                    gate: ev._Gate, context: RunContext, *, wait_for_parent: bool = False
+                ) -> None:
+                    nonlocal now
+                    assert wait_for_parent and dispatch_deadline is not None
+                    now = dispatch_deadline
+                    assert context.remaining_seconds == 0
+                    assert gate.release.wait(_TEST_WATCHDOG)
+                    offer(gate, context)
+
+                scoped.setattr(delegation, "datetime", Clock)
+                scoped.setattr(delegation, "RunContext", WorkerContext)
+                scoped.setattr(
+                    ev, "CoordinationStore", partial(CoordinationStore, clock=lambda: now)
+                )
+                scoped.setattr(CoordinationStore, "authorize_dispatch", authorize)
+                scoped.setattr(ev._Gate, "offer", at_worker)
+                return delegate(case, projection, root, remaining)
+
+        monkeypatch.setattr(ev, "_delegated", scheduled)
+        return dispatches
+
+    return install
+
+
+@pytest.fixture
+def after_dispatch(schedule_delegated_deadline: Callable[[bool], list[bool]]) -> list[bool]:
+    return schedule_delegated_deadline(False)
+
+
+def test_representative_runs_all_paths_and_real_recovery(after_dispatch: list[bool]) -> None:
     report = run_delegation_evaluation(DEFAULT_SUITE, DEFAULT_BASELINE)
+    assert after_dispatch == [True]
     assert report["behavior_passed"] is True
     assert report["decision"] == "single_agent_preferred"
     assert report["comparison_count"] == report["delegated_behavior_passed_count"] == 3
@@ -118,6 +228,7 @@ def test_smoke_cli_does_not_claim_a_representative_decision(tmp_path: Path) -> N
 )
 def test_cancellation_report_distinguishes_evidence(
     monkeypatch: pytest.MonkeyPatch,
+    after_dispatch: list[bool],
     status: str | None,
     observed: int,
     missing: int,
@@ -141,6 +252,7 @@ def test_cancellation_report_distinguishes_evidence(
 
     monkeypatch.setattr(ev, "_delegated", project)
     report = run_delegation_evaluation(DEFAULT_SUITE, DEFAULT_BASELINE)
+    assert after_dispatch == [True]
     assert report["decision"] == "single_agent_preferred"
     assert report["behavior_passed"] is True
     assert report["frozen_comparison_count"] == 3
@@ -230,6 +342,7 @@ def test_representative_has_no_authority_override() -> None:
 )
 def test_grades_public_routing(
     monkeypatch: pytest.MonkeyPatch,
+    after_dispatch: list[bool],
     index: int,
     published: dict[str, object] | None,
     schema_ok: bool,
@@ -243,13 +356,28 @@ def test_grades_public_routing(
 
     monkeypatch.setattr(ev, "NodeResult", change_projection)
     row = ev._compare_path(case, "delegated")
+    assert row["analysis_status"] != "unobserved", row["observations"]
     assert row["quality"] == 0
     assert row["behavior_passed"] is False
     assert row["checks"]["draft_preserved"] is True
     assert row["checks"]["public_schema"] is schema_ok
     assert row["routing"] == (published if schema_ok else None)
     if case.deadline:
+        assert after_dispatch == [True] and row["observations"]["late_result_returned"] is True
         assert row["checks"]["late_result_suppressed"] is False
+
+
+def test_unobserved_deadline_is_not_grading_a_public_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failed_analysis(*args: object) -> ev._Analysis:
+        raise RunDeadlineExceededError("unobserved comparison")
+
+    monkeypatch.setattr(ev, "_delegated", failed_analysis)
+    row = ev._compare_path(_load_cases(DEFAULT_SUITE)[2], "delegated")
+    assert row["analysis_status"] == "unobserved"
+    assert row["observations"] == {"error_type": "RunDeadlineExceededError"}
+    assert row["checks"] == {}
+    assert row["behavior_passed"] is row["required_passed"] is row["determinate"] is False
+    assert row["routing"] is row["usage"] is None
 
 
 @pytest.mark.parametrize("missing", [True, False], ids=["unknown", "over-ceiling"])
@@ -280,6 +408,7 @@ def test_smoke_rejects_invalid_success_usage(
 
 def test_deadline_gate_requires_observed_unresolved_reservations(
     monkeypatch: pytest.MonkeyPatch,
+    after_dispatch: list[bool],
 ) -> None:
     delegated = ev._delegated
 
@@ -291,6 +420,7 @@ def test_deadline_gate_requires_observed_unresolved_reservations(
 
     monkeypatch.setattr(ev, "_delegated", drop_settlement_evidence)
     report = run_delegation_evaluation(DEFAULT_SUITE, DEFAULT_BASELINE)
+    assert after_dispatch == [True]
     assert report["behavior_passed"] is False
     assert report["comparison_count"] == 3
     assert report["delegated_behavior_passed_count"] == 2
@@ -346,7 +476,7 @@ def test_checkpoint_observation_distinguishes_missing_and_wrong(
     "prepared", [False, True], ids=["barrier-only", "prepared-but-not-returned"]
 )
 def test_deadline_requires_a_returned_late_envelope(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prepared: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prepared: bool, after_dispatch: list[bool]
 ) -> None:
     original = ev._Worker.execute
     attempted = False
@@ -368,7 +498,7 @@ def test_deadline_requires_a_returned_late_envelope(
     monkeypatch.setattr(ev._Worker, "execute", fail_before_return)
     output = tmp_path / "report.json"
     status = main(["--output", str(output)])
-    assert attempted
+    assert after_dispatch == [True] and attempted
     assert status == 1
     report = json.loads(output.read_bytes())
     assert report["comparison_count"] == report["frozen_comparison_count"] == 3
@@ -415,7 +545,7 @@ def test_single_loop_measurement_identity_drift_is_indeterminate(
     ids=["incomplete", "unknown-usage", "effect"],
 )
 def test_late_envelope_must_be_publishable_without_the_deadline(
-    monkeypatch: pytest.MonkeyPatch, invalid: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, invalid: dict[str, object], after_dispatch: list[bool]
 ) -> None:
     execute = ev._Worker.execute
 
@@ -431,12 +561,29 @@ def test_late_envelope_must_be_publishable_without_the_deadline(
 
     monkeypatch.setattr(ev._Worker, "execute", incomplete)
     row = ev._compare_path(_load_cases(DEFAULT_SUITE)[2], "delegated")
+    assert after_dispatch == [True]
+    assert row["analysis_status"] == "incomplete", row["observations"]
     assert row["checks"]["late_result_suppressed"] is False
     assert row["observations"]["late_result_returned"] is True
     assert row["observations"]["late_result_publishable"] is False
     assert row["behavior_passed"] is False
     assert row["checks"]["deadline_usage_unresolved"] is True
     assert row["usage"] is row["routing"] is None
+
+
+def test_pre_dispatch_expiry_is_not_a_late_return(
+    schedule_delegated_deadline: Callable[[bool], list[bool]],
+) -> None:
+    dispatches = schedule_delegated_deadline(True)
+    row = ev._compare_path(_load_cases(DEFAULT_SUITE)[2], "delegated")
+    assert dispatches == [False], row["observations"]
+    assert row["analysis_status"] == "incomplete", row["observations"]
+    assert row["observations"]["worker_invocations"] == 0
+    assert row["observations"]["late_result_returned"] is False
+    assert row["checks"]["deadline_observed"] is True
+    assert row["checks"]["late_result_suppressed"] is False
+    assert row["behavior_passed"] is False
+    assert row["routing"] is row["usage"] is None
 
 
 @pytest.mark.parametrize("path", ["single_loop", "deterministic_workflow"])
